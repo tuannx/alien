@@ -1310,4 +1310,4 @@ make check        # Full gate: test + examples + formal proof verification
 
 ## License
 
-Alien is dual-licensed under the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option (`MIT OR Apache-2.0`), except for prior external contributions noted as MIT-only and third-party files that retain their original notices. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution terms, prior MIT-only contributor notices, and third-party notices.
+Alien is dual-licensed under the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option (`MIT OR Apache-2.0`), except for third-party files that retain their original notices. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution terms and third-party notices.

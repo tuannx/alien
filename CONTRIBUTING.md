@@ -15,17 +15,6 @@ Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in Alien by you, as defined in the Apache-2.0 license, shall be
 dual licensed as above, without any additional terms or conditions.
 
-### Prior Contributor Notices (MIT License)
-
-Contributions submitted prior to the adoption of dual `MIT OR Apache-2.0`
-licensing remain licensed under the MIT License ([`LICENSE-MIT`](LICENSE-MIT))
-pending explicit contributor confirmation to also license them under
-Apache-2.0:
-
-- Reuben Dunn (`@Reubend`): PR `#1` (commit `54ee4d09de`)
-- Mouhamadou Tidiane El Bachir Diop (`@diopisemou`): PRs `#6`, `#8`, `#9`
-  (commits `5c087c4193`, `31d0b79545`, `f61364a0af`)
-
 ### Third-Party Notices
 
 Files adapted from or incorporating third-party tables or algorithms retain
