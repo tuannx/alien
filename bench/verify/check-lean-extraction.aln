@@ -725,20 +725,121 @@
 ;; Safe regular-file reads, path validation, and transitive .aln import closure
 ;; ===========================================================================
 
-;; True when any ancestor prefix component of repo-relative path rel under root is a symlink.
-(def- path-has-symlink-component-p ((root str) (rel str)) -> bool !fs-ro
-  (let ((segs (split-byte-loop rel 47 0 (len rel) nil)))
-    (check-symlink-segs root segs)))
+;; Strip find's leading "./" prefix while preserving leading/trailing whitespace in names.
+(def- strip-dot-slash ((p str)) -> str
+  (if (s/starts-with p "./") (sub p 2 (len p)) p))
 
-;; Walk slash-delimited segments under base, returning t if any prefix component is a symlink.
+;; True when any ancestor prefix or leaf component of repo-relative path rel under root
+;; is a symlink (exact lstat walk for standalone reads, manifest paths, and pruned paths).
+(def- path-has-symlink-component-p ((root str) (rel str)) -> bool !fs-ro
+  (let ((cs (canon-path-segs (split-byte-loop rel 47 0 (len rel) nil) nil)))
+    (if (not (car cs)) t (check-symlink-segs root (cdr cs)))))
+
+;; Walk clean slash-delimited segments under base, returning t if any prefix is a symlink.
 (def- check-symlink-segs ((base str) (segs (list str))) -> bool !fs-ro
   (if (null segs)
     nil
-    (let ((seg (car segs)))
-      (if (or (equal seg "") (equal seg "."))
-        (check-symlink-segs base (cdr segs))
-        (let ((cur (sh/path-join base seg)))
-          (if (sh/symlink-p cur) t (check-symlink-segs cur (cdr segs))))))))
+    (let ((cur (sh/path-join base (car segs))))
+      (if (sh/symlink-p cur) t (check-symlink-segs cur (cdr segs))))))
+
+;; Insert non-empty path segments as a symlink leaf into segment trie m in O(len(path)).
+(def- sym-trie-insert-segs ((m any) (segs (list str))) -> any
+  (let* ((seg (car segs))
+         (rest (cdr segs)))
+    (if (null rest)
+      (put m seg 'sym)
+      (let ((sub-node (if (has m seg) (get m seg) (map))))
+        (put m seg (sym-trie-insert-segs sub-node rest))))))
+
+;; Insert non-empty repo-relative symlink path rel into segment trie in O(len(rel)).
+(def- sym-trie-insert ((trie any) (rel str)) -> any
+  (sym-trie-insert-segs trie (split-byte-loop rel 47 0 (len rel) nil)))
+
+;; Walk rel[i..n) segment-by-segment in sym-trie; true iff any ancestor or leaf is 'sym.
+(def- sym-trie-has-prefix-loop ((node any) (rel str) (i i64) (n i64)) -> bool
+  (cond
+    ((eq node 'sym) t)
+    ((fx>= i n) nil)
+    (t
+     (let* ((sl (bytes-find-byte-in rel i n 47))
+            (end (if (fx< sl 0) n sl))
+            (nxt (if (fx< sl 0) n (fx+ sl 1)))
+            (seg (sub rel i end)))
+       (if (not (has node seg))
+         nil
+         (sym-trie-has-prefix-loop (get node seg) rel nxt n))))))
+
+;; True when rel (or any ancestor prefix) is present in sym-trie (strictly O(len(rel))).
+(def- sym-trie-has-prefix-p ((trie any) (rel str)) -> bool
+  (sym-trie-has-prefix-loop trie rel 0 (len rel)))
+
+;; The top-level names excluded from the no-follow worktree inventory.
+(def- audit-pruned-tops () -> (list str)
+  (list ".git" "build" ".build_cache" ".alien-cache"))
+
+;; Emit find's -path disjunction for the inventory exclusions.
+(def- audit-prune-args ((tops (list str))) -> (list str)
+  (let ((test (list "-path" (cat "./" (car tops)))))
+    (if (null (cdr tops)) test (append test (cons "-o" (audit-prune-args (cdr tops)))))))
+
+;; Use the inventory except under a pruned top: probe just the requested path's components.
+;; The lstat prefixes there are bounded by PATH_MAX and never enumerate siblings.
+(def- audit-path-symlink-p ((root str) (trie any) (rel str)) -> bool !fs-ro
+  (let* ((sl (string-find rel "/" 0))
+         (top (if (fx< sl 0) rel (sub rel 0 sl))))
+    (if (member top (audit-pruned-tops))
+      (path-has-symlink-component-p root rel)
+      (sym-trie-has-prefix-p trie rel))))
+
+;; Classify full by one no-follow lstat that never opens it, so a FIFO cannot block:
+;; 'absent, 'reg, 'dir, or 'other (callers have already rejected symlinks).
+(def- lstat-kind ((full str)) -> sym !fs-ro
+  (let ((st (sys-lstat full)))
+    (if (null st)
+      'absent
+      (let ((m (fxand (nth 2 st) 61440)))
+        (cond
+          ((fx= m 32768) 'reg)
+          ((fx= m 16384) 'dir)
+          (t 'other))))))
+
+;; Read a file that lstat-kind classified as 'reg; (ok . text), so a failed read never
+;; looks like an empty file.
+(def- read-reg-result ((full str)) -> (pair bool str) (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file full)))))
+    (if (eq (at r 0) 'ok) (cons t (at r 1)) (cons nil ""))))
+
+;; Diagnostic for an existing audited entry of kind that is not an inspectable regular
+;; file (rd-ok is false only when reading a 'reg entry failed), or "" when it is fine.
+(def- audit-entry-error ((what str) (f str) (kind sym) (rd-ok bool)) -> str
+  (cond
+    ((eq kind 'other) (cat "non-regular " what " (FIFO, socket or device): " f))
+    ((not rd-ok) (cat "unreadable " what ": " f))
+    (t "")))
+
+;; True when manifest path p is clean and repo-relative: no NUL, and no empty, "." or ".."
+;; segment (so no leading "/"); one trailing "/" marks a directory and "./" is the root.
+(def- clean-manifest-path-p ((p str)) -> bool
+  (let ((n (len p)))
+    (cond
+      ((equal p "./") t)
+      ((fx= n 0) nil)
+      ((fx>= (bytes-find-byte-in p 0 n 0) 0) nil)
+      (t (clean-segs-p p 0 (if (fx= (at p (fx- n 1)) 47) (fx- n 1) n))))))
+
+;; True when every slash-separated segment of p[i..end) is non-empty and not "." or "..".
+(def- clean-segs-p ((p str) (i i64) (end i64)) -> bool
+  (if (fx>= i end)
+    nil
+    (let* ((sl (bytes-find-byte-in p i end 47))
+           (e (if (fx< sl 0) end sl))
+           (k (fx- e i)))
+      (cond
+        ((fx= k 0) nil)
+        ((and (fx= k 1) (fx= (at p i) 46)) nil)
+        ((and (fx= k 2) (fx= (at p i) 46) (fx= (at p (fx+ i 1)) 46)) nil)
+        ((fx< sl 0) t)
+        (t (clean-segs-p p (fx+ sl 1) end))))))
 
 ;; Read regular (non-symlink) file path, returning fallback when missing, symlink, or unreadable.
 (def- read-regular-file-or ((p str) (fallback str)) -> str (!fs-ro !try)
@@ -746,7 +847,7 @@
     (sh/read-file-or p fallback)
     fallback))
 
-;; Read regular repo-relative file rel under root, rejecting symlinks on rel or ANY ancestor directory.
+;; Read regular repo-relative file rel under root, rejecting symlinks on rel or ancestors.
 (def- read-repo-regular-file-or ((root str) (rel str) (fallback str)) -> str (!fs-ro !try)
   (if (path-has-symlink-component-p root rel)
     fallback
@@ -1386,16 +1487,13 @@
                       rvmods)))
       (index-manifest (cdr entries) (put ids id t) exts1 scripts1 rvmods1 dups1))))
 
-;; True when the first 1024 bytes of regular non-symlink Lean file rel contain a mechanical extraction header.
-(def- lean-file-generated-p ((root str) (rel str)) -> bool (!fs-ro !try)
-  (let ((txt (read-repo-regular-file-or root rel "")))
-    (if (fx= (len txt) 0)
-      nil
-      (let ((head (if (fx> (len txt) 1024) (sub txt 0 1024) txt)))
-        (or (s/contains head "-- Mechanically extracted from pure Alien by alien-lean")
-            (s/contains head "-- Generated by alien-lean")
-            (s/contains head "GENERATED by tools/os_")
-            (s/contains head "generated by tools/os_whole_audit.aln"))))))
+;; True when the first 1024 bytes of Lean text txt contain a mechanical extraction header.
+(def- generated-lean-header-p ((txt str)) -> bool
+  (let ((head (if (fx> (len txt) 1024) (sub txt 0 1024) txt)))
+    (or (s/contains head "-- Mechanically extracted from pure Alien by alien-lean")
+        (s/contains head "-- Generated by alien-lean")
+        (s/contains head "GENERATED by tools/os_")
+        (s/contains head "generated by tools/os_whole_audit.aln"))))
 
 ;; True when repo-relative path p matches audit kind ('lean or 'ext-script), case-insensitively.
 (def- audit-kind-match-p ((kind sym) (p str)) -> bool
@@ -1403,32 +1501,62 @@
     (s/ends-with (ascii-lower p) ".lean")
     (is-extraction-script-p p)))
 
-;; Filter path list ps by audit-kind-match-p.
-(def- filter-audit-kind ((kind sym) (ps (list str)) (acc (list str))) -> (list str)
+;; Partition raw git ls-files -z paths into (lean-paths . script-paths) in one O(N) pass.
+(def- split-git-audit-kinds ((ps (list str)) (acc-l (list str)) (acc-s (list str)))
+  -> (pair (list str) (list str))
   (if (null ps)
-    (reverse acc)
-    (filter-audit-kind kind (cdr ps)
-      (if (and (fx> (len (car ps)) 0) (audit-kind-match-p kind (car ps))) (cons (car ps) acc) acc))))
+    (cons (reverse acc-l) (reverse acc-s))
+    (let ((p (car ps)))
+      (cond
+        ((audit-kind-match-p 'lean p)
+         (split-git-audit-kinds (cdr ps) (cons p acc-l) acc-s))
+        ((audit-kind-match-p 'ext-script p)
+         (split-git-audit-kinds (cdr ps) acc-l (cons p acc-s)))
+        (t (split-git-audit-kinds (cdr ps) acc-l acc-s))))))
 
-;; Enumerate ALL repo files matching kind ('lean or 'ext-script) by unioning:
-;;   1) `git ls-files -z` (ALL tracked files anywhere in the repo, NEVER pruning tracked files even under .build_cache/)
-;;   2) `find -iname` (untracked/ignored non-cache files, NEVER obeying candidate .gitignore).
-;; Fails closed if either command exits non-zero; returns (ok . deduped-rel-paths).
-(def- worktree-files-for-audit ((root str) (kind sym)) -> (pair bool (list str)) (!io !fs-ro !exec !try)
-  (let* ((iname (if (eq kind 'lean) "*.lean" "*check*extraction.aln"))
-         (r-find (sh/exec-in-dir root nil
-                   (list "find" "." "(" "-path" "./.git" "-o" "-path" "./build" "-o" "-path" "./.build_cache"
-                         "-o" "-path" "./.alien-cache" ")" "-prune" "-o" "-iname" iname
-                         "(" "-type" "f" "-o" "-type" "l" ")" "-print0") ""))
-         (has-git (or (sh/dir-p (sh/path-join root ".git")) (sh/file-p (sh/path-join root ".git"))))
+;; Classify NUL-split find entries into #(sym-trie f-lean f-chk) in O(N).
+(def- classify-find-audit-paths ((root str) (ps (list str)) (trie any)
+                                 (fl (list str)) (fs (list str))) -> (vec any) !fs-ro
+  (if (null ps)
+    (vec trie (reverse fl) (reverse fs))
+    (let ((p (strip-dot-slash (car ps))))
+      (if (fx= (len p) 0)
+        (classify-find-audit-paths root (cdr ps) trie fl fs)
+        (let ((is-l (audit-kind-match-p 'lean p))
+              (is-s (audit-kind-match-p 'ext-script p)))
+          (if (or is-l is-s)
+            (classify-find-audit-paths root (cdr ps)
+              (if (sh/symlink-p (sh/path-join root p)) (sym-trie-insert trie p) trie)
+              (if is-l (cons p fl) fl) (if is-s (cons p fs) fs))
+            (classify-find-audit-paths root (cdr ps) (sym-trie-insert trie p) fl fs)))))))
+
+;; Inventory unpruned paths in one no-follow find walk and add git-tracked candidates.
+;; Returns #(ok sym-trie lean-files chk-files).
+(def- audit-worktree-scan ((root str)) -> (vec any) (!io !fs-ro !exec !try)
+  (let* ((r-find (sh/exec-in-dir root nil
+                   (append (list "find" "." "(")
+                     (append (audit-prune-args (audit-pruned-tops))
+                       (list ")" "-prune" "-o" "(" "-type" "l" "-o" "(" "-type" "f" "("
+                             "-iname" "*.lean" "-o" "-iname" "*check*extraction.aln" ")"
+                             ")" ")" "-print0"))) ""))
+         (has-git (or (sh/dir-p (sh/path-join root ".git"))
+                      (sh/file-p (sh/path-join root ".git"))))
          (r-git (if has-git
-                  (sh/exec-in-dir root nil (list "git" "-c" "core.quotepath=false" "ls-files" "-z") "")
+                  (sh/exec-in-dir root nil
+                    (list "git" "-c" "core.quotepath=false" "ls-files" "-z") "")
                   (vec 0 "" ""))))
     (if (or (not (fx= (at r-find 0) 0)) (not (fx= (at r-git 0) 0)))
-      (cons nil nil)
-      (let* ((f-raw (push-nonempty-paths (split-byte-loop (at r-find 1) 0 0 (len (at r-find 1)) nil) nil))
-             (g-raw (filter-audit-kind kind (split-byte-loop (at r-git 1) 0 0 (len (at r-git 1)) nil) nil)))
-        (cons t (dedup-strs (append g-raw f-raw) (map) nil))))))
+      (vec nil (map) nil nil)
+      (let* ((f-out (at r-find 1))
+             (g-out (at r-git 1))
+             (fc (classify-find-audit-paths root
+                   (split-byte-loop f-out 0 0 (len f-out) nil)
+                   (map) nil nil))
+             (gk (split-git-audit-kinds
+                   (split-byte-loop g-out 0 0 (len g-out) nil) nil nil))
+             (lean-all (dedup-strs (append (car gk) (at fc 1)) (map) nil))
+             (chk-all (dedup-strs (append (cdr gk) (at fc 2)) (map) nil)))
+        (vec t (at fc 0) lean-all chk-all)))))
 
 ;; Collect active string literals from a parsed Alien AST into HAMT set m (NEVER matching `;` comments).
 (def- ast-collect-strings ((x any) (m (map str bool))) -> (map str bool)
@@ -1471,49 +1599,80 @@
 (def- cand-manifest-mentions-p ((cand-mf (pair bool (map str bool))) (f str)) -> bool
   (and (car cand-mf) (has (cdr cand-mf) f)))
 
-;; Scan all .lean files and report any mechanically generated or *Extracted.lean file missing from exts set.
-(def- check-uncovered-lean ((root str) (files (list str)) (exts (map str bool)) (cand-mf (pair bool (map str bool)))
+;; Scan all .lean files and report any forbidden symlink or uncovered generated file.
+(def- check-uncovered-lean ((root str) (files (list str)) (sym-trie any)
+                            (exts (map str bool)) (cand-mf (pair bool (map str bool)))
                             (errs (list str))) -> (list str) (!io !fs-ro !try)
   (if (null files)
     errs
-    (let* ((f (car files))
-           (lo (ascii-lower f))
-           (full (sh/path-join root f))
-           (exists-p (sh/file-p full))
-           (is-ext-name (and (s/ends-with lo "extracted.lean")
-                             (not (s/ends-with lo "extractedproof.lean"))))
-           (is-gen (and exists-p (or is-ext-name (lean-file-generated-p root f)))))
+    (let ((f (car files)))
       (cond
-        ((or (not is-gen) (has exts f)) (check-uncovered-lean root (cdr files) exts cand-mf errs))
-        ((cand-manifest-mentions-p cand-mf f)
-         (print (cat "[TRUST-DEFER] newly registered Lean file in candidate check-lean-extraction.aln: " f))
-         (check-uncovered-lean root (cdr files) exts cand-mf errs))
+        ((audit-path-symlink-p root sym-trie f)
+         (check-uncovered-lean root (cdr files) sym-trie exts cand-mf
+           (cons (cat "forbidden symlink on Lean file: " f) errs)))
+        ((has exts f)
+         (check-uncovered-lean root (cdr files) sym-trie exts cand-mf errs))
         (t
-         (check-uncovered-lean root (cdr files) exts cand-mf
-           (cons (cat "uncovered mechanically-extracted Lean file (add to check-lean-extraction.aln): " f) errs)))))))
+         (let* ((full (sh/path-join root f))
+                (kind (lstat-kind full))
+                (rd (if (eq kind 'reg) (read-reg-result full) (cons t "")))
+                (bad (audit-entry-error "Lean file" f kind (car rd)))
+                (is-gen (and (eq kind 'reg)
+                             (or (s/ends-with (ascii-lower f) "extracted.lean")
+                                 (generated-lean-header-p (cdr rd))))))
+           (cond
+             ((fx> (len bad) 0)
+              (check-uncovered-lean root (cdr files) sym-trie exts cand-mf (cons bad errs)))
+             ((not is-gen)
+              (check-uncovered-lean root (cdr files) sym-trie exts cand-mf errs))
+             ((cand-manifest-mentions-p cand-mf f)
+              (print (cat "[TRUST-DEFER] newly registered Lean file in candidate"
+                          " check-lean-extraction.aln: " f))
+              (check-uncovered-lean root (cdr files) sym-trie exts cand-mf errs))
+             (t
+              (check-uncovered-lean root (cdr files) sym-trie exts cand-mf
+                (cons (cat "uncovered mechanically-extracted Lean file"
+                           " (add to check-lean-extraction.aln): " f) errs))))))))))
 
-;; Report any check*extraction.aln script (other than this orchestrator) missing from manifest watched/script set.
-(def- check-uncovered-scripts ((root str) (files (list str)) (scripts (map str bool)) (cand-mf (pair bool (map str bool)))
-                               (errs (list str))) -> (list str) (!io !fs-ro !try)
+;; Report any forbidden symlink or uncovered check*extraction.aln script.
+(def- check-uncovered-scripts ((root str) (files (list str)) (sym-trie any)
+                               (scripts (map str bool))
+                               (cand-mf (pair bool (map str bool))) (errs (list str)))
+  -> (list str) (!io !fs-ro !try)
   (if (null files)
     errs
     (let* ((f (car files))
            (self-p (or (equal f "bench/verify/check-lean-extraction.aln")
                        (equal f "tools/scripts/check-lean-extraction.aln")))
-           (dup-orch (and self-p (duplicate-orchestrator-p root)))
-           (exists-p (sh/file-p (sh/path-join root f))))
+           (dup-orch (and self-p (duplicate-orchestrator-p root))))
       (cond
         (dup-orch
-         (check-uncovered-scripts root (cdr files) scripts cand-mf
-           (cons (cat "duplicate check-lean-extraction.aln orchestrator (remove legacy tools/scripts/check-lean-extraction.aln): " f) errs)))
-        ((or self-p (not exists-p) (has scripts f))
-         (check-uncovered-scripts root (cdr files) scripts cand-mf errs))
-        ((cand-manifest-mentions-p cand-mf f)
-         (print (cat "[TRUST-DEFER] newly registered check script in candidate check-lean-extraction.aln: " f))
-         (check-uncovered-scripts root (cdr files) scripts cand-mf errs))
+         (check-uncovered-scripts root (cdr files) sym-trie scripts cand-mf
+           (cons (cat "duplicate check-lean-extraction.aln orchestrator"
+                      " (remove legacy tools/scripts/check-lean-extraction.aln): " f)
+                 errs)))
+        ((audit-path-symlink-p root sym-trie f)
+         (check-uncovered-scripts root (cdr files) sym-trie scripts cand-mf
+           (cons (cat "forbidden symlink on extraction check script: " f) errs)))
+        ((or self-p (has scripts f))
+         (check-uncovered-scripts root (cdr files) sym-trie scripts cand-mf errs))
         (t
-         (check-uncovered-scripts root (cdr files) scripts cand-mf
-           (cons (cat "uncovered extraction check script (add to check-lean-extraction.aln): " f) errs)))))))
+         (check-uncovered-scripts root (cdr files) sym-trie scripts cand-mf
+           (uncovered-script-errs f (lstat-kind (sh/path-join root f)) cand-mf errs)))))))
+
+;; Classify one unregistered check script: absent or directory paths are skipped, a
+;; non-regular entry fails, and a regular file is deferred or reported as uncovered.
+(def- uncovered-script-errs ((f str) (kind sym) (cand-mf (pair bool (map str bool)))
+                             (errs (list str))) -> (list str) !io
+  (cond
+    ((or (eq kind 'absent) (eq kind 'dir)) errs)
+    ((not (eq kind 'reg)) (cons (audit-entry-error "extraction check script" f kind t) errs))
+    ((cand-manifest-mentions-p cand-mf f)
+     (print (cat "[TRUST-DEFER] newly registered check script in candidate"
+                 " check-lean-extraction.aln: " f))
+     errs)
+    (t (cons (cat "uncovered extraction check script"
+                  " (add to check-lean-extraction.aln): " f) errs))))
 
 ;; Extract all quoted repo paths of generated bridge modules from bench/verify/run_verify.aln.
 (def- scan-rv-generated-paths ((lines (list str)) (exts (map str bool)) (cand-mf (pair bool (map str bool)))
@@ -1547,8 +1706,9 @@
 
 ;; Verify every manifest entry's extracted files, scripts, and watched paths exist as regular files/dirs (not symlinks).
 ;; In --trusted-mode when cand-mf parsed cleanly, a removed path also dropped from cand-mf AST emits [TRUST-DEFER].
-(def- check-manifest-paths-exist ((root str) (entries (list CheckEntry)) (cand-mf (pair bool (map str bool)))
-                                  (errs (list str))) -> (list str) (!io !fs-ro)
+(def- check-manifest-paths-exist ((root str) (entries (list CheckEntry))
+                                  (cand-mf (pair bool (map str bool))) (errs (list str)))
+  -> (list str) (!io !fs-ro !try)
   (if (null entries)
     errs
     (let* ((e (car entries))
@@ -1558,27 +1718,52 @@
            (e3 (check-paths-list-exist root id "proof" (checkentry-proofs e) cand-mf e2)))
       (check-manifest-paths-exist root (cdr entries) cand-mf e3))))
 
-;; Check that each repo-relative file or directory prefix in ps exists under root with zero symlink components.
-(def- check-paths-list-exist ((root str) (id str) (role str) (ps (list str)) (cand-mf (pair bool (map str bool)))
-                              (errs (list str))) -> (list str) (!io !fs-ro)
+;; Check that each clean repo-relative file or directory path in ps exists under root with
+;; zero symlink components; the raw path is validated before any filesystem probe.
+(def- check-paths-list-exist ((root str) (id str) (role str) (ps (list str))
+                              (cand-mf (pair bool (map str bool))) (errs (list str)))
+  -> (list str) (!io !fs-ro !try)
   (if (null ps)
     errs
     (let* ((p (car ps))
-           (dual-os-fs (and (equal id "os-extract-net-freestanding") (os-net-fs-dual-path-p p))))
-      (if dual-os-fs
-        (check-paths-list-exist root id role (cdr ps) cand-mf errs)
-        (let* ((full (sh/path-join root p))
-               (is-sym (path-has-symlink-component-p root p))
-               (ok (and (not is-sym) (if (s/ends-with p "/") (sh/dir-p full) (sh/file-p full))))
-               (removed-in-cand (and (car cand-mf) (not (cand-manifest-mentions-p cand-mf p))))
-               (errs1 (cond
-                        (is-sym (cons (cat "manifest entry '" id "' forbidden symlink on " role " path: " p) errs))
-                        (ok errs)
-                        (removed-in-cand
-                         (print (cat "[TRUST-DEFER] base manifest path removed in candidate check-lean-extraction.aln (" id "): " p))
-                         errs)
-                        (t (cons (cat "manifest entry '" id "' missing " role " path: " p) errs)))))
-          (check-paths-list-exist root id role (cdr ps) cand-mf errs1))))))
+           (dual-os-fs (and (equal id "os-extract-net-freestanding")
+                            (os-net-fs-dual-path-p p)))
+           (errs1 (cond
+                    (dual-os-fs errs)
+                    ((not (clean-manifest-path-p p))
+                     (cons (cat "manifest entry '" id "' " role
+                                " path is not a clean repo-relative path: " p)
+                           errs))
+                    ((path-has-symlink-component-p root p)
+                     (cons (cat "manifest entry '" id "' forbidden symlink on "
+                                role " path: " p)
+                           errs))
+                    (t (manifest-path-kind-errs root id role p cand-mf errs)))))
+      (check-paths-list-exist root id role (cdr ps) cand-mf errs1))))
+
+;; Probe clean symlink-free manifest path p by one lstat: a matching readable entry passes,
+;; an absent one is missing (or deferred once the candidate drops it), any other kind fails.
+(def- manifest-path-kind-errs ((root str) (id str) (role str) (p str)
+                               (cand-mf (pair bool (map str bool))) (errs (list str)))
+  -> (list str) (!io !fs-ro !try)
+  (let* ((dir-p (s/ends-with p "/"))
+         (full (sh/path-join root (if dir-p (sub p 0 (fx- (len p) 1)) p)))
+         (kind (lstat-kind full))
+         (pre (cat "manifest entry '" id "' ")))
+    (cond
+      ((eq kind 'absent)
+       (if (and (car cand-mf) (not (cand-manifest-mentions-p cand-mf p)))
+         (progn
+           (print (cat "[TRUST-DEFER] base manifest path removed in candidate"
+                       " check-lean-extraction.aln (" id "): " p))
+           errs)
+         (cons (cat pre "missing " role " path: " p) errs)))
+      ((not (eq kind (if dir-p 'dir 'reg)))
+       (cons (cat pre role " path is not a " (if dir-p "directory" "regular file") ": " p)
+             errs))
+      ((and (not dir-p) (not (car (read-reg-result full))))
+       (cons (cat pre "unreadable " role " path: " p) errs))
+      (t errs))))
 
 ;; Format duplicate manifest ID errors into a list of diagnostic strings.
 (def- dup-id-errs ((dups (list str)) (acc (list str))) -> (list str)
@@ -1589,30 +1774,34 @@
 ;; Run the complete fail-closed manifest self-audit; returns list of error strings (nil = PASS).
 ;; In --trusted-mode when cand-mf-edited is true, active AST string literals in candidate check-lean-extraction.aln
 ;; permit [TRUST-DEFER] on domain additions/renames/deletions (comments & unparseable manifests fail closed).
-(def- audit-manifest ((root str) (entries (list CheckEntry)) (cand-mf-edited bool)) -> (list str) (!io !fs-ro !exec !try)
+(def- audit-manifest ((root str) (entries (list CheckEntry)) (cand-mf-edited bool))
+  -> (list str) (!io !fs-ro !exec !try)
   (let* ((idx (index-manifest entries (map) (map) (map) (map) nil))
          (exts (at idx 1))
          (scripts (at idx 2))
          (dups (at idx 4))
-         (cand-mf-txt (if cand-mf-edited (read-cand-manifest-text root) ""))
-         (cand-mf (parse-cand-manifest-strings cand-mf-txt))
          (e0 (dup-id-errs dups nil))
          (fs-r (resolve-os-net-fs-under root))
          (e0b (if (eq (car fs-r) 'ok) e0 (cons (cat "manifest entry 'os-extract-net-freestanding': " (cdr fs-r)) e0)))
-         (e1 (check-manifest-paths-exist root entries cand-mf e0b))
-         (r-lean (worktree-files-for-audit root 'lean))
-         (r-chk (worktree-files-for-audit root 'ext-script))
-         (e2 (if (car r-lean)
-               (check-uncovered-lean root (cdr r-lean) exts cand-mf e1)
-               (cons "find/git-ls *.lean failed during --check-manifest" e1)))
-         (e3 (if (car r-chk)
-               (check-uncovered-scripts root (cdr r-chk) scripts cand-mf e2)
-               (cons "find/git-ls check*extraction.aln failed during --check-manifest" e2)))
-         (rv-txt (read-repo-regular-file-or root "bench/verify/run_verify.aln" ""))
-         (e4 (if (fx= (len rv-txt) 0)
-               (cons "cannot read bench/verify/run_verify.aln during --check-manifest" e3)
-               (scan-rv-generated-paths (s/split-lines rv-txt) exts cand-mf e3))))
-    (reverse e4)))
+         (scan (audit-worktree-scan root)))
+    (if (not (at scan 0))
+      (reverse (cons "find/git-ls worktree scan failed during --check-manifest" e0b))
+      (let* ((sym-trie (at scan 1))
+             (lean-files (at scan 2))
+             (chk-files (at scan 3))
+             (cand-mf-txt (if cand-mf-edited (read-cand-manifest-text root) ""))
+             (cand-mf (parse-cand-manifest-strings cand-mf-txt))
+             (e1 (check-manifest-paths-exist root entries cand-mf e0b))
+             (e2 (check-uncovered-lean root lean-files sym-trie exts cand-mf e1))
+             (e3 (check-uncovered-scripts root chk-files sym-trie scripts cand-mf e2))
+             (rv-rel "bench/verify/run_verify.aln")
+             (rv-txt (if (sym-trie-has-prefix-p sym-trie rv-rel)
+                       ""
+                       (read-regular-file-or (sh/path-join root rv-rel) "")))
+             (e4 (if (fx= (len rv-txt) 0)
+                   (cons "cannot read bench/verify/run_verify.aln during --check-manifest" e3)
+                   (scan-rv-generated-paths (s/split-lines rv-txt) exts cand-mf e3))))
+        (reverse e4)))))
 
 ;; ===========================================================================
 ;; Parallel zero-Lean extraction execution & opt-in --verify-affected-lean
@@ -2063,6 +2252,7 @@
          (bad-dotdot (norm-validate-rel-path "../etc/passwd"))
          (bad-abs (norm-validate-rel-path "/etc/passwd"))
          (bad-ref (resolve-safe-base-sha root "--output=/tmp/pwn"))
+         (nul (cat "lib/" (at (sh/exec-cmd (list "printf" "\\000") "") 1) "x.aln"))
          (m-errs (audit-manifest root mf nil))
          (f0 0)
          (f1 (st-assert (fx>= (len mf) 85) "manifest covers >= 85 deterministic extraction checks (incl. db-mobile & os-whole-cert)" f0))
@@ -2087,10 +2277,25 @@
          (f11 (st-assert (null m-errs)
                (if (null m-errs) "live --check-manifest reports 0 uncovered/missing/symlink paths"
                  (cat "live --check-manifest failed: " (car m-errs)))
-               f10)))
-    (print (if (fx= f11 0) "check-lean-extraction self-test: ALL PASSED"
-             (cat "check-lean-extraction self-test: " (str f11) " FAILED")))
-    (if (fx= f11 0) 0 1)))
+               f10))
+         (f12 (st-assert (and (clean-manifest-path-p "lib/db/types.aln")
+                              (clean-manifest-path-p "lib/browser/")
+                              (clean-manifest-path-p "./") (clean-manifest-path-p " a /...")
+                              (clean-manifest-path-p ".a/b./c")
+                              (fx= (len nul) 10) (not (clean-manifest-path-p nul))
+                              (not (clean-manifest-path-p ""))
+                              (not (clean-manifest-path-p "/"))
+                              (not (clean-manifest-path-p "/etc/passwd"))
+                              (not (clean-manifest-path-p "lib//x"))
+                              (not (clean-manifest-path-p "lib/x//"))
+                              (not (clean-manifest-path-p "lib/./x"))
+                              (not (clean-manifest-path-p "lib/../x"))
+                              (not (clean-manifest-path-p "."))
+                              (not (clean-manifest-path-p "..")))
+               "manifest paths must be clean repo-relative spellings" f11)))
+    (print (if (fx= f12 0) "check-lean-extraction self-test: ALL PASSED"
+             (cat "check-lean-extraction self-test: " (str f12) " FAILED")))
+    (if (fx= f12 0) 0 1)))
 
 ;; ===========================================================================
 ;; CLI entrypoint
