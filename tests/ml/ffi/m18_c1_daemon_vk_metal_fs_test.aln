@@ -1,0 +1,1699 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/m18_c1_daemon_vk_metal_fs_test.aln -- Direct C-ABI, parity, boundary, differential,
+;;; zero-UND, STV_HIDDEN, and Clang trapping UBSan verification suite for Wave C1 freestanding leaves:
+;;;   - ext/ml/kernels/rt_vk_metal_leaves.aln (Metal planning/bounds/slot/pool leaves; Vulkan leaves live in vulkan_spirv_leaves.aln)
+;;;   - ext/ml/kernels/rt_daemon_leaves.aln (protocol/batch/FP8/kernel/dist/pool/FILL_RAND leaves)
+;;;   - ext/ml/kernels/rt_daemon_parse_leaves.aln (55-verb compute + FP8/DIST/TBE/misc/IO/CLI parsers)
+;;; plus: >= 64-item >= 2^60 regressions of every looping 64-bit leaf, an objdump CFG audit that no 64-bit boxing call sits
+;;; in a loop body, raw-int export-c i64 lint + INT64_MAX/INT64_MIN probes, the sort-based duplicate check (adversarial
+;;; clustering + randomized differential), non-regular-destination refusal (symlink/FIFO/dir), leafless fail-closed
+;;; diagnostics, live CPU daemon error-precedence differentials, and the caller-wiring guard for all runtime callers.
+
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
+
+;; Fails closed with label when cond is false.
+(def- check! ((lbl str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (tk/fail! (cat "m18_c1_daemon_vk_metal_fs_test: " lbl)) 1)))
+
+;; Finds a repo-local tool under build/ or falls back to PATH.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((local (cat "build/" name)))
+    (if (sh/exec-p local)
+      local
+      (let ((w (sh/which name)))
+        (if (null w) (error (cat "m18_c1_fs_test: required tool not found: " name)) (str w))))))
+
+;; Builds all three C1 freestanding leaf .o files (all with STV_HIDDEN) via the production builder into dir and returns
+;; their paths as (vk-metal daemon parse).
+(def- build-c1-objects! ((dir str)) -> (list str) (!io !fs !fs-ro !exec)
+  (let ((r (rb/build-c1-leaf-objs "." dir)))
+    (check! (cat "rb/build-c1-leaf-objs: " (str (cdr r))) (eq (car r) 'ok))
+    (cdr (cdr r))))
+
+;; Verifies nm -u is empty on every object path in objs.
+(def- audit-nm-u-loop! ((nm str) (objs (list str))) -> i64 (!io !exec)
+  (if (null objs)
+    0
+    (let* ((o (car objs))
+           (r (sh/exec-cmd (list nm "-u" o) "")))
+      (check! (cat "nm -u clean on " o ": " (at r 1))
+        (and (fx= (at r 0) 0) (fx= (len (s/trim (at r 1))) 0)))
+      (audit-nm-u-loop! nm (cdr objs)))))
+
+;; Counts defined GLOBAL symbols in readelf -sW lines that are NOT HIDDEN; returns (pair total-global non-hidden).
+(def- scan-readelf-lines ((lines (list str)) (tot i64) (bad i64)) -> (pair i64 i64)
+  (if (null lines)
+    (cons tot bad)
+    (let ((ws (s/split-ws (car lines))))
+      (if (and (fx>= (len ws) 8) (equal (nth 4 ws) "GLOBAL") (not (equal (nth 6 ws) "UND")))
+        (scan-readelf-lines (cdr lines) (fx+ tot 1)
+                            (if (equal (nth 5 ws) "HIDDEN") bad (fx+ bad 1)))
+        (scan-readelf-lines (cdr lines) tot bad)))))
+
+;; Verifies every defined GLOBAL symbol in every object of objs has STV_HIDDEN visibility.
+(def- audit-readelf-hidden-loop! ((re str) (objs (list str))) -> i64 (!io !exec)
+  (if (null objs)
+    0
+    (let* ((o (car objs))
+           (r (sh/exec-cmd (list re "-sW" o) ""))
+           (counts (scan-readelf-lines (s/split-lines (at r 1)) 0 0)))
+      (check! (cat "readelf -sW all GLOBAL defined symbols HIDDEN in " o
+                   " (total=" (str (car counts)) ", non-hidden=" (str (cdr counts)) ")")
+        (and (fx= (at r 0) 0) (fx> (car counts) 0) (fx= (cdr counts) 0)))
+      (audit-readelf-hidden-loop! re (cdr objs)))))
+
+;; Links a fresh shared library containing all 3 leaf objects and checks nm -D exports zero leaf symbols.
+(def- audit-fresh-dso! ((dir str) (nm str) (cc str) (objs (list str))) -> i64 (!io !fs !exec)
+  (let* ((stub-c (sh/path-join dir "dso_stub.c"))
+         (dso (sh/path-join dir "libfresh_c1_audit.so"))
+         (_w (write-file stub-c
+               (cat "extern int dm_fs_compute_verb_id(const char *);\n"
+                    "extern long long mtl_as_make_handle(long long, long long);\n"
+                    "__attribute__((visibility(\"default\"))) int c1_audit_entry(const char *s) {\n"
+                    "  return dm_fs_compute_verb_id(s) + (int)(mtl_as_make_handle(1, 2) & 7);\n}\n")))
+         (br (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-fvisibility=hidden" stub-c)
+                                  objs (list "-o" dso)) ""))
+         (_bc (check! (cat "link fresh audit .so: " (at br 2)) (fx= (at br 0) 0)))
+         (rd (sh/exec-cmd (list nm "-D" dso) ""))
+         (out (at rd 1)))
+    (check! (cat "fresh .so nm -D leaks 0 C1 leaf symbols: " out)
+      (and (fx= (at rd 0) 0)
+           (s/contains out "c1_audit_entry")
+           (not (s/contains out "vml_as_"))
+           (not (s/contains out "mtl_as_"))
+           (not (s/contains out "dm_fs_"))))
+    (print "[PASS] nm -D on freshly linked .so: 0 leaked C1 leaf symbols")
+    0))
+
+;; Audits nm -u (must be empty), readelf -sW (ALL defined globals HIDDEN on all 3 .o), and nm -D on a fresh .so.
+(def- audit-leaf-objs! ((dir str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((nm (sh/which "nm"))
+        (re (sh/which "readelf"))
+        (cc (let ((g (sh/which "gcc"))) (if (not (null g)) g (sh/which "clang")))))
+    (if (null nm)
+      (print "[SKIP] nm -u audit: nm not found")
+      (progn
+        (audit-nm-u-loop! (str nm) objs)
+        (print "[PASS] nm -u empty (0 UND) on all 3 C1 freestanding leaf objects")))
+    (if (null re)
+      (print "[SKIP] readelf visibility audit: readelf not found")
+      (progn
+        (audit-readelf-hidden-loop! (str re) objs)
+        (print "[PASS] readelf -sW: 100% STV_HIDDEN on all 3 C1 freestanding leaf objects")))
+    (if (and (not (null nm)) (not (null cc)))
+      (audit-fresh-dso! dir (str nm) (str cc) objs)
+      (print "[SKIP] fresh .so nm -D audit: nm or C compiler not found"))
+    (if (and (not (null nm)) (sh/file-p "ext/ml/build/libalien_ml_rt.so"))
+      (let* ((rd (sh/exec-cmd (list (str nm) "-D" "ext/ml/build/libalien_ml_rt.so") ""))
+             (out (at rd 1)))
+        (check! "0 leaked leaf symbols in ext/ml/build/libalien_ml_rt.so"
+          (and (fx= (at rd 0) 0)
+               (not (s/contains out "vml_as_"))
+                   (not (s/contains out "mtl_as_"))
+               (not (s/contains out "dm_fs_"))))
+        (print "[PASS] nm -D ext/ml/build/libalien_ml_rt.so: 0 leaked C1 leaf symbols"))
+      (print "[SKIP] ext/ml/build/libalien_ml_rt.so nm -D audit: shared library not built"))
+    0))
+
+;; Returns C11 header + extern declarations matching the exact live exported ABI of all 3 leaf objects.
+(def- probe-c-header () -> str
+  (cat
+    "#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <math.h>\n"
+    "typedef struct { int32_t vid, err_kind, nrefs, opt_none_mask, allow_mmap_mask, nref_ok, dt, _p1;"
+    " uint64_t refs[6]; int64_t ints[10]; int64_t shape[8]; int64_t in_st[8]; int64_t out_st[8]; } RtDmComputeParsed;\n"
+    "typedef struct { int32_t ro_idx, mut_idx; } RtAlias;\n"
+    "extern int64_t vml_as_mul_ovf(int64_t a, int64_t b);\n"
+    "extern int64_t vml_as_udiv32(int64_t a, int64_t b);\n"
+    "extern int64_t vml_as_divides32(int64_t a, int64_t b);\n"
+    "extern int64_t mtl_as_resolve_slot(int64_t h, const uint8_t *s, int64_t l, int64_t pk);\n"
+    "extern int64_t mtl_as_alloc_slot(const uint8_t *s, int64_t l, int64_t st, int64_t off);\n"
+    "extern int64_t mtl_as_make_handle(int64_t idx, int64_t gen);\n"
+    "extern int64_t mtl_as_round_alloc(int64_t nbytes);\n"
+    "extern int64_t mtl_as_dim_ok(int64_t v);\n"
+    "extern int64_t mtl_as_pool_can_admit(int64_t alloc_bytes, int64_t pool_len, int64_t cached_bytes);\n"
+    "extern int64_t mtl_as_plan_op(const uint8_t *req, int64_t rlen, uint8_t *out, int64_t olen);\n"
+    "extern int32_t dm_fs_hex_decode(const char *hex, uint8_t *out, int64_t nbytes);\n"
+    "extern int64_t dm_fs_hex_encode(const uint8_t *src, int64_t nbytes, char *out);\n"
+    "extern int32_t dm_fs_parse_header3(char *line, char **out4);\n"
+    "extern int64_t dm_fs_clean_append(char *buf, int64_t cap, int64_t pos, const char *src);\n"
+    "extern int64_t dm_fs_fmt_ok_u64(char *buf, uint64_t req_id, uint64_t val);\n"
+    "extern int32_t dm_fs_host_bucket_for(uint64_t req, size_t *out_sz);\n"
+    "extern int32_t dm_fs_fill_rand_cpu(int32_t dt, int64_t numel, uint32_t seed, float sc, void *dst);\n"
+    "extern int32_t dm_fs_parse_ref(const char *tok, int32_t in_b, const uint64_t *reg_h, int32_t cur_op, uint64_t *out_h);\n"
+    "extern int32_t dm_fs_parse_karg_hdr(const char *spec, int32_t in_b, const uint64_t *reg_h, int32_t cur_op, int64_t *out4);\n"
+    "extern int32_t dm_fs_ext_multi_disallowed(const char *v);\n"
+    "extern int32_t dm_fs_is_big_ext_verb(const char *v);\n"
+    "extern int32_t dm_fs_ext_verb_mmap_handles(const char *v, char **toks, int32_t ntoks, uint64_t *out_hs, int32_t max_out);\n"
+    "extern int32_t dm_fs_batch_split_lines(char *raw, int64_t raw_len, int32_t allow_semi, char **lines, int32_t max_lines);\n"
+    "extern int32_t dm_fs_batch_parse_hdr(char **toks, int32_t ntoks, int32_t is_outputs, int64_t max_n, uint64_t *out_vals, int32_t *ht, int32_t ht_cap);\n"
+    "extern int32_t dm_fs_batch_scan_op_refs(char **ot, int32_t nti, int32_t cur_op, int32_t *last_use, uint64_t *out_hs, int32_t max_hs);\n"
+    "extern int32_t dm_fs_batch_build_expire(int32_t k, const uint8_t *reg_out, const int32_t *last_use, int32_t *eh, int32_t *en);\n"
+    "extern int32_t dm_fs_batch_parse_klaunch(char **ot, int32_t nti, int64_t *out10);\n"
+    "extern int64_t dm_fs_batch_fmt_outputs(char *buf, const uint64_t *out_regs, int64_t no, const uint64_t *reg_h);\n"
+    "extern int32_t dm_fs_fp8_validate(int32_t vid, const int64_t *ints, const uint64_t *sm);\n"
+    "extern int32_t dm_fs_parse_kload(char **toks, int32_t ntoks, int64_t *out_hdr, RtAlias *out_al);\n"
+    "extern int32_t dm_fs_check_dist_slice(int64_t off, int64_t numel, int32_t es, uint64_t in_p, int64_t in_n, uint64_t out_p, int64_t out_n, uint64_t *out_ptrs);\n"
+    "extern int32_t dm_fs_check_cuda_gemm_bmm(int32_t is_bmm, int64_t B, int64_t M, int64_t N, int64_t K, int64_t an, int64_t bn, int64_t *out_mn);\n"
+    "extern int32_t dm_fs_compute_verb_id(const char *v);\n"
+    "extern int32_t dm_fs_parse_compute_op(char **toks, int32_t ntoks, int32_t in_b, const uint64_t *reg_h, int32_t cur_op, int32_t is_cuda, RtDmComputeParsed *out);\n"
+    "extern int32_t dm_fs_parse_fp8_rpc(const char *v, char **toks, int32_t ntoks, uint64_t *out_h, int64_t *out_i);\n"
+    "extern int32_t dm_fs_parse_dist_verb(const char *v, char **toks, int32_t ntoks, int64_t *out_i, uint64_t *out_h);\n"
+    "extern int32_t dm_fs_parse_tbe_bwd(int32_t is_sr, char **toks, int32_t ntoks, uint64_t *out_h, int64_t *out_i);\n"
+    "extern int32_t dm_fs_parse_dist_a2av(int32_t is_q, char **dtoks, int32_t nr, int32_t max_w, int64_t *out_hdr, int64_t *ss, int64_t *rs);\n"
+    "extern int32_t dm_fs_parse_epoch_pop(const char *rest, int32_t max_slots, uint64_t *keep_h, int32_t nkeep_in);\n"
+    "extern int32_t dm_fs_parse_misc_verb(const char *v, char **toks, int32_t ntoks, int64_t *out_i, uint64_t *out_h);\n"
+    "extern int32_t dm_fs_parse_io_verb(const char *v, char **toks, int32_t ntoks, uint64_t def_shm, uint64_t *out4);\n"
+    "extern int32_t dm_fs_parse_cli(int32_t argc, char **argv, const char *env_dev, int64_t *out4);\n"
+    "static int g_fail = 0;\n"
+    "#define CHK(c) do { if (!(c)) { fprintf(stderr, \"FAIL line %d: %s\\n\", __LINE__, #c); g_fail++; } } while (0)\n"))
+
+;; Returns C11 test functions for wire, bucketing, FILL_RAND, batch, ANN_SEARCH >32, TBE/CLI/NULL guards.
+(def- probe-c-daemon () -> str
+  (cat
+    "static int ref_bucket(size_t req, size_t *out_sz) {\n"
+    "  if (req <= 64u) { *out_sz = 64u; return 0; }\n"
+    "  if (req <= 128u) { *out_sz = 128u; return 1; }\n"
+    "  if (req > (16ULL << 20)) { *out_sz = (req + 63u) & ~(size_t)63u; return -1; }\n"
+    "  int msb = 63 - __builtin_clzll((unsigned long long)(req - 1u));\n"
+    "  size_t mid = (size_t)3u << (msb - 1);\n"
+    "  if (req <= mid) { *out_sz = mid; return (msb - 7) * 2 + 2; }\n"
+    "  *out_sz = (size_t)1u << (msb + 1); return (msb - 7) * 2 + 3;\n"
+    "}\n"
+    "static uint16_t ref_bf16(float x) {\n"
+    "  uint32_t u = 0; memcpy(&u, &x, 4);\n"
+    "  if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);\n"
+    "  return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);\n"
+    "}\n"
+    "static void test_daemon_wire_and_bounds(void) {\n"
+    "  uint8_t hb[4] = {0}; char he[16] = {0};\n"
+    "  CHK(dm_fs_hex_decode(\"deadBEEF\", hb, 4) == 0 && hb[0] == 0xDE && hb[3] == 0xEF);\n"
+    "  CHK(dm_fs_hex_decode(\"dead\", hb, 4) == -1 && dm_fs_hex_decode(\"zz000000\", hb, 4) == -2);\n"
+    "  CHK(dm_fs_hex_decode(NULL, hb, 4) == -1 && dm_fs_hex_decode(\"00\", NULL, 1) == -1);\n"
+    "  CHK(dm_fs_hex_decode(\"00\", hb, -1) == -1 && dm_fs_hex_decode(\"00\", hb, INT64_MAX) == -1);\n"
+    "  CHK(dm_fs_hex_encode(hb, 4, he) == 8 && strcmp(he, \"deadbeef\") == 0);\n"
+    "  CHK(dm_fs_hex_encode(NULL, 4, he) == 0 && dm_fs_hex_encode(hb, 0, he) == 0 && he[0] == 0);\n"
+    "  char cl[32] = {0}; int64_t pos = dm_fs_clean_append(cl, sizeof(cl), 0, \"ok\\r\\n\\x7fX\");\n"
+    "  cl[pos] = 0; CHK(strcmp(cl, \"ok???X\") == 0);\n"
+    "  CHK(dm_fs_clean_append(cl, sizeof(cl), -5, \"abc\") == 0 && dm_fs_clean_append(cl, 4, 4, \"abc\") == 4);\n"
+    "  char okb[64] = {0}; int64_t okn = dm_fs_fmt_ok_u64(okb, 42, UINT64_MAX);\n"
+    "  okb[okn] = 0; CHK(strcmp(okb, \"OK 42 18446744073709551615\\n\") == 0);\n"
+    "  char ln[] = \"  V1  77  PING   extra arg\"; char *h4[4] = {0};\n"
+    "  CHK(dm_fs_parse_header3(ln, h4) == 1 && strcmp(h4[0], \"V1\") == 0 && strcmp(h4[2], \"PING\") == 0 && strcmp(h4[3], \"extra arg\") == 0);\n"
+    "  size_t s1 = 0, s2 = 0;\n"
+    "  const size_t sizes[] = {0,1,63,64,65,128,129,192,193,256,257,384,512,4095,4096,12582912,16777216,16777217,33554432};\n"
+    "  for (size_t i = 0; i < sizeof(sizes)/sizeof(sizes[0]); ++i) {\n"
+    "    int b1 = dm_fs_host_bucket_for(sizes[i], &s1), b2 = ref_bucket(sizes[i], &s2);\n"
+    "    CHK(b1 == b2 && s1 == s2);\n"
+    "  }\n"
+    "  CHK(dm_fs_host_bucket_for(100, NULL) == -1);\n"
+    "  CHK(dm_fs_host_bucket_for(UINT64_MAX, &s1) == -1 && s1 == 0);\n"
+    "  float fa[16]; uint16_t ba[16]; uint32_t ua[16];\n"
+    "  CHK(dm_fs_fill_rand_cpu(0, 16, 12345u, 0.5f, fa) == 0);\n"
+    "  CHK(dm_fs_fill_rand_cpu(8, 16, 12345u, 0.5f, ba) == 0);\n"
+    "  CHK(dm_fs_fill_rand_cpu(3, 16, 12345u, 0.5f, ua) == 0);\n"
+    "  CHK(dm_fs_fill_rand_cpu(99, 16, 12345u, 0.5f, ua) == -1 && dm_fs_fill_rand_cpu(0, 16, 1u, 1.0f, NULL) == -1);\n"
+    "  float sc2 = 0.5f * 4.656612873077393e-10f;\n"
+    "  uint32_t sp1 = 12345u * 0x9E3779B9u, sp2 = 12345u * 0xC2B2AE35u;\n"
+    "  for (int i = 0; i < 16; ++i) {\n"
+    "    uint32_t x = ((uint32_t)i + sp1) * 0x9E3779B1u;\n"
+    "    x = (x ^ (x >> 16)) * 0x85EBCA6Bu; x = ((x ^ (x >> 13)) ^ sp2) * 0xC2B2AE35u; x ^= x >> 16;\n"
+    "    float ef = (float)(int32_t)x * sc2;\n"
+    "    CHK(ua[i] == x && memcmp(&fa[i], &ef, 4) == 0 && ba[i] == ref_bf16(ef));\n"
+    "  }\n"
+    "}\n"
+    "static void test_daemon_batch_ann_tbe_cli(void) {\n"
+    "  char raw_unterm[8] = {'A','B','\\n','C','D','X','Y','Z'};\n"
+    "  char *lns[4] = {0};\n"
+    "  CHK(dm_fs_batch_split_lines(raw_unterm, 5, 0, lns, 4) == 2 && lns[0] == raw_unterm && lns[1] == raw_unterm + 3);\n"
+    "  CHK(raw_unterm[5] == 'X');\n"
+    "  char *htoks[520]; char hbufs[520][16]; uint64_t hvals[520]; int32_t htab[2048];\n"
+    "  htoks[0] = \"DONATE\"; htoks[1] = \"512\";\n"
+    "  for (int i = 0; i < 512; ++i) { snprintf(hbufs[i], 16, \"%d\", i + 1000); htoks[2 + i] = hbufs[i]; }\n"
+    "  CHK(dm_fs_batch_parse_hdr(htoks, 514, 0, 4096, hvals, htab, 2048) == 512 && hvals[511] == 1511);\n"
+    "  htoks[2 + 300] = htoks[2 + 17];\n"
+    "  CHK(dm_fs_batch_parse_hdr(htoks, 514, 0, 4096, hvals, htab, 2048) == -(300 + 2));\n"
+    "  uint8_t ro[4] = {0, 0, 0, 1}; int32_t lu_ok[4] = {1, 2, 3, 3}, lu_bad[4] = {1, 9, 3, 3}, eh[4], en[4];\n"
+    "  CHK(dm_fs_batch_build_expire(4, ro, lu_ok, eh, en) == 2);\n"
+    "  CHK(dm_fs_batch_build_expire(4, ro, lu_bad, eh, en) == -1);\n"
+    "  CHK(dm_fs_batch_build_expire(4, NULL, lu_ok, eh, en) == -1);\n"
+    "  char *ann_toks[48]; char ann_opt[40][24];\n"
+    "  ann_toks[0]=\"V1\"; ann_toks[1]=\"1\"; ann_toks[2]=\"ANN_SEARCH\"; ann_toks[3]=\"1\";\n"
+    "  ann_toks[4]=\"h:10\"; ann_toks[5]=\"8\"; ann_toks[6]=\"4\";\n"
+    "  for (int i = 0; i < 36; ++i) { snprintf(ann_opt[i], 24, i % 2 ? \"rerank_src=h:%d\" : \"filter=h:%d\", 100 + i); ann_toks[7 + i] = ann_opt[i]; }\n"
+    "  uint64_t ahs[40] = {0};\n"
+    "  CHK(dm_fs_ext_verb_mmap_handles(\"ANN_SEARCH\", ann_toks, 43, ahs, 32) == -1);\n"
+    "  CHK(dm_fs_ext_verb_mmap_handles(\"ANN_SEARCH\", ann_toks, 43, ahs, 40) == 37 && ahs[0] == 10 && ahs[36] == 135);\n"
+    "  int64_t mi[6] = {0}; uint64_t mh[6] = {0};\n"
+    "  char *tq_ok1[] = {\"V1\",\"1\",\"TBE_QUANT_PACK\",\"h:5\",\"10\",\"16\",\"e4m3fn\"};\n"
+    "  CHK(dm_fs_parse_misc_verb(\"TBE_QUANT_PACK\", tq_ok1, 7, mi, mh) == 13 && mi[3] == 1 && mi[2] == 0);\n"
+    "  char *tq_ok2[] = {\"V1\",\"1\",\"TBE_QUANT_PACK\",\"h:5\",\"10\",\"16\",\"4\"};\n"
+    "  CHK(dm_fs_parse_misc_verb(\"TBE_QUANT_PACK\", tq_ok2, 7, mi, mh) == 13 && mi[3] == 0 && mi[2] == 4);\n"
+    "  char *tq_bad1[] = {\"V1\",\"1\",\"TBE_QUANT_PACK\",\"h:5\",\"10\",\"16\",\"FP8\"};\n"
+    "  char *tq_bad2[] = {\"V1\",\"1\",\"TBE_QUANT_PACK\",\"h:5\",\"10\",\"16\",\"fp8_e4m3\"};\n"
+    "  char *tq_bad3[] = {\"V1\",\"1\",\"TBE_QUANT_PACK\",\"h:5\",\"10\",\"16\",\"100\"};\n"
+    "  char *tq_bad4[] = {\"V1\",\"1\",\"TBE_QUANT_PACK\",\"h:5\",\"10\",\"16\",\"4294967300\"};\n"
+    "  CHK(dm_fs_parse_misc_verb(\"TBE_QUANT_PACK\", tq_bad1, 7, mi, mh) == -1);\n"
+    "  CHK(dm_fs_parse_misc_verb(\"TBE_QUANT_PACK\", tq_bad2, 7, mi, mh) == -1);\n"
+    "  CHK(dm_fs_parse_misc_verb(\"TBE_QUANT_PACK\", tq_bad3, 7, mi, mh) == 13 && mi[3] == 0 && mi[2] == 100);\n"
+    "  CHK(dm_fs_parse_misc_verb(\"TBE_QUANT_PACK\", tq_bad4, 7, mi, mh) == 13 && mi[3] == 0 && mi[2] == 4294967300LL);\n"
+    "  char *cp_ok[] = {\"V1\",\"1\",\"CU_POOL_CAP\",\"16777216\"};\n"
+    "  char *cp_hi[] = {\"V1\",\"1\",\"CU_POOL_CAP\",\"16777217\"};\n"
+    "  char *cp_10[] = {\"V1\",\"1\",\"CU_POOL_TRIM\",\"0000000001\"};\n"
+    "  CHK(dm_fs_parse_misc_verb(\"CU_POOL_CAP\", cp_ok, 4, mi, mh) == 11 && mi[0] == 16777216);\n"
+    "  CHK(dm_fs_parse_misc_verb(\"CU_POOL_CAP\", cp_hi, 4, mi, mh) == -1);\n"
+    "  CHK(dm_fs_parse_misc_verb(\"CU_POOL_TRIM\", cp_10, 4, mi, mh) == -1);\n"
+    "  int64_t cli4[4] = {0};\n"
+    "  char *av_ok[] = {\"rt\", \"--device\", \"cuda:2\"};\n"
+    "  char *av_vk[] = {\"rt\", \"--device\", \"vulkan:99\"};\n"
+    "  char *av_cpu0[] = {\"rt\", \"--device\", \"cpu:0\"};\n"
+    "  char *av_auto0[] = {\"rt\", \"--device\", \"auto:0\"};\n"
+    "  char *av_unk[] = {\"rt\", \"--bogus\"};\n"
+    "  char *av_be[] = {\"rt\", \"--backend\", \"nope\"};\n"
+    "  CHK(dm_fs_parse_cli(3, av_ok, NULL, cli4) == 0 && cli4[0] == 2 && cli4[1] == 2 && cli4[2] == 1);\n"
+    "  CHK(dm_fs_parse_cli(3, av_vk, NULL, cli4) == -5);\n"
+    "  CHK(dm_fs_parse_cli(3, av_cpu0, NULL, cli4) == -3 && cli4[3] == 2);\n"
+    "  CHK(dm_fs_parse_cli(3, av_auto0, NULL, cli4) == -3 && cli4[3] == 2);\n"
+    "  CHK(dm_fs_parse_cli(2, av_unk, NULL, cli4) == -6 && cli4[3] == 1);\n"
+    "  CHK(dm_fs_parse_cli(3, av_be, NULL, cli4) == -4 && cli4[3] == 2);\n"
+    "  CHK(dm_fs_parse_cli(1, av_ok, \"bad\", cli4) == -7);\n"
+    "  CHK(dm_fs_parse_cli(1, NULL, NULL, cli4) == -1 && dm_fs_parse_tbe_bwd(0, NULL, 18, NULL, NULL) == -1);\n"
+    "  CHK(dm_fs_parse_dist_a2av(0, NULL, 4, 8, NULL, NULL, NULL) == 0);\n"
+    "  CHK(dm_fs_parse_dist_verb(\"DIST_INIT\", NULL, 11, NULL, NULL) == 0);\n"
+    "  CHK(dm_fs_fp8_validate(2, NULL, NULL) == -1 && dm_fs_check_dist_slice(0, 1, 4, 0, 1, 0, 1, NULL) == -1);\n"
+    "  CHK(dm_fs_check_cuda_gemm_bmm(0, 1, 1, 1, 1, 1, 1, NULL) == -1);\n"
+    "}\n"))
+
+;; Returns C11 tests covering the Metal leaves (all 15 mtl_as_plan_op ops, boundaries, overflows).
+(def- probe-c-mtl () -> str
+  (cat
+    "static void test_metal_leaves(void) {\n"
+    "  CHK(vml_as_mul_ovf(1LL << 40, 1LL << 30) == 1 && vml_as_mul_ovf(1024, 2048) == 0);\n"
+    "  CHK(vml_as_udiv32(100, 16) == 6 && vml_as_divides32(64, 16) == 1 && vml_as_divides32(65, 16) == 0);\n"
+    "  CHK(mtl_as_make_handle(5, 3) == ((4LL << 12) | 5LL));\n"
+    "  uint8_t vslots[128]; memset(vslots, 0, sizeof(vslots));\n"
+    "  uint64_t vh = (uint64_t)mtl_as_make_handle(1, 0);\n"
+    "  uint64_t vgen = (vh >> 12) & ((UINT64_C(1) << 48) - 1u), vbuf = 0x1234;\n"
+    "  vslots[64 + 0] = 1; memcpy(vslots + 64 + 8, &vgen, 8); memcpy(vslots + 64 + 16, &vbuf, 8);\n"
+    "  int64_t vpk = 64 | (0LL << 16) | (8LL << 24) | (16LL << 32);\n"
+    "  CHK(mtl_as_resolve_slot((int64_t)vh, vslots, sizeof(vslots), vpk) == 1);\n"
+    "  CHK(mtl_as_resolve_slot((int64_t)(vh | (UINT64_C(1) << 60)), vslots, sizeof(vslots), vpk) == -1);\n"
+    "  CHK(mtl_as_resolve_slot((int64_t)vh, vslots, sizeof(vslots), 16 | (0LL << 16) | (12LL << 24) | (16LL << 32)) == -1);\n"
+    "  vslots[64 + 0] = 0; CHK(mtl_as_resolve_slot((int64_t)vh, vslots, sizeof(vslots), vpk) == -1);\n"
+    "  CHK(mtl_as_alloc_slot(vslots, sizeof(vslots), 64, 0) == 0);\n"
+    "  CHK(mtl_as_round_alloc(1) == 16 && mtl_as_round_alloc(300) == 512 && mtl_as_round_alloc(5000) == 8192);\n"
+    "  CHK(mtl_as_dim_ok(16) == 1 && mtl_as_dim_ok(4294966783LL) == 1 && mtl_as_dim_ok(4294966784LL) == 0);\n"
+    "  const int64_t M64 = 67108864LL, M256 = 268435456LL;\n"
+    "  CHK(mtl_as_pool_can_admit(M64, 0, 0) == 1 && mtl_as_pool_can_admit(M64 + 1, 0, 0) == 0);\n"
+    "  CHK(mtl_as_pool_can_admit(4096, 127, 0) == 1 && mtl_as_pool_can_admit(4096, 128, 0) == 0 && mtl_as_pool_can_admit(4096, -1, 0) == 0);\n"
+    "  CHK(mtl_as_pool_can_admit(4096, 1, M256 - 4096) == 1 && mtl_as_pool_can_admit(4096, 1, M256 - 4095) == 0);\n"
+    "  CHK(mtl_as_pool_can_admit(4096, 1, (int64_t)(UINT64_MAX - 100u)) == 0);\n"
+    "  uint64_t req[24]; uint8_t out[80]; uint64_t zb = 0;\n"
+    "  CHK(mtl_as_plan_op((const uint8_t *)req, 100, out, 80) == -2 && mtl_as_plan_op((const uint8_t *)req, 192, out, 40) == -2);\n"
+    "  for (int k = 0; k <= 14; ++k) {\n"
+    "    memset(req, 0, sizeof(req)); memset(out, 0, sizeof(out));\n"
+    "    req[0] = (uint64_t)k; req[1] = 10; req[2] = 20; req[3] = 30; req[4] = 40;\n"
+    "    req[5] = 4096; req[6] = 4096; req[7] = 4096; req[8] = 4096;\n"
+    "    if (k == 0 || k == 1) { req[12] = 4; req[13] = 4; req[14] = 4; }\n"
+    "    else if (k == 2 || k == 3 || k == 4) { req[12] = 4; req[13] = 4; }\n"
+    "    else if (k == 5) { req[12] = 4; req[13] = 32; req[14] = 32; }\n"
+    "    else if (k == 6 || k == 8) { req[12] = 4; req[13] = 8; }\n"
+    "    else if (k == 7) { req[12] = 2; req[13] = 4; req[14] = 8; req[15] = 1; }\n"
+    "    else if (k == 9) { req[12] = 1; req[13] = 4; req[14] = 2; req[15] = 2; req[16] = 4; req[17] = 4; req[18] = 4; }\n"
+    "    else if (k == 10 || k == 11 || k == 13 || k == 14) { req[12] = 16; }\n"
+    "    else if (k == 12) { req[12] = 2; req[13] = 4; req[14] = 8; req[15] = 1; }\n"
+    "    CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == 0);\n"
+    "    req[5] = 0;\n"
+    "    CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -2);\n"
+    "  }\n"
+    "  memset(req, 0, sizeof(req)); req[0] = 0; req[5] = req[6] = req[7] = 64; req[12] = 4; req[13] = 4; req[14] = 0;\n"
+    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == 2);\n"
+    "  memcpy(&zb, out + 64, 8); CHK(zb == 64);\n"
+    "  memset(req, 0, sizeof(req)); req[0] = 5; req[12] = 4; req[13] = 1ULL << 40; req[14] = 32;\n"
+    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -7);\n"
+    "  memset(req, 0, sizeof(req)); req[0] = 7; req[12] = 2; req[13] = 4; req[14] = UINT64_MAX; req[15] = 0;\n"
+    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -2);\n"
+    "  memset(req, 0, sizeof(req)); req[0] = 7; req[12] = 2; req[13] = 4000000000ULL; req[14] = 8; req[15] = 4000000000ULL;\n"
+    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -7);\n"
+    "  memset(req, 0, sizeof(req)); req[0] = 9; req[12]=1; req[13]=4; req[14]=2; req[15]=2; req[16]=8; req[17]=4; req[18]=4;\n"
+    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -2);\n"
+    "  memset(req, 0, sizeof(req)); req[0] = 9; req[12]=1; req[13]=1ULL<<40; req[14]=2; req[15]=2; req[16]=4; req[17]=4; req[18]=4;\n"
+    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -7);\n"
+    "  memset(req, 0, sizeof(req)); req[0] = 13; req[1]=10; req[2]=10; req[5]=64; req[6]=64; req[12]=4;\n"
+    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -2);\n"
+    "}\n"
+    "int main(void) {\n"
+    "  test_daemon_wire_and_bounds();\n"
+    "  test_daemon_batch_ann_tbe_cli();\n"
+    "  test_big_u64_loops();\n"
+    "  test_radix_n4096();\n"
+    "  test_int64_extremes_and_null_entries();\n"
+    "  test_metal_leaves();\n"
+    "  if (g_fail) { fprintf(stderr, \"[FAIL] m18_c1_probe fail=%d\\n\", g_fail); return 1; }\n"
+    "  printf(\"[PASS] m18_c1_probe\\n\"); return 0;\n"
+    "}\n"))
+
+;; C11 tests of every looping 64-bit leaf on >= 64 items >= 2^60 and the sort-based duplicate check (part 1 of 4).
+(def- probe-c-big-1 () -> str
+  (cat
+    "static void fmt_u64(char *dst, uint64_t v) { snprintf(dst, 24, \"%llu\", (unsigned long long)v); }\n"
+    "static void fmt_i64(char *dst, int64_t v) { snprintf(dst, 24, \"%lld\", (long long)v); }\n"
+    "static uint64_t g_rs = 0x9E3779B97F4A7C15ull;\n"
+    "static uint64_t xr(void) { g_rs ^= g_rs << 13; g_rs ^= g_rs >> 7; g_rs ^= g_rs << 17; return g_rs; }\n"
+    "/* Sequential reference for DONATE/OUTPUTS header parsing: -1 parse error, -(i+2) first duplicate index, else count. */\n"
+    "static int32_t ref_hdr(char **toks, int ntoks, uint64_t *out) {\n"
+    "  uint64_t cnt = strtoull(toks[1], NULL, 10);\n"
+    "  if ((uint64_t)ntoks != cnt + 2) return -1;\n"
+    "  for (uint64_t i = 0; i < cnt; ++i) {\n"
+    "    char *e = NULL; uint64_t v = strtoull(toks[2 + i], &e, 10);\n"
+    "    if (!toks[2 + i][0] || *e) return -1;\n"
+    "    out[i] = v;\n"
+    "    for (uint64_t j = 0; j < i; ++j) if (out[j] == v) return -(int32_t)(i + 2);\n"
+    "  }\n"
+    "  return (int32_t)cnt;\n"
+    "}\n"
+    "static void test_big_u64_loops(void) {\n"
+    "  enum { MAXN = 600 };\n"
+    "  static char tb[MAXN][24]; static char *toks[MAXN + 4]; static uint64_t out[MAXN + 4]; static int32_t ht[2 * MAXN + 256];\n"
+    "  static char cnt[16];\n"
+    "  const uint64_t bases[] = {0x9000000000000000ull, 0x7000000000000000ull, 0xF000000000000000ull, 0x1000000000000000ull};\n"
+    "  const int sizes[] = {64, 65, 256, 512};\n"
+    "  for (size_t b = 0; b < 4; ++b) for (size_t s = 0; s < 4; ++s) {\n"
+    "    int n = sizes[s];\n"
+    "    snprintf(cnt, sizeof(cnt), \"%d\", n);\n"
+    "    for (int hdr = 0; hdr < 2; ++hdr) {\n"
+    "      toks[0] = hdr ? \"OUTPUTS\" : \"DONATE\"; toks[1] = cnt;\n"
+    "      for (int i = 0; i < n; ++i) { fmt_u64(tb[i], bases[b] + (uint64_t)i); toks[2 + i] = tb[i]; }\n"
+    "      CHK(dm_fs_batch_parse_hdr(toks, n + 2, hdr, 4096, out, ht, 2 * MAXN + 256) == n);\n"
+    "      int ok = 1; for (int i = 0; i < n; ++i) ok &= (out[i] == bases[b] + (uint64_t)i);\n"
+    "      CHK(ok);\n"
+    "    }\n"
+    "  }\n"
+    "  /* range / precedence: count above max_n, ntoks mismatch, parse error beyond a duplicate loses to the duplicate. */\n"
+    "  toks[0] = \"DONATE\"; toks[1] = \"3\"; toks[2] = \"10\"; toks[3] = \"11\"; toks[4] = \"12\";\n"
+    "  CHK(dm_fs_batch_parse_hdr(toks, 5, 0, 2, out, ht, 262) == -1 && dm_fs_batch_parse_hdr(toks, 4, 0, 8, out, ht, 272) == -1);\n"
+    "  CHK(dm_fs_batch_parse_hdr(toks, 5, 0, INT64_MAX, out, ht, 262) == 3 && dm_fs_batch_parse_hdr(toks, 5, 0, INT64_MIN, out, ht, 262) == -1);\n"
+    "  char *dupbad[] = {\"DONATE\", \"4\", \"7\", \"7\", \"zz\", \"9\"};\n"
+    "  CHK(dm_fs_batch_parse_hdr(dupbad, 6, 0, 8, out, ht, 272) == -3 && out[1] == 7);\n"
+    "  char *badfirst[] = {\"DONATE\", \"3\", \"1\", \"zz\", \"1\"};\n"
+    "  CHK(dm_fs_batch_parse_hdr(badfirst, 5, 0, 8, out, ht, 272) == -1);\n"
+    "  CHK(dm_fs_batch_parse_hdr(toks, 5, 0, 8, out, ht, 261) == -1 && dm_fs_batch_parse_hdr(toks, 5, 0, 8, out, ht, 262) == 3);\n"
+    "  /* Randomized differential vs the sequential reference over small high-bit value pools (many duplicates). */\n"
+    "  for (int it = 0; it < 3000; ++it) {\n"
+    "    int n = (int)(xr() % 40) + 1; uint64_t pool = (xr() % 9) + 1;\n"))
+
+;; C11 tests of every looping 64-bit leaf on >= 64 items >= 2^60 and the sort-based duplicate check (part 2 of 4).
+(def- probe-c-big-2 () -> str
+  (cat
+    "    snprintf(cnt, sizeof(cnt), \"%d\", n);\n"
+    "    toks[0] = (it & 1) ? \"OUTPUTS\" : \"DONATE\"; toks[1] = cnt;\n"
+    "    for (int i = 0; i < n; ++i) {\n"
+    "      uint64_t v = (pool > 6 ? 0x8000000000000000ull : 0x7000000000000000ull) + xr() % pool * 0x1000000000000000ull / 3 + (xr() % pool);\n"
+    "      fmt_u64(tb[i], v); toks[2 + i] = tb[i];\n"
+    "      if (xr() % 97 == 0) { snprintf(tb[i], 24, \"%s\", (xr() & 1) ? \"x1\" : \"\"); }\n"
+    "    }\n"
+    "    static uint64_t ro[MAXN + 4];\n"
+    "    int32_t want = ref_hdr(toks, n + 2, ro), got = dm_fs_batch_parse_hdr(toks, n + 2, it & 1, 4096, out, ht, 2 * MAXN + 256);\n"
+    "    CHK(want == got);\n"
+    "    if (want >= 0 || want <= -2) { int lim = want >= 0 ? want : -(want + 2) + 1; int same = 1; for (int i = 0; i < lim; ++i) same &= (out[i] == ro[i]); CHK(same); }\n"
+    "  }\n"
+    "  /* Adversarial clustering: 512 values that all hit one bucket of the retired open-addressing hash (mask 1023). */\n"
+    "  {\n"
+    "    static uint64_t cv[512]; int nc = 0; const uint64_t kfib = (UINT64_C(2654435769) << 32) | UINT64_C(2135587861);\n"
+    "    for (uint64_t v = 0x9000000000000000ull; nc < 512; ++v) {\n"
+    "      uint64_t h = (((v ^ (v >> 30)) * kfib) >> 32) & 1023u;\n"
+    "      if (h == 37u) cv[nc++] = v;\n"
+    "    }\n"
+    "    toks[0] = \"DONATE\"; toks[1] = \"512\";\n"
+    "    for (int i = 0; i < 512; ++i) { fmt_u64(tb[i], cv[i]); toks[2 + i] = tb[i]; }\n"
+    "    CHK(dm_fs_batch_parse_hdr(toks, 514, 0, 4096, out, ht, 2 * MAXN + 256) == 512);\n"
+    "    toks[2 + 500] = toks[2 + 3];\n"
+    "    CHK(dm_fs_batch_parse_hdr(toks, 514, 0, 4096, out, ht, 2 * MAXN + 256) == -(500 + 2));\n"
+    "    toks[2 + 400] = toks[2 + 9]; toks[2 + 300] = toks[2 + 300 - 1];\n"
+    "    CHK(dm_fs_batch_parse_hdr(toks, 514, 0, 4096, out, ht, 2 * MAXN + 256) == -(300 + 2));\n"
+    "  }\n"
+    "  /* scan_op_refs: 64 external handles >= 2^60 in one op, register refs, kernel-arg slice refs, overflow. */\n"
+    "  {\n"
+    "    static char *ot[80]; static char rb[80][40]; static uint64_t hs[66]; static int32_t lu[128];\n"
+    "    ot[0] = \"OP\";\n"
+    "    for (int i = 0; i < 64; ++i) { char t[24]; fmt_u64(t, 0x9000000000000000ull + (uint64_t)i); snprintf(rb[i], 40, (i & 1) ? \"r:f32:h:%s\" : \"h:%s\", t); ot[1 + i] = rb[i]; }\n"
+    "    memset(hs, 0, sizeof(hs));\n"
+    "    CHK(dm_fs_batch_scan_op_refs(ot, 65, 10, lu, hs, 64) == 64);\n"
+    "    int ok = 1; for (int i = 0; i < 64; ++i) ok &= (hs[i] == 0x9000000000000000ull + (uint64_t)i); CHK(ok);\n"
+    "    CHK(dm_fs_batch_scan_op_refs(ot, 65, 10, lu, hs, 63) == -(1 + 8 * 63));\n"
+    "    ot[1] = \"r:3\"; ot[2] = \"w:f32:r:5\"; for (int i = 0; i < 128; ++i) lu[i] = -1;\n"
+    "    CHK(dm_fs_batch_scan_op_refs(ot, 3, 10, lu, hs, 64) == 0 && lu[3] == 10 && lu[5] == 10);\n"
+    "    ot[1] = \"r:18446744073709551615\"; CHK(dm_fs_batch_scan_op_refs(ot, 2, 10, lu, hs, 64) == -2);\n"
+    "    ot[1] = \"r:10\"; CHK(dm_fs_batch_scan_op_refs(ot, 2, 10, lu, hs, 64) == -2);\n"
+    "    ot[1] = \"h:18446744073709551616\"; CHK(dm_fs_batch_scan_op_refs(ot, 2, 10, lu, hs, 64) == -1);\n"
+    "  }\n"
+    "  /* fmt_outputs: 64 / 300 big handles, max u64, and the INT64_MAX / INT64_MIN count guards. */\n"
+    "  {\n"
+    "    static uint64_t regs[300], rh[300]; static char buf[300 * 22 + 16], want[300 * 22 + 16];\n"))
+
+;; C11 tests of every looping 64-bit leaf on >= 64 items >= 2^60 and the sort-based duplicate check (part 3 of 4).
+(def- probe-c-big-3 () -> str
+  (cat
+    "    for (int n = 64; n <= 300; n += 236) {\n"
+    "      size_t wl = 0; want[0] = 0;\n"
+    "      for (int i = 0; i < n; ++i) {\n"
+    "        regs[i] = (uint64_t)(n - 1 - i); rh[n - 1 - i] = (i == 5) ? UINT64_MAX : 0x9000000000000000ull + (uint64_t)i;\n"
+    "        wl += (size_t)snprintf(want + wl, 24, \"%s%llu\", i ? \" \" : \"\", (unsigned long long)rh[n - 1 - i]);\n"
+    "      }\n"
+    "      memset(buf, 'X', sizeof(buf));\n"
+    "      CHK(dm_fs_batch_fmt_outputs(buf, regs, n, rh) == (int64_t)wl && strcmp(buf, want) == 0);\n"
+    "    }\n"
+    "    memset(buf, 'X', 8);\n"
+    "    CHK(dm_fs_batch_fmt_outputs(buf, regs, INT64_MAX, rh) == 0 && buf[0] == 0);\n"
+    "    memset(buf, 'X', 8);\n"
+    "    CHK(dm_fs_batch_fmt_outputs(buf, regs, INT64_MIN, rh) == 0 && buf[0] == 0);\n"
+    "    memset(buf, 'X', 8);\n"
+    "    CHK(dm_fs_batch_fmt_outputs(buf, regs, 0, rh) == 0 && buf[0] == 0);\n"
+    "  }\n"
+    "  /* ext_verb_mmap_handles: ANN_SEARCH with 64 optional >= 2^60 handles. */\n"
+    "  {\n"
+    "    static char *at[80]; static char ab[80][48]; static uint64_t ah[96];\n"
+    "    at[0] = \"V1\"; at[1] = \"1\"; at[2] = \"ANN_SEARCH\"; at[3] = \"1\"; at[4] = \"h:10\"; at[5] = \"8\"; at[6] = \"4\";\n"
+    "    for (int i = 0; i < 64; ++i) { char t[24]; fmt_u64(t, 0x9000000000000000ull + (uint64_t)i); snprintf(ab[i], 48, (i & 1) ? \"rerank_src=h:%s\" : \"filter=h:%s\", t); at[7 + i] = ab[i]; }\n"
+    "    CHK(dm_fs_ext_verb_mmap_handles(\"ANN_SEARCH\", at, 71, ah, 96) == 65 && ah[0] == 10);\n"
+    "    int ok = 1; for (int i = 0; i < 64; ++i) ok &= (ah[1 + i] == 0x9000000000000000ull + (uint64_t)i); CHK(ok);\n"
+    "    CHK(dm_fs_ext_verb_mmap_handles(\"ANN_SEARCH\", at, 71, ah, 64) == -1);\n"
+    "  }\n"
+    "  /* parse_epoch_pop: 64 and 300 big keep handles in both modes. */\n"
+    "  {\n"
+    "    static char rest[300 * 22 + 16]; static uint64_t kh[300];\n"
+    "    for (int n = 64; n <= 300; n += 236) {\n"
+    "      size_t o = (size_t)snprintf(rest, 24, \"%d\", n);\n"
+    "      for (int i = 0; i < n; ++i) o += (size_t)snprintf(rest + o, 24, \" %llu\", (unsigned long long)(0x9000000000000000ull + (uint64_t)i));\n"
+    "      memset(kh, 0, sizeof(kh));\n"
+    "      CHK(dm_fs_parse_epoch_pop(rest, 4096, kh, -1) == 0 && kh[0] == (uint64_t)n);\n"
+    "      CHK(dm_fs_parse_epoch_pop(rest, 4096, kh, n) == 0);\n"
+    "      int ok = 1; for (int i = 0; i < n; ++i) ok &= (kh[i] == 0x9000000000000000ull + (uint64_t)i); CHK(ok);\n"
+    "      CHK(dm_fs_parse_epoch_pop(rest, 4096, kh, n - 1) == -(2 * (n - 1) + 1) && dm_fs_parse_epoch_pop(rest, 4096, kh, n + 1) == -(2 * n + 1));\n"
+    "    }\n"
+    "    CHK(dm_fs_parse_epoch_pop(\"99999999999999999999\", 4096, kh, -1) == -1 && dm_fs_parse_epoch_pop(\"5000\", 4096, kh, -1) == -1);\n"
+    "    CHK(dm_fs_parse_epoch_pop(\"2 1 x\", 4096, kh, 2) == -4 && dm_fs_parse_epoch_pop(\"2 x 1\", 4096, kh, 2) == -2 && dm_fs_parse_epoch_pop(\"1 5 6\", 4096, kh, 1) == -3);\n"
+    "  }\n"
+    "  /* parse_dist_a2av: W = 64 signed splits near +/-2^62 (plain and quantized layouts). */\n"
+    "  {\n"
+    "    static char *dt[8 + 2 * 64]; static char hb2[8][24]; static char tb2[128][24]; static int64_t hd[8], ss[64], rs[64];\n"
+    "    for (int q = 0; q < 2; ++q) {\n"
+    "      int base = q ? 6 : 4;\n"))
+
+;; C11 tests of every looping 64-bit leaf on >= 64 items >= 2^60 and the sort-based duplicate check (part 4 of 4).
+(def- probe-c-big-4 () -> str
+  (cat
+    "      fmt_i64(hb2[0], 1); fmt_i64(hb2[1], 5); fmt_u64(hb2[2], 0x9000000000000000ull); fmt_i64(hb2[3], q ? 7 : 64);\n"
+    "      fmt_i64(hb2[4], 128); fmt_i64(hb2[5], 64);\n"
+    "      for (int i = 0; i < base; ++i) dt[i] = hb2[i];\n"
+    "      for (int i = 0; i < 128; ++i) { fmt_i64(tb2[i], (i < 64 ? 1 : -1) * (int64_t)(0x7000000000000000ll + i)); dt[base + i] = tb2[i]; }\n"
+    "      memset(hd, 0, sizeof(hd)); memset(ss, 0, sizeof(ss)); memset(rs, 0, sizeof(rs));\n"
+    "      CHK(dm_fs_parse_dist_a2av(q, dt, base + 128, 64, hd, ss, rs) == 1 && hd[3] == 64 && hd[2] == (int64_t)0x9000000000000000ull);\n"
+    "      int ok = 1;\n"
+    "      for (int i = 0; i < 64; ++i) ok &= (ss[i] == 0x7000000000000000ll + i && rs[i] == -(0x7000000000000000ll + 64 + i));\n"
+    "      CHK(ok);\n"
+    "      CHK(dm_fs_parse_dist_a2av(q, dt, base + 127, 64, hd, ss, rs) == 0 && dm_fs_parse_dist_a2av(q, dt, base + 128, 63, hd, ss, rs) == 0);\n"
+    "    }\n"
+    "  }\n"
+    "}\n"))
+
+;; Returns C11 tests of every looping 64-bit leaf on >= 64 items >= 2^60 and the sort-based duplicate check.
+(def- probe-c-big () -> str
+  (cat (probe-c-big-1) (probe-c-big-2) (probe-c-big-3) (probe-c-big-4) (probe-c-radix)))
+
+;; C11 test of the O(n) radix duplicate check at the 4096-handle maximum: reverse-sorted, sorted, clustered (shared low/high
+;; halves) and byte-pattern values >= 2^60, each against the sequential O(n^2) oracle (no duplicate, one duplicate, several
+;; duplicates with the earliest second occurrence winning, a parse error past a duplicate, a parse error before any); the loop
+;; also walks 4096 real token pointers per call.
+(def- probe-c-radix () -> str
+  (cat
+    "static void test_radix_n4096(void) {\n"
+    "  enum { BN = 4096 };\n"
+    "  static char bb[BN][24]; static char *bt[BN + 4]; static uint64_t bo[BN + 4], bro[BN + 4]; static int32_t bht[2 * BN + 256]; static char bcnt[16];\n"
+    "  snprintf(bcnt, sizeof(bcnt), \"%d\", BN);\n"
+    "  for (int mode = 0; mode < 6; ++mode) for (int hdr = 0; hdr < 2; ++hdr) for (int dup = 0; dup < 5; ++dup) {\n"
+    "    bt[0] = hdr ? \"OUTPUTS\" : \"DONATE\"; bt[1] = bcnt;\n"
+    "    for (int i = 0; i < BN; ++i) {\n"
+    "      uint64_t v;\n"
+    "      switch (mode) {\n"
+    "        case 0: v = 0xF000000000000000ull - (uint64_t)i; break;\n"
+    "        case 1: v = 0x9000000000000000ull + (uint64_t)i; break;\n"
+    "        case 2: v = 0x9000000000000000ull + (uint64_t)(i & 7) * 0x100000000ull + (uint64_t)(i >> 3); break;\n"
+    "        case 3: v = 0xC000000000000000ull | ((uint64_t)(i % 64) << 32) | (uint64_t)(i / 64); break;\n"
+    "        case 4: v = ((uint64_t)(BN - 1 - i) << 52) | 0x0123456789ull; break;\n"
+    "        default: v = (uint64_t)(i + 1) * 0x0101010101010101ull; break;\n"
+    "      }\n"
+    "      fmt_u64(bb[i], v); bt[2 + i] = bb[i];\n"
+    "    }\n"
+    "    if (dup == 1) bt[2 + 4000] = bt[2 + 17];\n"
+    "    if (dup == 2) { bt[2 + 3000] = bt[2 + 5]; bt[2 + 1234] = bt[2 + 999]; bt[2 + 4095] = bt[2 + 0]; }\n"
+    "    if (dup == 3) { bt[2 + 2000] = bt[2 + 1]; bt[2 + 3000] = \"zz\"; }\n"
+    "    if (dup == 4) { bt[2 + 40] = \"zz\"; bt[2 + 3000] = bt[2 + 5]; }\n"
+    "    int32_t want = ref_hdr(bt, BN + 2, bro);\n"
+    "    int32_t got = dm_fs_batch_parse_hdr(bt, BN + 2, hdr, 4096, bo, bht, 2 * BN + 256);\n"
+    "    CHK(want == got);\n"
+    "    if (want >= 0) { int same = 1; for (int i = 0; i < BN; ++i) same &= (bo[i] == bro[i]); CHK(same); }\n"
+    "    if (dup == 0) CHK(got == BN);\n"
+    "    if (dup == 1) CHK(got == -(4000 + 2));\n"
+    "    if (dup == 2) CHK(got == -(1234 + 2));\n"
+    "    if (dup == 3) CHK(got == -(2000 + 2));\n"
+    "    if (dup == 4) CHK(got == -1);\n"
+    "  }\n"
+    "  /* scratch below 2*n+256 int32 entries fails closed. */\n"
+    "  bt[0] = \"DONATE\"; bt[1] = bcnt;\n"
+    "  for (int i = 0; i < BN; ++i) { fmt_u64(bb[i], 0x9000000000000000ull + (uint64_t)i); bt[2 + i] = bb[i]; }\n"
+    "  CHK(dm_fs_batch_parse_hdr(bt, BN + 2, 0, 4096, bo, bht, 2 * BN + 255) == -1);\n"
+    "}\n"))
+
+;; C11 INT64_MAX / INT64_MIN, NULL-entry, FILL_RAND and hostile numeric sweep tests (part 1 of 3).
+(def- probe-c-int64-1 () -> str
+  (cat
+    "static void test_int64_extremes_and_null_entries(void) {\n"
+    "  char buf[64]; memset(buf, 0, sizeof(buf));\n"
+    "  /* export-c i64 parameters are raw 64-bit: INT64_MAX / INT64_MIN never hit the 61-bit fixnum silent-0 trap. */\n"
+    "  CHK(dm_fs_clean_append(buf, INT64_MAX, 0, \"abc\") == 3 && memcmp(buf, \"abc\", 3) == 0);\n"
+    "  CHK(dm_fs_clean_append(buf, 64, INT64_MAX, \"x\") == INT64_MAX && dm_fs_clean_append(buf, 64, INT64_MIN, \"x\") == 0);\n"
+    "  CHK(dm_fs_clean_append(buf, INT64_MIN, 5, \"x\") == 5 && dm_fs_clean_append(buf, INT64_MIN, 0, \"x\") == 0);\n"
+    "  CHK(dm_fs_clean_append(buf, INT64_MAX, 0, \"ok\\r\\x7f\") == 4 && memcmp(buf, \"ok??\", 4) == 0);\n"
+    "  float fr[8];\n"
+    "  CHK(dm_fs_fill_rand_cpu(0, INT64_MAX, 1u, 1.0f, fr) == -1 && dm_fs_fill_rand_cpu(0, INT64_MIN, 1u, 1.0f, fr) == -1);\n"
+    "  CHK(dm_fs_fill_rand_cpu(0, 0, 1u, 1.0f, NULL) == 0 && dm_fs_fill_rand_cpu(0, 8, 1u, 1.0f, fr) == 0);\n"
+    "  char raw[] = \"A\\nB;C\"; char *ln[8] = {0};\n"
+    "  CHK(dm_fs_batch_split_lines(raw, INT64_MAX, 1, ln, 8) == 3 && strcmp(ln[0], \"A\") == 0 && strcmp(ln[2], \"C\") == 0);\n"
+    "  char raw2[] = \"A\\nB\"; CHK(dm_fs_batch_split_lines(raw2, INT64_MAX, 0, ln, 8) == -1);\n"
+    "  char raw3[] = \"A\\nB\"; CHK(dm_fs_batch_split_lines(raw3, INT64_MIN, 1, ln, 8) == -1 && dm_fs_batch_split_lines(raw3, -1, 1, ln, 8) == -1);\n"
+    "  char raw4[] = \"A\\nB\\nC\", raw5[] = \"A\\nB\\nC\"; CHK(dm_fs_batch_split_lines(raw4, 5, 0, ln, 8) == 3 && dm_fs_batch_split_lines(raw5, 5, 0, ln, 2) == -2);\n"
+    "  /* hex helpers: INT64_MAX / INT64_MIN and a 4 KiB round trip. */\n"
+    "  uint8_t hb[4] = {0}; char he[16] = {0};\n"
+    "  CHK(dm_fs_hex_decode(\"00\", hb, INT64_MAX) == -1 && dm_fs_hex_decode(\"00\", hb, INT64_MIN) == -1);\n"
+    "  CHK(dm_fs_hex_encode(hb, INT64_MAX, he) == 0 && dm_fs_hex_encode(hb, INT64_MIN, he) == 0);\n"
+    "  {\n"
+    "    static uint8_t rb[4096], rb2[4096]; static char rh[8193];\n"
+    "    for (int i = 0; i < 4096; ++i) rb[i] = (uint8_t)(i * 37 + 11);\n"
+    "    CHK(dm_fs_hex_encode(rb, 4096, rh) == 8192 && dm_fs_hex_decode(rh, rb2, 4096) == 0 && memcmp(rb, rb2, 4096) == 0);\n"
+    "    rh[100] = 'g'; CHK(dm_fs_hex_decode(rh, rb2, 4096) == -2);\n"
+    "  }\n"
+    "  /* FILL_RAND over 100000 elements (loop never allocates) must match the fmix32 reference for every element. */\n"
+    "  {\n"
+    "    static float big[100000]; static uint32_t bu[100000];\n"
+    "    CHK(dm_fs_fill_rand_cpu(0, 100000, 77u, 2.0f, big) == 0 && dm_fs_fill_rand_cpu(3, 100000, 77u, 2.0f, bu) == 0);\n"
+    "    uint32_t sp1 = 77u * 0x9E3779B9u, sp2 = 77u * 0xC2B2AE35u; float sc2 = 2.0f * 4.656612873077393e-10f; int ok = 1;\n"
+    "    for (uint32_t i = 0; i < 100000u; ++i) {\n"
+    "      uint32_t x = (i + sp1) * 0x9E3779B1u; x = (x ^ (x >> 16)) * 0x85EBCA6Bu; x = ((x ^ (x >> 13)) ^ sp2) * 0xC2B2AE35u; x ^= x >> 16;\n"
+    "      float ef = (float)(int32_t)x * sc2; ok &= (bu[i] == x && memcmp(&big[i], &ef, 4) == 0);\n"
+    "    }\n"
+    "    CHK(ok);\n"
+    "  }\n"
+    "  /* fmt_ok_u64 stays exact at both u64 extremes (stack-boxed raw arguments, zero slab use). */\n"
+    "  {\n"
+    "    char ob[64]; int64_t on;\n"
+    "    on = dm_fs_fmt_ok_u64(ob, UINT64_MAX, UINT64_MAX); ob[on] = 0; CHK(strcmp(ob, \"OK 18446744073709551615 18446744073709551615\\n\") == 0);\n"
+    "    on = dm_fs_fmt_ok_u64(ob, 0, 0x9000000000000000ull); ob[on] = 0; CHK(strcmp(ob, \"OK 0 10376293541461622784\\n\") == 0);\n"
+    "    on = dm_fs_fmt_ok_u64(ob, 1ull << 32, (1ull << 32) - 1); ob[on] = 0; CHK(strcmp(ob, \"OK 4294967296 4294967295\\n\") == 0);\n"
+    "  }\n"
+    "  /* KERNEL_LOAD: sparse NULL token entries (alias, kind, numeric, DYN_SMEM) fail closed instead of dereferencing NULL. */\n"
+    "  {\n"))
+
+;; C11 INT64_MAX / INT64_MIN, NULL-entry, FILL_RAND and hostile numeric sweep tests (part 2 of 3).
+(def- probe-c-int64-2 () -> str
+  (cat
+    "    char *kt[14] = {\"V1\", \"1\", \"KERNEL_LOAD\", \"c11\", \"1\", \"8\", \"1\", \"1\", \"0\", \"1\", \"1:2\", \"3\", NULL, NULL}; RtAlias al[4]; int64_t hdr[9];\n"
+    "    memset(hdr, 0, sizeof(hdr));\n"
+    "    char *k0[12]; memcpy(k0, kt, sizeof(k0));\n"
+    "    k0[10] = NULL; CHK(dm_fs_parse_kload(k0, 12, hdr, al) == -9);\n"
+    "    memcpy(k0, kt, sizeof(k0)); k0[3] = NULL; CHK(dm_fs_parse_kload(k0, 12, hdr, al) == -2);\n"
+    "    memcpy(k0, kt, sizeof(k0)); k0[5] = NULL; CHK(dm_fs_parse_kload(k0, 12, hdr, al) == -3);\n"
+    "    memcpy(k0, kt, sizeof(k0)); k0[11] = NULL; CHK(dm_fs_parse_kload(k0, 12, hdr, al) == 0 && hdr[8] == 0);\n"
+    "    char *kd[13] = {\"V1\", \"1\", \"KERNEL_LOAD\", \"ptx\", \"1\", \"8\", \"1\", \"1\", \"0\", \"1\", \"1:2\", \"3\", NULL};\n"
+    "    CHK(dm_fs_parse_kload(kd, 13, hdr, al) == -4);\n"
+    "    char *kn[13] = {\"V1\", \"1\", \"KERNEL_LOAD\", \"ptx\", \"1\", \"8\", \"1\", \"1\", \"0\", \"1\", \"1:2\", \"3\", \"DYN_SMEM=64\"};\n"
+    "    CHK(dm_fs_parse_kload(kn, 13, hdr, al) == 0 && hdr[7] == 64 && hdr[8] == 1 && al[0].ro_idx == 1 && al[0].mut_idx == 2);\n"
+    "  }\n"
+    "  /* Hostile numeric sweeps: every 64-bit slot at INT64_MAX / INT64_MIN / UINT64_MAX never traps (slab or arithmetic). */\n"
+    "  {\n"
+    "    static const char *const nums[] = {\"9223372036854775807\", \"-9223372036854775808\", \"18446744073709551615\", \"1152921504606846976\", \"-1152921504606846977\"};\n"
+    "    char *tk[24]; RtDmComputeParsed cp; uint64_t h6[6] = {0}; int64_t i12[12]; uint64_t h8[8];\n"
+    "    for (int n = 0; n < 5; ++n) {\n"
+    "      tk[0] = \"GEMM\"; tk[1] = \"5\"; tk[2] = \"6\";\n"
+    "      for (int i = 3; i < 8; ++i) tk[i] = (char *)nums[n];\n"
+    "      (void)dm_fs_parse_compute_op(tk, 8, 0, h6, 0, 0, &cp);\n"
+    "      tk[0] = \"BMM\"; for (int i = 3; i < 9; ++i) tk[i] = (char *)nums[n];\n"
+    "      (void)dm_fs_parse_compute_op(tk, 9, 0, h6, 0, 0, &cp);\n"
+    "      tk[0] = \"COPY_STRIDED\"; tk[1] = \"1\"; tk[2] = (char *)nums[n]; tk[3] = (char *)nums[n]; tk[4] = \"4\"; tk[5] = \"4\"; tk[6] = (char *)nums[n]; tk[7] = (char *)nums[n]; tk[8] = \"4\";\n"
+    "      (void)dm_fs_parse_compute_op(tk, 9, 0, h6, 0, 0, &cp);\n"
+    "      tk[0] = \"V1\"; tk[1] = \"1\"; tk[2] = \"FP8_LT_GEMM\"; tk[3] = \"1+9223372036854775807\"; tk[4] = \"2\"; tk[5] = \"3\"; tk[6] = \"0\"; tk[7] = \"0\";\n"
+    "      tk[8] = (char *)nums[n]; tk[9] = (char *)nums[n]; tk[10] = (char *)nums[n];\n"
+    "      (void)dm_fs_parse_fp8_rpc(\"FP8_LT_GEMM\", tk, 11, h8, i12);\n"
+    "      tk[2] = \"FP8_SWIGLU_BF16\"; tk[3] = \"1\"; tk[4] = \"2\"; tk[5] = \"3\"; tk[6] = (char *)nums[n]; tk[7] = (char *)nums[n]; tk[8] = (char *)nums[n];\n"
+    "      (void)dm_fs_parse_fp8_rpc(\"FP8_SWIGLU_BF16\", tk, 9, h8, i12);\n"
+    "      tk[2] = \"FP8_QUANT_BF16\"; tk[3] = \"1\"; tk[4] = \"2\"; tk[5] = \"0\"; tk[6] = (char *)nums[n]; tk[7] = (char *)nums[n];\n"
+    "      (void)dm_fs_parse_fp8_rpc(\"FP8_QUANT_BF16\", tk, 8, h8, i12);\n"
+    "      tk[2] = \"FP8_RESIDUAL_RMSNORM_BF16\"; for (int i = 3; i < 8; ++i) tk[i] = \"1\"; tk[8] = (char *)nums[n]; tk[9] = (char *)nums[n]; tk[10] = \"1e-5\";\n"
+    "      (void)dm_fs_parse_fp8_rpc(\"FP8_RESIDUAL_RMSNORM_BF16\", tk, 11, h8, i12);\n"
+    "      char *tb[22]; tb[0] = \"V1\"; tb[1] = \"1\"; tb[2] = \"TBE_BWD_ADAGRAD\";\n"
+    "      for (int i = 3; i < 22; ++i) tb[i] = (char *)nums[n];\n"
+    "      (void)dm_fs_parse_tbe_bwd(1, tb, 21, h8, i12);\n"
+    "      tk[2] = \"DIST_ALLREDUCE_SLICE\"; for (int i = 3; i < 10; ++i) tk[i] = (char *)nums[n];\n"
+    "      (void)dm_fs_parse_dist_verb(\"DIST_ALLREDUCE_SLICE\", tk, 10, i12, h8);\n"
+    "      tk[2] = \"UPLOAD_INLINE\"; tk[3] = \"f32\"; tk[4] = (char *)nums[n]; tk[5] = \"x\";\n"
+    "      (void)dm_fs_parse_io_verb(\"UPLOAD_INLINE\", tk, 5, 3, h8);\n"
+    "    }\n"
+    "    int64_t ints[8]; uint64_t sm[20]; int64_t oi[12];\n"
+    "    for (int v = 2; v <= 5; ++v) for (int fill = 0; fill < 3; ++fill) {\n"
+    "      for (int i = 0; i < 8; ++i) ints[i] = fill == 0 ? INT64_MAX : fill == 1 ? INT64_MIN : (int64_t)0x9000000000000000ull;\n"
+    "      for (int i = 0; i < 20; ++i) sm[i] = fill == 0 ? UINT64_MAX : fill == 1 ? 0x9000000000000000ull : (uint64_t)(0x7000000000000000ull + (uint64_t)i);\n"))
+
+;; C11 INT64_MAX / INT64_MIN, NULL-entry, FILL_RAND and hostile numeric sweep tests (part 3 of 3).
+(def- probe-c-int64-3 () -> str
+  (cat
+    "      (void)dm_fs_fp8_validate(v, ints, sm);\n"
+    "    }\n"
+    "    uint64_t optrs[2];\n"
+    "    (void)dm_fs_check_dist_slice(INT64_MAX, INT64_MAX, 8, UINT64_MAX, INT64_MAX, UINT64_MAX, INT64_MAX, optrs);\n"
+    "    (void)dm_fs_check_dist_slice(1, INT64_MIN, 8, 0x9000000000000000ull, 5, 0x9000000000000000ull, 5, optrs);\n"
+    "    (void)dm_fs_check_cuda_gemm_bmm(1, INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX, oi);\n"
+    "    (void)dm_fs_check_cuda_gemm_bmm(1, INT64_MIN, 1, 1, 1, 1, 1, oi);\n"
+    "    size_t osz = 0; (void)dm_fs_host_bucket_for(UINT64_MAX, &osz); (void)dm_fs_host_bucket_for(0x9000000000000000ull, &osz);\n"
+    "  }\n"
+    "}\n"))
+
+;; Returns C11 INT64_MAX / INT64_MIN, NULL-entry, FILL_RAND and hostile numeric sweep tests.
+(def- probe-c-int64 () -> str
+  (cat (probe-c-int64-1) (probe-c-int64-2) (probe-c-int64-3)))
+
+;; ---------------------------------------------------------------------------
+;; Static objdump audit: no 64-bit boxing call may sit on a CFG cycle (a loop body) or in a callee of one
+;; ---------------------------------------------------------------------------
+
+;; Parses lowercase hex digits of s[i..] into an i64 (0 on empty).
+(def- hex-val ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let* ((c (char-code-at s i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                    (t -1))))
+      (if (fx< d 0) acc (hex-val s (fx+ i 1) (fx+ (fx* acc 16) d))))))
+
+;; True for the runtime routines whose call may allocate scratch for a >= 2^60 64-bit DATA value (u64/i64 boxing, big-endian
+;; u64 reads). None may sit on a CFG cycle of a leaf or in a callee of one.
+(def- boxing-name-p ((nm str)) -> bool
+  (or (equal nm "rt_fs_u64_to_val") (equal nm "rt_fs_i64_to_val")
+      (equal nm "rt_ffi_read_u64") (equal nm "rt_ffi_read_i64") (equal nm "rt_ffi_read_u64_be")))
+
+;; True for the pointer routines that allocate scratch only for a tagged pointer >= 2^60 (HWASAN-style top-byte tags).
+(def- ptr-boxing-name-p ((nm str)) -> bool
+  (or (equal nm "rt_ffi_ptr_add") (equal nm "rt_ffi_read_ptr")))
+
+;; True for AArch64 conditional branches: b.<cond>, cbz, cbnz, tbz, tbnz.
+(def- a64-cond-op-p ((op str)) -> bool
+  (or (s/starts-with op "b.") (equal op "cbz") (equal op "cbnz") (equal op "tbz") (equal op "tbnz")))
+
+;; Last whitespace token of ws that is a "<symbol[+0xoff]>" label, or "".
+(def- last-label ((ws (list str)) (acc str)) -> str
+  (cond ((null ws) acc)
+        ((and (s/starts-with (car ws) "<") (s/ends-with (car ws) ">")) (last-label (cdr ws) (car ws)))
+        (t (last-label (cdr ws) acc))))
+
+;; The token just before the last "<label>" token of ws (the branch/call target address), or "".
+(def- label-target ((ws (list str)) (prev str) (acc str)) -> str
+  (cond ((null ws) acc)
+        ((and (s/starts-with (car ws) "<") (s/ends-with (car ws) ">")) (label-target (cdr ws) (car ws) prev))
+        (t (label-target (cdr ws) (car ws) acc))))
+
+;; Decodes a `objdump -d --no-show-raw-insn` instruction line (x86-64 or AArch64) into (vec addr kind target callee) or nil.
+;; kind: 0 plain, 1 conditional jump, 2 jmp, 3 call, 4 terminator (ret / ud2 / pause / hlt / indirect br).
+(def- decode-insn ((ln str)) -> any
+  (let ((p (string-find ln ":" 0)))
+    (if (fx< p 1)
+      nil
+      (let* ((cm (string-find ln "//" p))
+             (body (sub ln (fx+ p 1) (if (fx< cm 0) (len ln) cm)))
+             (head (s/trim (sub ln 0 p)))
+             (ws (s/split-ws body))
+             (op0 (if (null ws) "" (car ws)))
+             (op (cond ((equal op0 "callq") "call") ((equal op0 "jmpq") "jmp") ((equal op0 "retq") "ret") (t op0))))
+        (cond
+          ((fx= (len head) 0) nil)
+          ((or (equal op "call") (equal op "jmp") (s/starts-with op "j") (equal op "bl") (equal op "b") (a64-cond-op-p op))
+           (let* ((lab (last-label ws ""))
+                  (tgt (hex-val (label-target ws "" "") 0 0))
+                  (nm (if (fx> (len lab) 1) (sub lab 1 (fx- (len lab) 1)) ""))
+                  (plus (string-find nm "+0x" 0))
+                  (base (if (fx< plus 0) nm (sub nm 0 plus))))
+             (vec (hex-val head 0 0) (cond ((or (equal op "call") (equal op "bl")) 3) ((or (equal op "jmp") (equal op "b")) 2) (t 1)) tgt base)))
+          ((or (equal op "ret") (equal op "ud2") (equal op "pause") (equal op "hlt") (equal op "br") (equal op "brk"))
+           (vec (hex-val head 0 0) 4 0 ""))
+          (t (vec (hex-val head 0 0) 0 0 "")))))))
+
+;; Splits objdump output into (name . instructions-in-order) pairs, one per symbol.
+(def- parse-objdump ((lines (list str)) (cur str) (acc (list (vec any))) (out (list (pair str (list (vec any))))))
+    -> (list (pair str (list (vec any))))
+  (if (null lines)
+    (reverse (if (fx> (len cur) 0) (cons (cons cur (reverse acc)) out) out))
+    (let ((lt (s/trim (car lines))))
+      (if (and (s/ends-with lt ">:") (fx> (string-find lt " <" 0) 0))
+        (let ((a (string-find lt " <" 0)))
+          (parse-objdump (cdr lines) (sub lt (fx+ a 2) (fx- (len lt) 2)) nil
+                         (if (fx> (len cur) 0) (cons (cons cur (reverse acc)) out) out)))
+        (let ((ins (decode-insn (car lines))))
+          (parse-objdump (cdr lines) cur (if (null ins) acc (cons ins acc)) out))))))
+
+;; Builds the addr -> index and index -> instruction maps for one function in a single pass.
+(def- index-insns ((ins (list (vec any))) (i i64) (aidx any) (idx any)) -> (pair any any)
+  (if (null ins)
+    (cons aidx idx)
+    (index-insns (cdr ins) (fx+ i 1) (map-put aidx (at (car ins) 0) i) (map-put idx i (car ins)))))
+
+;; Intra-function successor indices of instruction i.
+(def- succs-of ((idx any) (aidx any) (fname str) (n i64) (i i64)) -> (list i64)
+  (let* ((in (map-get idx i))
+         (kind (at in 1))
+         (fall (if (fx< (fx+ i 1) n) (list (fx+ i 1)) nil))
+         (jt (if (and (equal (at in 3) fname) (map-has aidx (at in 2))) (list (map-get aidx (at in 2))) nil)))
+    (cond ((fx= kind 4) nil) ((fx= kind 2) jt) ((fx= kind 1) (append jt fall)) (t fall))))
+
+;; True iff instruction `start` can reach itself (lies on a CFG cycle): iterative DFS with an explicit stack.
+(def- on-cycle-p ((idx any) (aidx any) (fname str) (n i64) (start i64) (stack (list i64)) (seen any)) -> bool
+  (if (null stack)
+    nil
+    (let ((i (car stack)))
+      (cond
+        ((fx= i start) t)
+        ((map-has seen i) (on-cycle-p idx aidx fname n start (cdr stack) seen))
+        (t (on-cycle-p idx aidx fname n start (append (succs-of idx aidx fname n i) (cdr stack)) (map-put seen i t)))))))
+
+;; Collects (index . callee) for every call (or jmp tail call to another symbol) of one function.
+(def- call-sites ((ins (list (vec any))) (fname str) (i i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (null ins)
+    (reverse acc)
+    (let ((in (car ins)))
+      (call-sites (cdr ins) fname (fx+ i 1)
+                  (if (and (fx> (len (at in 3)) 0)
+                           (or (fx= (at in 1) 3) (and (fx= (at in 1) 2) (not (equal (at in 3) fname)))))
+                    (cons (cons i (at in 3)) acc)
+                    acc)))))
+
+;; Callee names of a call-site list.
+(def- callee-names ((cs (list (pair i64 str))) (acc (list str))) -> (list str)
+  (if (null cs) acc (callee-names (cdr cs) (cons (cdr (car cs)) acc))))
+
+;; True iff nm is a banned routine of audit class kind (0 = 64-bit data boxing, 1 = tagged-pointer boxing).
+(def- hit-p ((kind i64) (nm str)) -> bool (if (fx= kind 0) (boxing-name-p nm) (ptr-boxing-name-p nm)))
+
+;; True iff a user symbol transitively calls a banned routine of class kind (runtime rt_* routines other than the banned
+;; ones stop the walk).
+(def- reaches-boxing-p ((kind i64) (sites any) (todo (list str)) (seen any)) -> bool
+  (if (null todo)
+    nil
+    (let ((f (car todo)))
+      (cond
+        ((map-has seen f) (reaches-boxing-p kind sites (cdr todo) seen))
+        ((hit-p kind f) t)
+        ((s/starts-with f "rt_") (reaches-boxing-p kind sites (cdr todo) seen))
+        (t (reaches-boxing-p kind sites (append (callee-names (map-get-or sites f nil) nil) (cdr todo)) (map-put seen f t)))))))
+
+;; Reports "<fn> loop calls <callee>" for each call on a CFG cycle that boxes or reaches a routine of class kind.
+(def- loop-violations ((kind i64) (fname str) (idx any) (aidx any) (n i64) (sites any) (cs (list (pair i64 str))) (acc (list str)))
+    -> (list str)
+  (if (null cs)
+    acc
+    (let* ((c (car cs)) (callee (cdr c))
+           (bad (and (or (hit-p kind callee)
+                         (and (not (s/starts-with callee "rt_")) (reaches-boxing-p kind sites (list callee) (map))))
+                     (on-cycle-p idx aidx fname n (car c) (succs-of idx aidx fname n (car c)) (map)))))
+      (loop-violations kind fname idx aidx n sites (cdr cs) (if bad (cons (cat fname " loop calls " callee) acc) acc)))))
+
+;; Builds the symbol -> call-site map for every parsed function.
+(def- build-sites ((fns (list (pair str (list (vec any))))) (m any)) -> any
+  (if (null fns) m (build-sites (cdr fns) (map-put m (car (car fns)) (call-sites (cdr (car fns)) (car (car fns)) 0 nil)))))
+
+;; Audits every function of one parsed object and returns all class-kind violations.
+(def- audit-functions ((kind i64) (fns (list (pair str (list (vec any))))) (sites any) (acc (list str))) -> (list str)
+  (if (null fns)
+    acc
+    (let* ((f (car fns)) (nm (car f)) (ins (cdr f)))
+      (if (s/starts-with nm "rt_")
+        (audit-functions kind (cdr fns) sites acc)
+        (let* ((ix (index-insns ins 0 (map) (map))))
+          (audit-functions kind (cdr fns) sites
+                           (loop-violations kind nm (cdr ix) (car ix) (len ins) sites (map-get-or sites nm nil) acc)))))))
+
+;; Counts decoded call instructions (kind 3) over a list of instructions.
+(def- count-calls-in ((ins (list (vec any))) (n i64)) -> i64
+  (if (null ins) n (count-calls-in (cdr ins) (if (fx= (at (car ins) 1) 3) (fx+ n 1) n))))
+
+;; Counts decoded call instructions over every parsed function.
+(def- count-calls ((fns (list (pair str (list (vec any))))) (n i64)) -> i64
+  (if (null fns) n (count-calls (cdr fns) (count-calls-in (cdr (car fns)) n))))
+
+;; Distinct names (one per violation line) of the functions that appear in "<fn> loop calls ..." violation strings.
+(def- violation-fns ((bad (list str)) (acc (list str))) -> (list str)
+  (if (null bad)
+    acc
+    (let* ((v (car bad)) (p (string-find v " loop calls " 0)) (nm (if (fx< p 0) v (sub v 0 p))))
+      (violation-fns (cdr bad) (if (null (member nm acc)) (cons nm acc) acc)))))
+
+;; Runs objdump over obj (x86-64 or AArch64) and fails unless it decodes at least one call edge (so an ISA the decoder does
+;; not understand can never pass vacuously) and no 64-bit DATA boxing routine (u64/i64 boxing, u64/i64/u64_be readers) is
+;; called from a loop body or its callees. The pointer routines rt_ffi_ptr_add / rt_ffi_read_ptr are reported separately: they
+;; box only an address >= 2^60 (a top-byte-tagged pointer the leaf could not dereference), and the probes below walk 4096
+;; real token pointers in every looping parser, so their loops are verified safe rather than banned. Returns the number of
+;; loop functions that read host-supplied pointer arrays.
+(def- audit-no-boxing-in-loops! ((od str) (obj str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (list od "-d" "--no-show-raw-insn" obj) ""))
+         (fns (parse-objdump (s/split-lines (at r 1)) "" nil nil))
+         (sites (build-sites fns (map)))
+         (bad (audit-functions 0 fns sites nil)))
+    (check! (cat "objdump -d " obj " must decode call edges (ISA decoder fail-closed)")
+      (and (fx= (at r 0) 0) (fx> (len fns) 20) (fx> (count-calls fns 0) 0)))
+    (check! (cat "objdump -d " obj " loop audit (no rt_fs_u64_to_val / rt_fs_i64_to_val / u64 / i64 / u64_be readers in loops): "
+                 (string-join bad "; "))
+      (null bad))
+    (len (violation-fns (audit-functions 1 fns sites nil) nil))))
+
+;; ---------------------------------------------------------------------------
+;; export-c i64 lint: every C int64_t parameter must be an `int` (raw 64-bit) Alien parameter
+;; ---------------------------------------------------------------------------
+
+;; Index of the closing quote of the string literal that starts just before i (skips backslash escapes).
+(def- skip-str ((s str) (i i64)) -> i64
+  (let ((c (char-code-at s i)))
+    (cond ((fx= c 92) (skip-str s (fx+ i 2))) ((fx= c 34) (fx+ i 1)) (t (skip-str s (fx+ i 1))))))
+
+;; Index of the next newline at or after i.
+(def- skip-line ((s str) (i i64)) -> i64
+  (if (or (fx>= i (len s)) (fx= (char-code-at s i) 10)) i (skip-line s (fx+ i 1))))
+
+;; Index just past the balanced form whose '(' is at i (string literals and ';' comments skipped).
+(def- form-end ((s str) (i i64) (depth i64)) -> i64
+  (let ((c (char-code-at s i)))
+    (cond
+      ((fx= c 34) (form-end s (skip-str s (fx+ i 1)) depth))
+      ((fx= c 59) (form-end s (skip-line s i) depth))
+      ((fx= c 40) (form-end s (fx+ i 1) (fx+ depth 1)))
+      ((fx= c 41) (if (fx= depth 1) (fx+ i 1) (form-end s (fx+ i 1) (fx- depth 1))))
+      (t (form-end s (fx+ i 1) depth)))))
+
+;; Parses a parameter list text "((a T) (b T) ...)" into (name . type) pairs.
+(def- param-pairs ((txt str) (i i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (let ((j (string-find txt "(" i)))
+    (if (fx< j 0)
+      (reverse acc)
+      (let* ((k (form-end txt j 0))
+             (ws (s/split-ws (sub txt (fx+ j 1) (fx- k 1)))))
+        (param-pairs txt k (if (fx>= (len ws) 2) (cons (cons (nth 0 ws) (nth 1 ws)) acc) acc))))))
+
+;; Returns the param list text "(...)" of `(def <fn> (...)` in src, or "" when absent.
+(def- def-params ((src str) (fn str)) -> str
+  (let ((i (string-find src (cat "(def " fn " (") 0)))
+    (if (fx< i 0) "" (let ((j (string-find src "(" (fx+ i (fx+ (len fn) 5))))) (sub src j (form-end src j 0))))))
+
+;; Checks one export-c form: each `i64` C parameter must be an `int` parameter of the target def.
+(def- lint-export! ((src str) (form str)) -> i64 (!io)
+  (let* ((toks (s/split-ws (sub form 9 (len form))))
+         (fn (if (fx>= (len toks) 2) (nth 1 toks) ""))
+         (pstart (string-find form "((" 0))
+         (cparams (if (fx< pstart 0) nil (param-pairs (sub form pstart (form-end form pstart 0)) 0 nil)))
+         (aparams (param-pairs (def-params src fn) 0 nil)))
+    (lint-i64! src fn cparams aparams)))
+
+;; Looks up a (name . type) pair by name.
+(def- find-pair ((k str) (ps (list (pair str str)))) -> any
+  (cond ((null ps) nil) ((equal k (car (car ps))) (car ps)) (t (find-pair k (cdr ps)))))
+
+;; Every C i64 parameter name must map to an Alien `int` parameter of the same name.
+(def- lint-i64! ((src str) (fn str) (cparams (list (pair str str))) (aparams (list (pair str str)))) -> i64 (!io)
+  (if (null cparams)
+    0
+    (let* ((p (car cparams))
+           (ap (find-pair (car p) aparams)))
+      (if (equal (cdr p) "i64")
+        (check! (cat "export-c " fn " C int64_t param " (car p) " must be an Alien `int` (61-bit fixnum i64 traps outside +/-2^60)")
+          (and (not (null ap)) (equal (cdr ap) "int")))
+        0)
+      (lint-i64! src fn (cdr cparams) aparams))))
+
+;; Walks every export-c form of the leaf source at path.
+(def- lint-exports-from! ((src str) (i i64) (n i64)) -> i64 (!io)
+  (let ((a (string-find src "(export-c \"" i)))
+    (if (fx< a 0)
+      n
+      (let ((e (form-end src a 0)))
+        (lint-export! src (sub src a e))
+        (lint-exports-from! src e (fx+ n 1))))))
+
+;; Lints both daemon leaf sources: >= 20 and >= 8 exports are covered, none may use an i64 Alien parameter for a C i64.
+(def- lint-export-c-i64! () -> i64 (!io !fs-ro)
+  (let ((n1 (lint-exports-from! (read-file "ext/ml/kernels/rt_daemon_leaves.aln") 0 0))
+        (n2 (lint-exports-from! (read-file "ext/ml/kernels/rt_daemon_parse_leaves.aln") 0 0)))
+    (check! (cat "export-c lint covered " (str n1) " + " (str n2) " exports") (and (fx>= n1 20) (fx>= n2 8)))
+    (print (cat "[PASS] export-c lint: all " (str (fx+ n1 n2)) " exports use raw `int` for every C int64_t parameter"))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Leafless fail-closed (strict C11 -Werror compile, explicit "built without C1 Alien-S leaves" diagnostics)
+;; ---------------------------------------------------------------------------
+
+;; C harness: leafless handle_line()/send_err() must refuse every request with an explicit, readable error.
+(def- leafless-harness-src () -> str
+  (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n#include <unistd.h>\n"
+       "int main(void) {\n"
+       "  int p[2]; char line[] = \"V1 7 PING\"; char buf[256] = {0};\n"
+       "  alarm(20);\n  if (socketpair(AF_UNIX, SOCK_STREAM, 0, p) != 0) return 2;\n"
+       "  bool keep = handle_line(NULL, p[1], line);\n"
+       "  ssize_t n = read(p[0], buf, sizeof(buf) - 1);\n"
+       "  printf(\"keep=%d n=%d msg=%s\", (int)keep, (int)n, buf);\n"
+       "  return (!keep && n > 0 && strstr(buf, \"ERR_NO_LEAVES built without C1 Alien-S leaves\") != NULL) ? 0 : 1;\n}\n"))
+
+;; True for the C1 leaf define or one of the 3 C1 leaf objects in a leaf-flag list.
+(def- c1-flag-p ((f str)) -> bool
+  (or (equal f "-DALIEN_ML_HAVE_C1_DAEMON_LEAVES") (s/ends-with f "/rt_vk_metal_leaves.o")
+      (s/ends-with f "/rt_daemon_leaves.o") (s/ends-with f "/rt_daemon_parse_leaves.o")))
+
+;; True iff no element of fs is a C1 leaf define or object.
+(def- no-c1-flags-p ((fs (list str))) -> bool
+  (cond ((null fs) t) ((c1-flag-p (car fs)) nil) (t (no-c1-flags-p (cdr fs)))))
+
+;; Compiles alien_ml_rt.c WITHOUT any C1 leaf object (all other runtime leaves attached) under strict flags and checks
+;; the daemon and wire fail closed.
+(def- test-leafless-fail-closed! ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (let ((c (sh/which "clang"))) (if (null c) (sh/which "gcc") c))))
+    (if (null cc)
+      (progn (print "[SKIP] leafless fail-closed: clang/gcc not found") 0)
+      (let* ((w2 (rb/w2-leaf-flags "." dir))
+             (bin (sh/path-join dir "alien-ml-rt-leafless"))
+             (hsrc (sh/path-join dir "leafless_harness.c"))
+             (hbin (sh/path-join dir "leafless_harness"))
+             (_w (write-file hsrc (leafless-harness-src)))
+             (br (sh/exec-cmd (append (list (str cc) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml" "ext/ml/alien_ml_rt.c")
+                                      (append w2 (list "-o" bin "-pthread" "-ldl" "-lm"))) ""))
+             (_b (check! (cat "strict leafless daemon compile: " (at br 2)) (fx= (at br 0) 0)))
+             (rr (sh/exec-cmd (list bin "--backend" "cpu") ""))
+             (_r (check! (cat "leafless daemon main() must exit 1 with an explicit message: " (at rr 1) (at rr 2))
+                   (and (fx= (at rr 0) 1) (s/contains (at rr 1) "built without C1 Alien-S leaves")
+                        (s/contains (at rr 2) "built without C1 Alien-S leaves"))))
+             (hr (sh/exec-cmd (append (list (str cc) "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml" hsrc)
+                                      (append w2 (list "-o" hbin "-pthread" "-ldl" "-lm"))) ""))
+             (_h (check! (cat "strict leafless handle_line harness compile: " (at hr 2)) (fx= (at hr 0) 0)))
+             (hx (sh/exec-cmd (list hbin) "")))
+        (check! (cat "leafless handle_line()/send_err() must refuse with ERR_NO_LEAVES: " (at hx 1) (at hx 2)) (fx= (at hx 0) 0))
+        (print (cat "[PASS] " (sh/basename (str cc)) " strict -Wall -Wextra -Werror leafless build: main() and handle_line()/send_err() fail closed with 'built without C1 Alien-S leaves'"))
+        0))))
+
+;; ---------------------------------------------------------------------------
+;; Non-regular destination refusal (symlink, FIFO, directory) for every C1 leaf publisher
+;; ---------------------------------------------------------------------------
+
+;; True iff lstat(path) is a file of type mode-bits (61440-masked): 40960 symlink, 4096 FIFO, 16384 dir, 32768 regular.
+(def- lstat-type-p ((path str) (bits i64)) -> bool !fs-ro
+  (let ((st (sys-lstat path))) (and (pairp st) (fx= (fxand (nth 2 st) 61440) bits))))
+
+;; Plants a symlink -> victim, a FIFO and a directory under dir and returns their paths as (list link fifo dir).
+(def- plant-nonregular! ((dir str) (tag str)) -> (list str) (!io !fs !fs-ro !exec)
+  (let* ((victim (sh/path-join dir (cat tag "_victim")))
+         (link (sh/path-join dir (cat tag "_link.o")))
+         (fifo (sh/path-join dir (cat tag "_fifo.o")))
+         (dd (sh/path-join dir (cat tag "_dir.o")))
+         (_w (write-file victim "KEEP"))
+         (_l (check! "ln -s" (fx= (at (sh/exec-cmd (list "ln" "-s" victim link) "") 0) 0)))
+         (_f (check! "mkfifo" (fx= (at (sh/exec-cmd (list "mkfifo" fifo) "") 0) 0)))
+         (_d (check! "mkdir" (sh/mkdir-p dd))))
+    (list link fifo dd victim)))
+
+;; build_fs_leaf_obj.aln must refuse each non-regular --out before compiling and leave it (and the symlink target) untouched.
+(def- test-refuse-typed-leaf-publish! ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((al (find-tool "alien")) (ar (find-tool "alien-run")) (vf (find-tool "alien-ir-verify"))
+         (pl (plant-nonregular! dir "typed")))
+    (test-refuse-typed-one! ar al vf (nth 0 pl) (nth 3 pl) 40960 "symlink")
+    (test-refuse-typed-one! ar al vf (nth 1 pl) (nth 3 pl) 4096 "FIFO")
+    (test-refuse-typed-one! ar al vf (nth 2 pl) (nth 3 pl) 16384 "directory")
+    (print "[PASS] build_fs_leaf_obj.aln refuses existing symlink, FIFO and directory destinations (untouched)")
+    0))
+
+;; One refusal case of test-refuse-typed-leaf-publish!.
+(def- test-refuse-typed-one! ((ar str) (al str) (vf str) (out str) (victim str) (bits i64) (what str)) -> i64 (!io !fs-ro !exec)
+  (let* ((r (sh/exec-cmd (append (let ((t (sh/which "timeout"))) (if (null t) nil (list (str t) "300")))
+                                 (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                       "--src" "ext/ml/kernels/rt_vk_metal_leaves.aln" "--quoted-def" "xa-rt-vk-metal-leaves-src"
+                                       "--visibility" "hidden" "--out" out "--alien" al "--verifier" vf)) "")))
+    (check! (cat "build_fs_leaf_obj must refuse an existing " what " destination: " (at r 1) (at r 2))
+      (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "refused existing non-regular destination")))
+    (check! (cat what " destination must be left untouched") (lstat-type-p out bits))
+    (check! "symlink target must never be written" (equal (read-file victim) "KEEP"))
+    0))
+
+;; rb/build-c1-leaf-objs must refuse a planted symlink or FIFO for the daemon / parse leaf objects.
+(def- test-refuse-rb-leaf-publish! ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((d1 (sh/path-join dir "rb_link")) (d2 (sh/path-join dir "rb_fifo"))
+         (_m (sh/mkdir-p d1)) (_n (sh/mkdir-p d2))
+         (v (sh/path-join dir "rb_victim"))
+         (_w (write-file v "KEEP"))
+         (_l (sh/exec-cmd (list "ln" "-s" v (sh/path-join d1 "rt_daemon_leaves.o")) ""))
+         (_f (sh/exec-cmd (list "mkfifo" (sh/path-join d2 "rt_daemon_parse_leaves.o")) ""))
+         (r1 (rb/build-c1-leaf-objs "." d1))
+         (r2 (rb/build-c1-leaf-objs "." d2)))
+    (check! (cat "build-c1-leaf-objs must refuse a symlinked rt_daemon_leaves.o: " (str r1))
+      (and (eq (car r1) 'err) (s/contains (str (cdr r1)) "refused existing non-regular destination")))
+    (check! (cat "build-c1-leaf-objs must refuse a FIFO rt_daemon_parse_leaves.o: " (str r2))
+      (and (eq (car r2) 'err) (s/contains (str (cdr r2)) "refused existing non-regular destination")))
+    (check! "planted symlink and FIFO stay in place"
+      (and (lstat-type-p (sh/path-join d1 "rt_daemon_leaves.o") 40960)
+           (lstat-type-p (sh/path-join d2 "rt_daemon_parse_leaves.o") 4096)
+           (equal (read-file v) "KEEP")))
+    (print "[PASS] rb/build-c1-leaf-objs refuses planted symlink and FIFO leaf destinations")
+    0))
+
+;; The Makefile leaf rules must refuse a symlink or FIFO at the target before building or replacing anything.
+(def- test-refuse-make-leaf-publish! ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((mk (sh/which "make")))
+    (if (null mk)
+      (progn (print "[SKIP] Makefile leaf publish refusal: make not found") 0)
+      (let* ((bd (sh/path-join dir "mkbuild")) (_m (sh/mkdir-p bd)) (victim (sh/path-join dir "mk_victim"))
+             (_w (write-file victim "KEEP")))
+        (test-refuse-make-one! (str mk) bd victim "rt_vk_metal_leaves.o")
+        (test-refuse-make-one! (str mk) bd victim "rt_daemon_leaves.o")
+        (test-refuse-make-one! (str mk) bd victim "rt_daemon_parse_leaves.o")
+        (print "[PASS] Makefile C1 leaf rules refuse symlink and FIFO destinations (3 rules x 2 types)")
+        0))))
+
+;; Runs the leaf rule for object name twice (symlink, then FIFO) and requires a clean refusal.
+(def- test-refuse-make-one! ((mk str) (bd str) (victim str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dst (sh/path-join bd obj))
+         (_c (sys-unlink dst))
+         (mkargs (list mk "-s" "-o" "build/alien" "-o" "build/alien-run" "-o" "build/alien-ir-verify" "-o" "Makefile"
+                       (cat "ML_RT_BUILD=" bd) dst))
+         (_l (sh/exec-cmd (list "ln" "-s" victim dst) ""))
+         (_o (sh/exec-cmd (list "touch" "-d" "2000-01-01" victim) ""))   ;; stale, so make runs the rule's recipe
+         (r1 (sh/exec-cmd mkargs "")))
+    (check! (cat "make must refuse a symlinked " obj ": " (at r1 1) (at r1 2))
+      (and (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "non-regular leaf object refused")))
+    (check! (cat obj " symlink must remain and its target untouched") (and (lstat-type-p dst 40960) (equal (read-file victim) "KEEP")))
+    (sys-unlink dst)
+    (check! "mkfifo" (fx= (at (sh/exec-cmd (list "mkfifo" dst) "") 0) 0))
+    (sh/exec-cmd (list "touch" "-d" "2000-01-01" dst) "")
+    (let ((r2 (sh/exec-cmd mkargs "")))
+      (check! (cat "make must refuse a FIFO " obj ": " (at r2 1) (at r2 2))
+        (and (not (fx= (at r2 0) 0)) (s/contains (at r2 2) "non-regular leaf object refused")))
+      (check! (cat obj " FIFO must remain a FIFO") (lstat-type-p dst 4096))
+      (sys-unlink dst)
+      0)))
+
+;; ---------------------------------------------------------------------------
+;; W2 / C1 flag split, pre-C1 baselines, and C1 cache hardening (sandboxed repo copy)
+;; ---------------------------------------------------------------------------
+
+;; Runs sh -c script with the given positional args and returns the exec result.
+(def- sh-c ((script str) (args (list str))) -> any (!exec)
+  (sh/exec-cmd (append (list "/bin/sh" "-c" script "--") args) ""))
+
+;; Copies the real C1 kernel sources, the four leaf tools (as private copies, so they can be mutated) and a private (non-hard-linked: sandbox cleanup chmods its tree) copy of lib/ into
+;; dir/tag, returning that sandbox repo root.
+(def- make-c1-sandbox! ((dir str) (tag str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((rp (sh/path-join dir tag)) (kd (sh/path-join rp "ext/ml/kernels")) (bd (sh/path-join rp "build"))
+         (_k (check! "sandbox kernels dir" (sh/mkdir-p kd))) (_b (check! "sandbox build dir" (sh/mkdir-p bd)))
+         (_c (check! "copy C1 leaf sources"
+               (fx= (at (sh-c "for f in build_fs_leaf_obj rt_vk_metal_leaves rt_daemon_leaves rt_daemon_parse_leaves; do cp \"ext/ml/kernels/$f.aln\" \"$1/$f.aln\" || exit 1; done" (list kd)) 0) 0)))
+         (_t (check! "copy leaf tools"
+               (fx= (at (sh-c "for t in alien alien-compiler alien-ir-verify alien-run; do cp \"build/$t\" \"$1/$t\" || exit 1; done" (list bd)) 0) 0)))
+         (_l (check! "private copy of lib" (fx= (at (sh/exec-cmd (list "cp" "-R" "lib" (sh/path-join rp "lib")) "") 0) 0))))
+    rp))
+
+;; Directory part of the first object path in a ("-D..." a.o b.o c.o) C1 flag list.
+(def- c1-flags-dir ((fs (list str))) -> str (sh/dirname (nth 1 fs)))
+
+;; (ok . flags) or (err . message) of rb/c1-leaf-flags for repo, never raising.
+(def- try-c1-flags ((repo str)) -> (pair sym any) (!io !fs !fs-ro !exec !try)
+  (let ((r (xa-try (lambda () (rb/c1-leaf-flags repo)))))
+    (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+;; True iff path is a regular ELF object larger than 64 bytes.
+(def- valid-obj-p ((path str)) -> bool !fs-ro
+  (and (lstat-type-p path 32768) (let ((c (read-file path))) (and (fx> (len c) 64) (fx= (byte c 0) 127) (fx= (byte c 1) 69) (fx= (byte c 2) 76) (fx= (byte c 3) 70)))))
+
+;; rb/w2-leaf-flags returns ONLY the W1B/W2/W3/W4/W5A/W6-Plan/W7A/W7C leaves (no C1 define or object, an exact 55-object count in a space-containing
+;; directory), rb/c1-leaf-flags the 4 cached absolute C1 arguments, rb/daemon-leaf-flags their concatenation, a leaf-only overlay
+;; selector never adds C1 while a daemon-build selector does, and a pre-C1 checkout yields no C1 flags at all (and a planted
+;; symlink where the C1 source should be is refused instead of ignored).
+(def- test-flag-split! ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((sdir (sh/path-join dir "split dir")) (_m (sh/mkdir-p sdir))
+         (w2 (rb/w2-leaf-flags "." sdir))
+         (c1 (rb/c1-leaf-flags "."))
+         (c1b (rb/c1-leaf-flags "."))
+         (dl (rb/daemon-leaf-flags "." sdir))
+         (w5 (rb/emit-ptx-overlays-into "." dir "w5a"))
+         (w24 (rb/emit-ptx-overlays-into "." dir "w2+w4"))
+         (dsel (rb/emit-ptx-overlays-into "." dir "daemon"))
+         (msl (rb/emit-ptx-overlays-into "." dir "metal-msl")))
+    (check! "w2-leaf-flags must contain no C1 define or object" (no-c1-flags-p w2))
+    (check! (cat "w2-leaf-flags objects: " (str (len w2))) (fx= (count-dot-o w2 0) 55))
+    (check! (cat "c1-leaf-flags = define + 3 absolute valid objects: " (str c1))
+      (and (fx= (len c1) 4) (equal (nth 0 c1) "-DALIEN_ML_HAVE_C1_DAEMON_LEAVES") (s/starts-with (nth 1 c1) "/")
+           (valid-obj-p (nth 1 c1)) (valid-obj-p (nth 2 c1)) (valid-obj-p (nth 3 c1))
+           (s/ends-with (nth 1 c1) "rt_vk_metal_leaves.o") (s/ends-with (nth 2 c1) "rt_daemon_leaves.o")
+           (s/ends-with (nth 3 c1) "rt_daemon_parse_leaves.o")))
+    (check! "second c1-leaf-flags call is a stable cache hit" (equal c1 c1b))
+    (check! "daemon-leaf-flags = every W1B/W2/W3/W4/W5A/W6-Plan/W7A/W7C leaf (the w2+w4 set) ++ c1-leaf-flags"
+      (and (eq (car w24) 'ok) (equal (cdr dsel) (append (cdr w24) c1)) (equal (cdr dsel) (rb/daemon-leaf-flags "." dir))
+           (equal (list-tail-4 dl) c1)))
+    (check! "leaf-only overlay selectors (w5a, w2+w4) never add C1"
+      (and (eq (car w5) 'ok) (no-c1-flags-p (cdr w5)) (eq (car w24) 'ok) (no-c1-flags-p (cdr w24))))
+    (check! "the daemon overlay selector carries the C1 flags" (and (eq (car dsel) 'ok) (equal (list-tail-4 (cdr dsel)) c1)))
+    (check! (cat "daemon-build overlay selector (metal-msl) adds the C1 flags: " (str (cdr msl)))
+      (and (eq (car msl) 'ok) (equal (list-tail-4 (cdr msl)) c1)))
+    ;; pre-C1 checkouts (e.g. bench_hstu_cpu --base-repo): no ext/ml/kernels/rt_daemon_leaves.aln means no C1 flags, not an error.
+    (let* ((pre (sh/path-join dir "preC1")) (_p (sh/mkdir-p (sh/path-join pre "ext/ml/kernels")))
+           (r (try-c1-flags pre)) (r2 (try-c1-flags (sh/path-join dir "does_not_exist"))))
+      (check! (cat "pre-C1 repo yields empty C1 flags: " (str r)) (and (eq (car r) 'ok) (null (cdr r))))
+      (check! (cat "missing repo yields empty C1 flags: " (str r2)) (and (eq (car r2) 'ok) (null (cdr r2))))
+      (let* ((victim (sh/path-join dir "preC1_victim")) (_v (write-file victim "KEEP"))
+             (_l (sh/exec-cmd (list "ln" "-s" victim (sh/path-join pre "ext/ml/kernels/rt_daemon_leaves.aln")) ""))
+             (r3 (try-c1-flags pre)))
+        (check! (cat "symlinked C1 source is refused, not skipped: " (str r3))
+          (and (eq (car r3) 'err) (s/contains (cdr r3) "symlinked or non-regular C1 leaf source")))))
+    (print "[PASS] w2-leaf-flags is C1-free (55 W1B/W2/W3/W4/W5A/W6-Plan/W7A/W7C objects), c1-leaf-flags caches 4 absolute C1 arguments, daemon-leaf-flags = both, pre-C1 repos get none, symlinked C1 source refused")
+    0))
+
+;; Number of flags ending in ".o".
+(def- count-dot-o ((fs (list str)) (n i64)) -> i64
+  (cond ((null fs) n) ((s/ends-with (car fs) ".o") (count-dot-o (cdr fs) (fx+ n 1))) (t (count-dot-o (cdr fs) n))))
+
+;; Last four elements of a list (the C1 flag group appended by a daemon-build overlay selector).
+(def- list-tail-4 ((xs (list str))) -> (list str)
+  (if (fx<= (len xs) 4) xs (list-tail-4 (cdr xs))))
+
+;; Cache hardening, in a private repo copy so tools can be mutated: (a) a planted symlink / FIFO / regular file at the
+;; content-addressed cache directory is refused and never followed, (b) a zero-byte or bit-flipped cached object is rejected and
+;; rebuilt (never served), (c) a mutated alien-ir-verify, native compiler or alien driver changes the cache key.
+(def- test-c1-cache-hardening! ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((rp (make-c1-sandbox! dir "cache_repo"))
+         (victim (sh/path-join dir "cache_victim")) (_v (write-file victim "KEEP"))
+         (r0 (try-c1-flags rp))
+         (_r0 (check! (cat "cold C1 cache build in the sandbox: " (str r0)) (eq (car r0) 'ok)))
+         (f0 (cdr r0)) (cdir (c1-flags-dir f0)) (key0 (sh/basename cdir)))
+    (check! "published cache dir holds a SHA256SUMS digest sidecar" (lstat-type-p (sh/path-join cdir "SHA256SUMS") 32768))
+    ;; (a) planted non-directory at the cache path
+    (sh/rm-rf cdir)
+    (sh/exec-cmd (list "ln" "-s" victim cdir) "")
+    (let ((ra (try-c1-flags rp)))
+      (check! (cat "symlinked cache dir must be refused: " (str ra)) (and (eq (car ra) 'err) (s/contains (cdr ra) "refused symlinked or non-directory cache entry")))
+      (check! "symlink stays and its target is untouched" (and (lstat-type-p cdir 40960) (equal (read-file victim) "KEEP"))))
+    (sys-unlink cdir)
+    (sh/exec-cmd (list "mkfifo" cdir) "")
+    (let ((rf (try-c1-flags rp)))
+      (check! (cat "FIFO at the cache dir must be refused: " (str rf)) (and (eq (car rf) 'err) (s/contains (cdr rf) "refused symlinked or non-directory cache entry")))
+      (check! "FIFO stays a FIFO" (lstat-type-p cdir 4096)))
+    (sys-unlink cdir)
+    ;; (b) truncated and bit-flipped cached objects
+    (let ((rb1 (try-c1-flags rp)))
+      (check! (cat "rebuild after clearing the planted entry: " (str rb1)) (and (eq (car rb1) 'ok) (equal (c1-flags-dir (cdr rb1)) cdir)))
+      (write-file (nth 2 (cdr rb1)) "")
+      (let ((rb2 (try-c1-flags rp)))
+        (check! (cat "zero-byte cached rt_daemon_leaves.o must be rebuilt, never served: " (str rb2))
+          (and (eq (car rb2) 'ok) (equal (cdr rb2) (cdr rb1)) (valid-obj-p (nth 2 (cdr rb2))))))
+      (sh-c "printf 'X' | dd of=\"$1\" bs=1 seek=100 count=1 conv=notrunc 2>/dev/null" (list (nth 3 (cdr rb1))))
+      (let ((rb3 (try-c1-flags rp)))
+        (check! (cat "bit-flipped cached rt_daemon_parse_leaves.o fails its SHA256SUMS digest and is rebuilt: " (str rb3))
+          (and (eq (car rb3) 'ok) (valid-obj-p (nth 3 (cdr rb3)))
+               (equal (read-file (sh/path-join cdir "SHA256SUMS")) (cat (string-join (list (sha-of (nth 1 (cdr rb3))) (sha-of (nth 2 (cdr rb3))) (sha-of (nth 3 (cdr rb3)))) " ") "\n"))))))
+    ;; (c) toolchain mutation invalidates the key
+    (sh-c "printf '\\000' >> \"$1\"" (list (sh/path-join rp "build/alien-ir-verify")))
+    (let ((rv (try-c1-flags rp)))
+      (check! (cat "mutated alien-ir-verify must change the cache key: " (str rv))
+        (and (eq (car rv) 'ok) (not (equal (sh/basename (c1-flags-dir (cdr rv))) key0)))))
+    (let ((kv (sh/basename (c1-flags-dir (cdr (try-c1-flags rp))))))
+      (sh-c "printf '\\000' >> \"$1\"" (list (sh/path-join rp "build/alien-compiler")))
+      (let ((rc (try-c1-flags rp)))
+        (check! (cat "mutated native compiler must change the cache key: " (str rc))
+          (and (eq (car rc) 'ok) (not (equal (sh/basename (c1-flags-dir (cdr rc))) kv))))
+        (let ((kc (sh/basename (c1-flags-dir (cdr rc)))))
+          (sh-c "printf '\\000' >> \"$1\"" (list (sh/path-join rp "build/alien")))
+          (let ((ra (try-c1-flags rp)))
+            (check! (cat "mutated alien driver must change the cache key: " (str ra))
+              (and (eq (car ra) 'ok) (not (equal (sh/basename (c1-flags-dir (cdr ra))) kc))))))))
+    (print "[PASS] C1 cache: planted symlink/FIFO refused, zero-byte and bit-flipped objects rebuilt (digest sidecar), mutated verifier/compiler/driver change the key")
+    0))
+
+;; SHA-256 hex digest of the file at path.
+(def- sha-of ((path str)) -> str !fs-ro (s/bytes-to-hex (sha256 (read-file path))))
+
+;; build_rt_lib_leaves.aln --with-c1 must refuse ANY existing non-regular destination (symlink, FIFO, directory) before it
+;; compiles or replaces anything, leaving it untouched.
+(def- test-refuse-build-rt-lib-leaves! ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((pl (plant-nonregular! dir "brl")) (victim (nth 3 pl)))
+    (test-refuse-brl-one! dir "link" (nth 0 pl) victim 40960)
+    (test-refuse-brl-one! dir "fifo" (nth 1 pl) victim 4096)
+    (test-refuse-brl-one! dir "dir" (nth 2 pl) victim 16384)
+    (print "[PASS] build_rt_lib_leaves.aln --with-c1 refuses existing symlink, FIFO and directory destinations (untouched)")
+    0))
+
+;; One case: copies the planted non-regular entry to <dir>/<tag>/rt_daemon_leaves.o and runs the builder with --with-c1.
+(def- test-refuse-brl-one! ((dir str) (tag str) (planted str) (victim str) (bits i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((od (sh/path-join dir (cat "brl_out_" tag))) (_m (sh/mkdir-p od))
+         (dst (sh/path-join od "rt_daemon_leaves.o"))
+         (_c (check! "plant" (fx= (at (sh-c "case \"$3\" in link) ln -s \"$2\" \"$1\";; fifo) mkfifo \"$1\";; dir) mkdir \"$1\";; esac" (list dst victim tag)) 0) 0)))
+         (r (sh/exec-cmd (list (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--repo" "." "--alien" (find-tool "alien")
+                               "--out-dir" od "--with-c1") "")))
+    (check! (cat "build_rt_lib_leaves --with-c1 must refuse an existing " tag " destination: " (at r 1) (at r 2))
+      (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "refused existing non-regular destination")))
+    (check! (cat tag " destination must be left untouched") (lstat-type-p dst bits))
+    (check! "symlink target must never be written" (equal (read-file victim) "KEEP"))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; CPU daemon differential regressions (exact baseline error codes and messages)
+;; ---------------------------------------------------------------------------
+
+;; Last whitespace-separated token of an "OK <id> <handle>" reply.
+(def- reply-handle ((r (pair sym any))) -> str
+  (let ((ws (s/split-ws (str (cdr r))))) (nth (fx- (len ws) 1) ws)))
+
+;; Sends one raw line and asserts the reply is exactly want.
+(def- expect-reply! ((sess any) (line str) (want str)) -> i64 (!io !net !try)
+  (let ((r (rt/rt-raw-rpc sess line)))
+    (check! (cat line " => " (str (cdr r)) " (want " want ")") (and (eq (car r) 'ok) (equal (cdr r) want)))
+    0))
+
+;; "{hN}" -> hs[N] for N = 0..11 (anywhere in a token, e.g. h:{h0}), then "{stale}" -> stale.
+(def- subst-handles ((t str) (hs (list str)) (i i64) (stale str)) -> str
+  (if (fx>= i (len hs))
+    (s/replace-all t "{stale}" stale)
+    (subst-handles (s/replace-all t (cat "{h" (str i) "}") (nth i hs)) hs (fx+ i 1) stale)))
+
+;; Replays every "<command tokens>\t<ERR reply with @ for the request id>" fixture line on the daemon and collects mismatches.
+(def- replay-pins! ((sess any) (hs (list str)) (stale str) (lines (list str)) (id i64) (bad (list str))) -> (list str) (!io !net !try)
+  (if (null lines)
+    (reverse bad)
+    (let* ((ln (car lines)) (tab (string-find ln "\t" 0))
+           (cmd (subst-handles (sub ln 0 tab) hs 0 stale))
+           (want (s/replace-all (sub ln (fx+ tab 1) (len ln)) "ERR @ " (cat "ERR " (str id) " ")))
+           (r (rt/rt-raw-rpc sess (cat "V1 " (str id) " " cmd)))
+           (ok (and (eq (car r) 'ok) (equal (cdr r) want))))
+      (replay-pins! sess hs stale (cdr lines) (fx+ id 1)
+                    (if ok bad (cons (cat cmd " => " (str (cdr r)) " (want " want ")") bad))))))
+
+;; Allocates the 12 fixture tensors in order (f32 64 x4, i32 32, i64 32, u8 256, bf16 64, f32 1024, i32 64, i64 64, f32 16),
+;; then a freed (stale) f32 4, returning (handles . stale).
+(def- seed-fixture-handles! ((sess any)) -> (pair any str) (!io !net !try)
+  (let* ((specs (list "f32 64" "f32 64" "f32 64" "f32 64" "i32 32" "i64 32" "u8 256" "bf16 64" "f32 1024" "i32 64" "i64 64" "f32 16"))
+         (hs (alloc-specs! sess specs 1 nil))
+         (sh0 (reply-handle (rt/rt-raw-rpc sess "V1 900 ALLOC f32 4")))
+         (_f (rt/rt-raw-rpc sess (cat "V1 901 FREE " sh0))))
+    (cons hs sh0)))
+
+;; ALLOC replies for each "<dtype> <numel>" spec, returned as the handle list in order.
+(def- alloc-specs! ((sess any) (specs (list str)) (id i64) (acc (list str))) -> (list str) (!io !net !try)
+  (if (null specs)
+    (reverse acc)
+    (alloc-specs! sess (cdr specs) (fx+ id 1) (cons (reply-handle (rt/rt-raw-rpc sess (cat "V1 " (str id) " ALLOC " (car specs)))) acc))))
+
+;; The wire-diagnostics oracle: the daemon built from this tree must answer the pinned parent-daemon transcript byte for byte
+;; (475 ERR replies harvested from the pre-C1 daemon, covering every leaf-ported verb: arity, bad numbers/dtypes/shapes, stale
+;; and malformed refs, no-CUDA gates), plus the stateful EPOCH_POP / TBE_BWD_ADAGRAD / KERNEL_LAUNCH precedence cases. The
+;; test daemon is built into a private temp binary so the packed ext/ml/build/alien-ml-rt is never overwritten.
+(def- test-daemon-differential! ((dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((bin (let ((b (rt/rt-build-daemon (sh/path-join dir "alien-ml-rt-m18") nil))) (if (eq (car b) 'ok) (cdr b) (error (cat "build daemon: " (str (cdr b)))))))
+         (st (rt/rt-start bin "cpu"))
+         (_s (check! (cat "start CPU daemon: " (str st)) (eq (car st) 'ok)))
+         (sess (cdr st))
+         (seed (seed-fixture-handles! sess))
+         (hs (car seed)) (stale (cdr seed))
+         (lines (filter-nonempty (s/split-lines (read-file "tests/ml/fixtures/m18_c1_wire_pins.txt")) nil))
+         (bad (replay-pins! sess hs stale lines 1000 nil))
+         (h0 (nth 0 hs)) (h1 (nth 1 hs)) (h2 (nth 2 hs)))
+    (check! (cat "pinned transcript lines: " (str (len lines))) (fx> (len lines) 400))
+    (check! (cat (str (len bad)) " reply(ies) differ from the pre-C1 daemon: " (string-join (take-n bad 8 nil) " || ")) (null bad))
+    ;; GEMM arity is the TRUE baseline reply (not the drifted "bad GEMM args"); stale operands outrank malformed dimensions.
+    (expect-reply! sess "V1 3000 GEMM 1 2 3 4 5 0" "ERR 3000 0 ERR_PARSE GEMM expects 7 args")
+    (expect-reply! sess (cat "V1 3001 GEMM " h0 " 2 x") "ERR 3001 0 ERR_PARSE GEMM expects 7 args")
+    (expect-reply! sess "V1 3002 GEMM 111 222 3 4 5 0 0" "ERR 3002 0 ERR_STALE_HANDLE stale or invalid handle")
+    (expect-reply! sess (cat "V1 3003 GEMM " h0 " bad 3 4 5 0 0") "ERR 3003 0 ERR_PARSE invalid handle integer")
+    (expect-reply! sess (cat "V1 3004 GEMM " h0 " " h1 " 2 x 2 0 0") "ERR 3004 0 ERR_PARSE bad GEMM args")
+    ;; EPOCH_POP: the keep handle is validated token by token BEFORE count / syntax errors (stale beats parse).
+    (expect-reply! sess "V1 3010 EPOCH_PUSH" "OK 3010 1")
+    (expect-reply! sess "V1 3011 EPOCH_POP 2 999" "ERR 3011 0 ERR_STALE_HANDLE invalid keep handle")
+    (expect-reply! sess "V1 3012 EPOCH_POP 1 999 5" "ERR 3012 0 ERR_STALE_HANDLE invalid keep handle")
+    (expect-reply! sess (cat "V1 3013 EPOCH_POP 2 " h0) "ERR 3013 0 ERR_PARSE bad EPOCH_POP args")
+    (expect-reply! sess (cat "V1 3014 EPOCH_POP 1 " h0 " " h1) "ERR 3014 0 ERR_PARSE bad EPOCH_POP args")
+    (expect-reply! sess "V1 3015 EPOCH_POP x" "ERR 3015 0 ERR_PARSE bad EPOCH_POP args")
+    (expect-reply! sess "V1 3016 EPOCH_POP 0" "OK 3016 0")
+    ;; TBE_BWD_ADAGRAD(_SR): exact verb in every diagnostic, psw handle resolved BEFORE scalar parsing.
+    (expect-reply! sess (cat "V1 3020 TBE_BWD_ADAGRAD " h0 " " h1 " " h2 " 0 0 0 999 x 1 4 0.1 0.01 0.0 0 0")
+      "ERR 3020 0 ERR_STALE_HANDLE stale TBE_BWD_ADAGRAD psw handle")
+    (expect-reply! sess (cat "V1 3021 TBE_BWD_ADAGRAD_SR " h0 " " h1 " " h2 " 0 0 0 999 x 1 4 0.1 0.01 0.0 0 0 0 1 2")
+      "ERR 3021 0 ERR_STALE_HANDLE stale TBE_BWD_ADAGRAD_SR psw handle")
+    (expect-reply! sess (cat "V1 3022 TBE_BWD_ADAGRAD " h0 " " h1 " " h2 " 0 0 0 none x 1 4 0.1 0.01 0.0 0 0")
+      "ERR 3022 0 ERR_PARSE bad TBE_BWD_ADAGRAD scalar args")
+    (expect-reply! sess "V1 3023 TBE_BWD_ADAGRAD 0 0 0" "ERR 3023 0 ERR_PARSE TBE_BWD_ADAGRAD expects 15 args")
+    (expect-reply! sess "V1 3024 TBE_BWD_ADAGRAD_SR 0 0 0" "ERR 3024 0 ERR_PARSE TBE_BWD_ADAGRAD_SR expects 18 args")
+    ;; KERNEL_LAUNCH accepts only the smem=<u32> option token (DYN_SMEM= belongs to KERNEL_LOAD).
+    (expect-reply! sess "V1 3030 KERNEL_LAUNCH 1 1 1 1 1 1 1 0 0 DYN_SMEM=64" "ERR 3030 0 ERR_PARSE bad KERNEL_LAUNCH header")
+    ;; EW_CHAIN: exact missing-arguments diagnostic, stale input before a bad step count.
+    (expect-reply! sess "V1 3040 EW_CHAIN 5" "ERR 3040 0 ERR_PARSE EW_CHAIN expects in_ref n_steps op0...")
+    (expect-reply! sess "V1 3041 EW_CHAIN 99999 3 relu" "ERR 3041 0 ERR_STALE_HANDLE stale or invalid handle")
+    (expect-reply! sess (cat "V1 3042 EW_CHAIN " h0 " 3 relu") "ERR 3042 0 ERR_PARSE bad EW_CHAIN step count")
+    ;; FP8: arity vs scratch diagnostics and exact-zero optional slots (including the alias-free QUANT_BF16 text).
+    (expect-reply! sess "V1 3050 FP8_LT_PREPARE 1 2 3" "ERR 3050 0 ERR_PARSE FP8_LT_PREPARE expects 0 or 1 arg")
+    (expect-reply! sess "V1 3051 FP8_LT_PREPARE -5" "ERR 3051 0 ERR_PARSE bad scratch_bytes")
+    (expect-reply! sess (cat "V1 3052 FP8_QUANT_BF16 " h0 " " h1 " 0 2 2") "ERR 3052 0 ERR_INVALID_ARG invalid FP8_QUANT_BF16 slot dtype/shape")
+    (expect-reply! sess (cat "V1 3053 FP8_RESIDUAL_RMSNORM_BF16 " h0 " 00 " h1 " 0 " h2 " 2 2 1e-5")
+      "ERR 3053 0 ERR_PARSE bad FP8_RESIDUAL_RMSNORM_BF16 args")
+    (rt/rt-stop sess)
+    (print (cat "[PASS] CPU daemon differential vs the pinned pre-C1 transcript (" (str (len lines)) " exact replies) + EPOCH_POP / TBE_BWD / GEMM / KERNEL_LAUNCH / EW_CHAIN / FP8 precedence"))
+    0))
+
+;; First n elements of xs.
+(def- take-n ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+  (if (or (null xs) (fx<= n 0)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Caller-wiring guard: every runnable direct caller of the C1 runtime sources must attach the C1 leaf objects
+;; ---------------------------------------------------------------------------
+
+;; Identifier markers proving a form links the C1 leaves (checked on comment-free, string-free code): the combined daemon
+;; flags, the cached C1 flags, or the explicit C1 builder. rb/w2-leaf-flags is deliberately NOT a marker (it is W2-only).
+(def- ident-markers () -> (list str) (list "daemon-leaf-flags" "c1-leaf-flags" "build-c1-leaf-objs"))
+
+;; String-literal markers (checked on comment-free text that keeps string literals): explicit builder CLI flag / leaf name.
+(def- literal-markers () -> (list str) (list "--with-c1" "rt_daemon_leaves"))
+
+;; Overlay selectors whose emit-ptx-overlays-into flags carry the C1 leaves (the leaf-only w2/w3/... selectors never do).
+(def- daemon-selectors () -> (list str)
+  (list "\"all\"" "\"daemon\"" "\"ptx\"" "\"ptx-spirv\"" "\"ptx-msl\"" "\"shaders\"" "\"vulkan-spirv\"" "\"metal-msl\""))
+
+;; Files that mention the runtime sources only to scan, compile-check (-c) or build a deliberate strict-leafless probe; each
+;; is never executed as a runtime.
+(def- leafless-allowlist () -> (list str)
+  (list "lib/ml/runtime_build.aln"                              ;; the builder that attaches the leaves itself
+        "m18_c1_daemon_vk_metal_fs_test.aln"                    ;; this guard and the deliberate leafless fail-closed probe
+        "m10_isa_subset_build_test.aln"                         ;; strict -c ISA-subset compile probe, never linked or run
+        "m10_ptx_hygiene_test.aln"                              ;; static include-closure / PTX hygiene reader
+        "ptx_emit_cabi_test.aln"                                ;; writes stub runtime files into a sandbox to test the PTX emitter
+        "run_ml_tests.aln"                                      ;; classifies test sources by name; never builds the runtime itself
+        "m31_pure_aln_gpu_lint_test.aln"                        ;; writes a stub alien_ml_rt.c into a sandbox to lint the PTX cache
+        ;; Repo tooling that only names the runtime sources to pack, size-scan or seed fixtures; it never compiles or runs them.
+        "tools/scripts/pack-ptx.aln" "tools/scripts/perf_guard/bloat.aln" "tools/scripts/perf_guard/selftest.aln"))
+
+;; W1B/W2/W3/W4/W5A/W6/W7 freestanding-leaf suites (any directory, m18_w*_fs_test.aln): their UBSan harnesses, fail-closed #error
+;; probes and export audits include or syntax-check alien_ml_rt.c (main renamed away) to drive ONE leaf dispatcher and link only
+;; those leaf objects; the C1 daemon verbs are never executed, so the leafless build (which compiles and links cleanly) is the
+;; intended probe. Matched by file name so moving a suite between tests/ml domain directories never changes the verdict.
+(def- leaf-suite-p ((path str)) -> bool
+  (let ((b (sh/basename path)))
+    (and (s/starts-with b "m18_w") (s/ends-with b "_fs_test.aln"))))
+
+;; True iff the path (or, for tests, its file name) is allowlisted.
+(def- allowlisted-p ((path str)) -> bool
+  (or (member-str-p path (leafless-allowlist)) (member-str-p (sh/basename path) (leafless-allowlist)) (leaf-suite-p path)))
+
+;; True iff str is a member of the list.
+(def- member-str-p ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-str-p x (cdr xs)))))
+
+;; True iff any marker occurs in text.
+(def- has-marker-p ((text str) (ms (list str))) -> bool
+  (cond ((null ms) nil) ((s/contains text (car ms)) t) (t (has-marker-p text (cdr ms)))))
+
+;; One source line with its ';' comment removed (a ';' inside a string literal is kept); string literal contents are kept
+;; when keep-str, else dropped (the quotes stay so a literal can never forge an identifier).
+(def- strip-line ((ln str) (i i64) (in-str bool) (keep-str bool) (acc (list str))) -> str
+  (if (fx>= i (len ln))
+    (string-join (reverse acc) "")
+    (let ((c (byte ln i)))
+      (cond
+        (in-str
+         (cond
+           ((fx= c 92)
+            (let ((e (if (fx> (fx+ i 2) (len ln)) (len ln) (fx+ i 2))))
+              (strip-line ln e t keep-str (if keep-str (cons (sub ln i e) acc) acc))))
+           ((fx= c 34) (strip-line ln (fx+ i 1) nil keep-str (cons "\"" acc)))
+           (t (strip-line ln (fx+ i 1) t keep-str (if keep-str (cons (sub ln i (fx+ i 1)) acc) acc)))))
+        ((fx= c 34) (strip-line ln (fx+ i 1) t keep-str (cons "\"" acc)))
+        ((fx= c 59) (string-join (reverse acc) ""))
+        (t (strip-line ln (fx+ i 1) nil keep-str (cons (sub ln i (fx+ i 1)) acc)))))))
+
+;; Applies strip-line to every line.
+(def- strip-lines ((lines (list str)) (keep-str bool) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc) (strip-lines (cdr lines) keep-str (cons (strip-line (car lines) 0 nil keep-str nil) acc))))
+
+;; True for a line that starts a new top-level form: "(" in column 0, or a 2-space-indented "(def" inside a module wrapper.
+(def- form-start-p ((ln str)) -> bool
+  (or (s/starts-with ln "(") (s/starts-with ln "  (def")))
+
+;; Name of the def starting a form ("(def- name ..." / "(def name ..." / "(def (name ...)"), or "".
+(def- form-name ((ln str)) -> str
+  (let* ((ws (s/split-ws (s/replace-all (s/replace-all (s/trim ln) "(" " ") ")" " "))))
+    (if (and (fx>= (len ws) 2) (s/starts-with (car ws) "def")) (nth 1 ws) "")))
+
+;; Groups parallel code-view / text-view lines into forms: (vec name code-text text-text).
+(def- split-forms ((code (list str)) (txt (list str)) (cc (list str)) (tc (list str)) (acc (list (vec any)))) -> (list (vec any))
+  (cond
+    ((null code) (reverse (if (null cc) acc (cons (vec (form-name (car (reverse cc))) (string-join (reverse cc) "\n") (string-join (reverse tc) "\n")) acc))))
+    ((and (form-start-p (car code)) (not (null cc)))
+     (split-forms code txt nil nil (cons (vec (form-name (car (reverse cc))) (string-join (reverse cc) "\n") (string-join (reverse tc) "\n")) acc)))
+    (t (split-forms (cdr code) (cdr txt) (cons (car code) cc) (cons (car txt) tc) acc))))
+
+;; True for a comment-free text line that names a runtime C source in an argv, #include or path (not a bare existence
+;; check or static read of the source).
+(def- compile-ref-line-p ((ln str)) -> bool
+  (let ((t0 (s/trim ln)))
+    (and (or (s/contains t0 "alien_ml_rt.c") (s/contains t0 "alien_ml_rt_lib.c"))
+         (not (s/contains t0 "sh/file-p"))
+         (not (s/contains t0 "read-file"))
+         (not (s/contains t0 "expect-"))
+         (not (s/contains t0 "(equal rel ")))))
+
+;; Counts compile-reference lines in lines.
+(def- count-compile-refs ((lines (list str)) (n i64)) -> i64
+  (cond ((null lines) n) ((compile-ref-line-p (car lines)) (count-compile-refs (cdr lines) (fx+ n 1))) (t (count-compile-refs (cdr lines) n))))
+
+;; Lists tests/ml C fixtures that #include the runtime and returns their basenames (without .c).
+(def- runtime-including-fixtures () -> (list str) (!io !exec)
+  (let* ((r (sh/exec-cmd (list "grep" "-rlE" "--include=*.c" "#include \"(ext/ml/)?alien_ml_rt(_lib)?\\.c\"" "tests") ""))
+         (files (filter-nonempty (s/split-lines (at r 1)) nil)))
+    (base-names files nil)))
+
+;; Drops empty strings.
+(def- filter-nonempty ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((fx= (len (s/trim (car xs))) 0) (filter-nonempty (cdr xs) acc)) (t (filter-nonempty (cdr xs) (cons (s/trim (car xs)) acc)))))
+
+;; Drops a trailing ".c".
+(def- strip-c-ext ((n str)) -> str
+  (if (s/ends-with n ".c") (sub n 0 (fx- (len n) 2)) n))
+
+;; Basenames of paths.
+(def- base-names ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (base-names (cdr xs) (cons (strip-c-ext (sh/basename (car xs))) acc))))
+
+;; True iff text mentions any fixture file name.
+(def- mentions-fixture-p ((text str) (names (list str))) -> bool
+  (cond ((null names) nil) ((s/contains text (cat (car names) ".c")) t) (t (mentions-fixture-p text (cdr names)))))
+
+;; True iff the form's own code (comments and string literals removed) carries a C1 identifier marker, its string-literal
+;; view carries a literal marker, or it passes a daemon-build overlay selector to emit-ptx-overlays-into / prepare-ptx-overlays.
+(def- form-marker-p ((code str) (txt str)) -> bool
+  (or (has-marker-p code (ident-markers))
+      (has-marker-p txt (literal-markers))
+      (and (or (s/contains code "emit-ptx-overlays") (s/contains code "prepare-ptx-overlays"))
+           (or (s/contains code "prepare-ptx-overlays") (has-marker-p txt (daemon-selectors))))))
+
+;; True iff form i (a vec name code txt) calls form j: j's def name occurs as a whole identifier in i's code.
+(def- calls-form-p ((fi (vec any)) (fj (vec any))) -> bool
+  (let ((nm (at fj 0)) (code (at fi 1)))
+    (and (fx> (len nm) 0) (not (equal (at fi 0) nm))
+         (or (s/contains code (cat "(" nm " ")) (s/contains code (cat "(" nm ")")) (s/contains code (cat " " nm ")")) (s/contains code (cat " " nm " "))
+             (s/contains code (cat " " nm "\n"))))))
+
+;; Indices (in forms) adjacent to form i via a call in either direction.
+(def- neighbours ((forms (list (vec any))) (i i64) (j i64) (acc (list i64))) -> (list i64)
+  (if (fx>= j (len forms))
+    acc
+    (neighbours forms i (fx+ j 1)
+                (if (and (not (fx= i j)) (or (calls-form-p (nth i forms) (nth j forms)) (calls-form-p (nth j forms) (nth i forms)))) (cons j acc) acc))))
+
+;; Connected component (list of indices) of the call graph reachable from the todo indices.
+(def- component ((forms (list (vec any))) (todo (list i64)) (seen (list i64))) -> (list i64)
+  (cond
+    ((null todo) seen)
+    ((not (null (member (car todo) seen))) (component forms (cdr todo) seen))
+    (t (component forms (append (neighbours forms (car todo) 0 nil) (cdr todo)) (cons (car todo) seen)))))
+
+;; True iff some form in the index list carries a marker.
+(def- any-marker-form-p ((forms (list (vec any))) (idx (list i64))) -> bool
+  (cond ((null idx) nil)
+        ((form-marker-p (at (nth (car idx) forms) 1) (at (nth (car idx) forms) 2)) t)
+        (t (any-marker-form-p forms (cdr idx)))))
+
+;; Indices of forms that directly compile or include a runtime source (or name a runtime-including C fixture).
+(def- compile-forms ((forms (list (vec any))) (fixtures (list str)) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i (len forms))
+    (reverse acc)
+    (let* ((fm (nth i forms)) (txt (at fm 2))
+           (direct (fx> (count-compile-refs (s/split-lines txt) 0) 0))
+           (via-fixture (mentions-fixture-p (at fm 1) fixtures)))
+      (compile-forms forms fixtures (fx+ i 1) (if (or direct via-fixture) (cons i acc) acc)))))
+
+;; The unwired runtime callers of one source text, as a list of def names ("" = anonymous form). A compiling form is wired
+;; iff the C1 leaf markers occur in its own code or in a form connected to it through calls in either direction (so a
+;; comment-only, string-only or unrelated sibling-function marker never counts). path / allowlist handled by the caller.
+(def- unwired-forms ((text str) (fixtures (list str))) -> (list str)
+  (if (not (or (s/contains text "alien_ml_rt") (mentions-fixture-p text fixtures)))
+    nil
+    (let* ((lines (s/split-lines text))
+           (forms (split-forms (strip-lines lines nil nil) (strip-lines lines t nil) nil nil nil))
+           (cf (compile-forms forms fixtures 0 nil)))
+      (unwired-among forms cf))))
+
+;; Names of the compiling forms whose call-graph component has no marker form, except forms using rt-build-daemon only.
+(def- unwired-among ((forms (list (vec any))) (cf (list i64))) -> (list str)
+  (cond
+    ((null cf) nil)
+    (t (let* ((i (car cf)) (fm (nth i forms)) (comp (component forms (list i) nil)))
+         (if (or (any-marker-form-p forms comp)
+                 (and (s/contains (at fm 1) "rt-build-daemon") (fx= (count-compile-refs (s/split-lines (at fm 2)) 0) 0)))
+           (unwired-among forms (cdr cf))
+           (cons (let ((n (at fm 0))) (if (fx> (len n) 0) n "<anonymous>")) (unwired-among forms (cdr cf))))))))
+
+;; Scans files and collects "<path>: <form>" entries for every unwired runtime caller outside the allowlist.
+(def- guard-files! ((files (list str)) (fixtures (list str)) (bad (list str))) -> (list str) (!io !fs-ro)
+  (cond
+    ((null files) (reverse bad))
+    ((allowlisted-p (car files)) (guard-files! (cdr files) fixtures bad))
+    (t (let ((u (unwired-forms (read-file (car files)) fixtures)))
+         (guard-files! (cdr files) fixtures (append (map-prefix (car files) u) bad))))))
+
+;; "<path>: <name>" entries.
+(def- map-prefix ((path str) (names (list str))) -> (list str)
+  (if (null names) nil (cons (cat path ": " (car names)) (map-prefix path (cdr names)))))
+
+;; Every tracked .aln file in the repo (git ls-files), falling back to find over the whole tree minus build output.
+(def- all-aln-files () -> (list str) (!io !exec)
+  (let ((g (sh/exec-cmd (list "git" "ls-files" "*.aln") "")))
+    (if (and (fx= (at g 0) 0) (fx> (len (at g 1)) 0))
+      (filter-nonempty (s/split-lines (at g 1)) nil)
+      (filter-nonempty (s/split-lines (at (sh/exec-cmd (list "find" "." "-name" "*.aln" "-type" "f" "-not" "-path" "./build/*" "-not" "-path" "./.git/*"
+                                                              "-not" "-path" "./ext/ml/build/*") "") 1)) nil))))
+
+;; Negative / positive controls for the wiring predicate itself, on synthetic sources.
+(def- test-guard-controls! () -> i64 (!io)
+  (let* ((cc "(def- run ((d str)) -> i64 (!exec) (sh/exec-cmd (list \"cc\" \"ext/ml/alien_ml_rt.c\" \"-o\" d) \"\"))\n")
+         (nofix nil))
+    (check! "control: an unwired cc invocation is flagged" (not (null (unwired-forms cc nofix))))
+    (check! "control: a ';' comment naming daemon-leaf-flags must not wire it"
+      (not (null (unwired-forms (cat "; (rb/daemon-leaf-flags \".\" d)\n" cc ";; rb/c1-leaf-flags\n") nofix))))
+    (check! "control: a trailing comment marker must not wire it"
+      (not (null (unwired-forms (cat "(def- run ((d str)) -> i64 (!exec) ; rb/daemon-leaf-flags\n  (sh/exec-cmd (list \"cc\" \"ext/ml/alien_ml_rt.c\") \"\"))\n") nofix))))
+    (check! "control: a marker inside a string literal must not wire it"
+      (not (null (unwired-forms (cat cc "(def- note () -> i64 !io (print \"rb/daemon-leaf-flags\"))\n") nofix))))
+    (check! "control: a marker in an unrelated sibling function must not wire it"
+      (not (null (unwired-forms (cat cc "(def- other ((d str)) -> any !exec (rb/daemon-leaf-flags \".\" d))\n") nofix))))
+    (check! "control: rb/w2-leaf-flags alone (W2-only) must not wire it"
+      (not (null (unwired-forms (cat cc "(def- w ((d str)) -> any !exec (rb/w2-leaf-flags \".\" d))\n(def- go ((d str)) -> i64 !exec (progn (w d) (run d)))\n") nofix))))
+    (check! "control: a leaf-only overlay selector must not wire it"
+      (not (null (unwired-forms (cat cc "(def- go ((d str)) -> i64 !exec (progn (rb/emit-ptx-overlays-into \".\" d \"common\") (run d)))\n") nofix))))
+    (check! "control: a marker in the compiling form wires it"
+      (null (unwired-forms "(def- run ((d str)) -> i64 (!exec)\n  (sh/exec-cmd (append (list \"cc\" \"ext/ml/alien_ml_rt.c\") (rb/daemon-leaf-flags \".\" d)) \"\"))\n" nofix)))
+    (check! "control: a marker in a caller of the compiling form wires it"
+      (null (unwired-forms (cat cc "(def- go ((d str)) -> i64 !exec (progn (rb/c1-leaf-flags \".\") (run d)))\n") nofix)))
+    (check! "control: a daemon-build overlay selector wires it"
+      (null (unwired-forms (cat cc "(def- go ((d str)) -> i64 !exec (progn (rb/emit-ptx-overlays-into \".\" d \"all\") (run d)))\n") nofix)))
+    (print "[PASS] wiring guard controls: comment-only, trailing-comment, string-only, sibling, W2-only and leaf-only-selector markers are rejected; same-form, caller and daemon-selector markers accepted")
+    0))
+
+;; Scans ALL tracked .aln files and fails when a runnable direct caller of alien_ml_rt.c, alien_ml_rt_lib.c (or a C fixture
+;; that #includes the runtime) is not wired to the C1 leaf objects through code (never a comment or string literal).
+(def- guard-caller-wiring! () -> i64 (!io !fs-ro !exec)
+  (let* ((files (all-aln-files))
+         (fixtures (runtime-including-fixtures))
+         (bad (guard-files! files fixtures nil)))
+    (check! (cat "scanned " (str (len files)) " .aln files, fixtures " (str fixtures)) (and (fx> (len files) 2000) (fx>= (len fixtures) 5)))
+    (check! (cat "runnable callers compiling alien_ml_rt.c / alien_ml_rt_lib.c without C1 leaves: " (string-join bad ", ")) (null bad))
+    (print (cat "[PASS] caller-wiring guard: " (str (len files)) " .aln files scanned (comment/string-stripped, per call-graph component), 0 unwired runnable C1 runtime callers"))
+    0))
+;; Audits the two looping daemon leaf objects (daemon + parse) with objdump: no 64-bit boxing call may sit in a loop body.
+(def- audit-loops! ((objs (list str)) (dir str)) -> i64 (!io !exec !fs-ro)
+  (let ((od (sh/which "objdump")))
+    (if (null od)
+      (progn (print "[SKIP] objdump loop audit: objdump not found") 0)
+      (let ((n86 (fx+ (audit-no-boxing-in-loops! (str od) (nth 1 objs)) (audit-no-boxing-in-loops! (str od) (nth 2 objs))))
+            (na64 (audit-a64-loops! dir)))
+        (print (cat "[PASS] objdump CFG audit (>= 1 decoded call edge per object): no rt_fs_u64_to_val / rt_fs_i64_to_val / rt_ffi_read_u64 / rt_ffi_read_i64 / rt_ffi_read_u64_be call in any loop body (or its callees) of the daemon and parse leaves ("
+                    (str (fx+ n86 (fx+ na64 0))) " pointer-array walkers verified by the 4096-token probes)"))
+        0))))
+
+;; The objdump able to disassemble AArch64 ELF objects: ALIEN_M18_A64_OBJDUMP, aarch64-linux-gnu-objdump, llvm-objdump, or a
+;; multi-arch objdump on PATH; "" when none supports AArch64.
+(def- a64-objdump () -> str (!exec !fs-ro)
+  (let ((cands (list (sh/getenv-or "ALIEN_M18_A64_OBJDUMP" "") (let ((w (sh/which "aarch64-linux-gnu-objdump"))) (if (null w) "" (str w)))
+                     (let ((w (sh/which "llvm-objdump"))) (if (null w) "" (str w))) (let ((w (sh/which "objdump"))) (if (null w) "" (str w)))
+                     (if (sh/exec-p "/usr/local/bin/objdump") "/usr/local/bin/objdump" ""))))
+    (first-a64-objdump cands)))
+
+;; First candidate whose `-i` listing names aarch64.
+(def- first-a64-objdump ((cs (list str))) -> str (!exec)
+  (cond ((null cs) "")
+        ((and (fx> (len (car cs)) 0) (s/contains (at (sh/exec-cmd (list (car cs) "-i") "") 1) "aarch64")) (car cs))
+        (t (first-a64-objdump (cdr cs)))))
+
+;; Builds the daemon / parse leaves for aarch64-linux and runs the same loop audit with the AArch64 decoder. Returns the
+;; number of pointer-walker loop functions found (0 and a [SKIP] when no AArch64-capable objdump exists).
+(def- audit-a64-loops! ((dir str)) -> i64 (!io !exec !fs-ro)
+  (let ((od (a64-objdump)))
+    (if (fx= (len od) 0)
+      (progn (print "[SKIP] AArch64 objdump CFG audit: no AArch64-capable objdump (set ALIEN_M18_A64_OBJDUMP)") 0)
+      (let* ((al (find-tool "alien"))
+             (a1 (sh/path-join dir "rt_daemon_leaves_a64.o")) (a2 (sh/path-join dir "rt_daemon_parse_leaves_a64.o"))
+             (r1 (sh/exec-cmd (list al "--target" "aarch64-linux" "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
+                                    "--lib-dir" "lib" "--out-obj" a1 "--file" "ext/ml/kernels/rt_daemon_leaves.aln") ""))
+             (r2 (sh/exec-cmd (list al "--target" "aarch64-linux" "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
+                                    "--lib-dir" "lib" "--out-obj" a2 "--file" "ext/ml/kernels/rt_daemon_parse_leaves.aln") "")))
+        (check! (cat "AArch64 daemon/parse leaf build for the CFG audit: " (at r1 2) (at r2 2)) (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)))
+        (fx+ (audit-no-boxing-in-loops! od a1) (audit-no-boxing-in-loops! od a2))))))
+
+;; Compiles and runs the C11 direct-ABI probe under cc with extra flags.
+(def- run-probe! ((lbl str) (cc str) (flags (list str)) (src str) (objs (list str)) (out str)) -> i64 (!io !exec)
+  (let* ((argv (append (cons cc (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror") flags))
+                       (append (cons src objs) (list "-o" out "-lm"))))
+         (br (sh/exec-cmd argv "")))
+    (check! (cat lbl " compile: " (at br 2)) (fx= (at br 0) 0))
+    (let ((rr (sh/exec-cmd (list out) "")))
+      (check! (cat lbl " run (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
+        (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] m18_c1_probe")))
+      (print (cat "[PASS] " lbl))
+      0)))
+
+;; Entrypoint: builds all 3 C1 freestanding leaf objects, audits nm/readelf/fresh .so, runs GCC + Clang UBSan probes.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !net !try)
+  (sh/with-temp-dir "m18-c1-fs"
+    (lambda ((dir str))
+      (let* ((objs (build-c1-objects! dir))
+             (_aud (audit-leaf-objs! dir objs))
+             (_lp (audit-loops! objs dir))
+             (_lint (lint-export-c-i64!))
+             (_g (guard-caller-wiring!))
+             (src (sh/path-join dir "probe.c"))
+             (_w (write-file src (cat (probe-c-header) (probe-c-daemon) (probe-c-big) (probe-c-int64) (probe-c-mtl))))
+             (gcc (sh/which "gcc"))
+             (clang (sh/which "clang")))
+        (if (null gcc)
+          (print "[SKIP] gcc direct-ABI probe: gcc not found")
+          (run-probe! "gcc -O2 C1 leaf direct-ABI + boundary + differential probe" (str gcc) nil src objs (sh/path-join dir "probe_gcc")))
+        (if (null clang)
+          (print "[SKIP] clang trapping UBSan probe: clang not found")
+          (run-probe! "clang -O2 trapping UBSan C1 leaf probe" (str clang)
+            (list "-fsanitize=undefined,float-divide-by-zero" "-fsanitize-trap=undefined,float-divide-by-zero")
+            src objs (sh/path-join dir "probe_clang_ubsan")))
+        (test-guard-controls!)
+        (test-flag-split! dir)
+        (test-c1-cache-hardening! dir)
+        (test-leafless-fail-closed! dir)
+        (test-refuse-typed-leaf-publish! dir)
+        (test-refuse-rb-leaf-publish! dir)
+        (test-refuse-build-rt-lib-leaves! dir)
+        (test-refuse-make-leaf-publish! dir)
+        (test-daemon-differential! dir)
+        (print "[PASS] m18_c1_daemon_vk_metal_fs_test")
+        0))))

@@ -2604,7 +2604,7 @@ static void rt_kernel_slot_ptrs(RtState *st, int nargs, const int *slots, RtSlot
         out[i] = (slots[i] > 0 && slots[i] < RT_MAX_SLOTS) ? &st->slots[slots[i]] : NULL;
 }
 
-static bool rt_parse_smem_opt(const char *tok, uint32_t *out_smem) {
+static inline bool rt_parse_smem_opt(const char *tok, uint32_t *out_smem) {
     if (!tok || !out_smem) return false;
     uint64_t v = 0;
     if (ck_as_parse_smem_opt((const uint8_t *)tok, (int64_t)strlen(tok), (uint8_t *)&v, 8) == 0) return false;

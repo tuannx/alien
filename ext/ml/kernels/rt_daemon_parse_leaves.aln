@@ -1,0 +1,1282 @@
+;;; ext/ml/kernels/rt_daemon_parse_leaves.aln -- Zero-UND freestanding 55-verb compute op
+;;; classifier and argument parser for ext/ml/alien_ml_rt.c (exec_compute_op + is_compute_verb).
+;;;
+;;; Compiled with:
+;;;   build/alien --lib --freestanding --hidden -O2 --caps ffi --verify-ir --lib-dir lib \
+;;;     --out-obj <out.o> --file ext/ml/kernels/rt_daemon_parse_leaves.aln
+
+;; ---------------------------------------------------------------------------
+;; Compile-time zero-allocation C-string matching macros
+;; ---------------------------------------------------------------------------
+
+;; Builds short-circuit byte checks comparing C string p against ASCII literal s from offset i.
+(def- p-cstr-eq-forms ((p any) (s str) (i i64) (term bool)) -> (list any)
+  (if (fx>= i (len s))
+    (if term (list (list 'fx= (list 'ffi-read-u8 p i) 0)) nil)
+    (cons (list 'fx= (list 'ffi-read-u8 p i) (byte s i))
+          (p-cstr-eq-forms p s (fx+ i 1) term))))
+
+;; Zero-allocation exact C-string equality against a compile-time ASCII literal.
+(defmacro cstr= (p lit)
+  (cons 'and (p-cstr-eq-forms p lit 0 t)))
+
+;; ---------------------------------------------------------------------------
+;; Freestanding scalar/CSV/dtype/ref helpers (self-contained so 0 UND)
+;; ---------------------------------------------------------------------------
+
+;; 64-bit data is never a loop-carried or call-crossing `int`: a value >= 2^60 is boxed into the 1 KiB freestanding
+;; scratch slab (32 bytes each), so looping over >= 33 such values would exhaust it and trap. Every 64-bit datum parsed
+;; in loops below is therefore handled as two 32-bit fixnum halves (hi, lo) moved through ffi-{read,write}-i32.
+
+;; Reads the low 32 bits of the little-endian u64 at p+off as a non-negative fixnum (never boxes).
+(def- rd-lo ((p int) (off i64)) -> i64 !ffi
+  (fxand (ffi-read-i32 p off) 4294967295))
+
+;; Reads the high 32 bits of the little-endian u64 at p+off as a non-negative fixnum (never boxes).
+(def- rd-hi ((p int) (off i64)) -> i64 !ffi
+  (fxand (ffi-read-i32 p (fx+ off 4)) 4294967295))
+
+;; Writes the u64 (hi:lo) as two little-endian 32-bit halves at p+off.
+(def- wr-h ((p int) (off i64) (hi i64) (lo i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p off lo) (ffi-write-i32 p (fx+ off 4) hi) 0))
+
+;; Saturating signed view of the i64 at p+off as a fixnum: exact within [-2^32, 2^32), else +/-2^40.
+(def- sl-clamp ((p int) (off i64)) -> i64 !ffi
+  (let ((hi (rd-hi p off)) (lo (rd-lo p off)))
+    (cond
+      ((fx= hi 0) lo)
+      ((fx< hi 2147483648) 1099511627776)
+      ((fx= hi 4294967295) (fx- lo 4294967296))
+      (t -1099511627776))))
+
+;; Parses decimal digits of s[off..end) (end < 0: up to NUL) into (hi, lo) with exact u64 overflow detection.
+(def- pu-loop ((s int) (off i64) (end i64) (hi i64) (lo i64) (out int) (ooff i64)) -> i64 !ffi
+  (let ((c (if (and (fx>= end 0) (fx>= off end)) 0 (ffi-read-u8 s off))))
+    (if (fx= c 0)
+      (progn (wr-h out ooff hi lo) 1)
+      (let ((d (fx- c 48)))
+        (if (or (fx< d 0) (fx> d 9))
+          0
+          (let* ((t0 (fx+ (fx* lo 10) d))
+                 (t1 (fx+ (fx* hi 10) (fxshr t0 32))))
+            (if (fx> t1 4294967295)
+              0
+              (pu-loop s (fx+ off 1) end t1 (fxand t0 4294967295) out ooff))))))))
+
+;; Strict ASCII u64 parser (halves written to *out).
+(def- p-u64 ((s int) (out int)) -> i64 !ffi
+  (if (u64= s 0)
+    0
+    (let ((c (ffi-read-u8 s 0)))
+      (if (or (fx< c 48) (fx> c 57)) 0 (pu-loop s 1 -1 0 (fx- c 48) out 0)))))
+
+;; Parses u64 from slice s[off..end) into *out as halves; returns 1 or 0.
+(def- p-u64-span ((s int) (off i64) (end i64) (out int)) -> i64 !ffi
+  (pu-loop s off end 0 0 out 0))
+
+;; Strict signed i64 parser (INT64_MIN-safe), two's-complement halves written to *out.
+(def- p-i64 ((s int) (out int)) -> i64 !ffi
+  (if (u64= s 0)
+    0
+    (let* ((neg (fx= (ffi-read-u8 s 0) 45))
+           (so (if neg 1 0))
+           (c (ffi-read-u8 s so)))
+      (if (or (fx< c 48) (fx> c 57) (fx= (pu-loop s (fx+ so 1) -1 0 (fx- c 48) out 0) 0))
+        0
+        (let ((hi (rd-hi out 0)) (lo (rd-lo out 0)))
+          (cond
+            ((and (not neg) (fx>= hi 2147483648)) 0)
+            ((and neg (or (fx> hi 2147483648) (and (fx= hi 2147483648) (fx> lo 0)))) 0)
+            (neg
+             (wr-h out 0 (fxand (fx- (fx- 4294967296 hi) (if (fx= lo 0) 0 1)) 4294967295)
+                   (fxand (fx- 4294967296 lo) 4294967295))
+             1)
+            (t 1)))))))
+
+;; Signed 64-bit comparisons over raw 64-bit integers.
+(def- s64-lt ((a int) (b int)) -> bool
+  (let ((sb (u64-shl 1 63))) (u64< (u64-xor a sb) (u64-xor b sb))))
+
+;; Returns t iff signed 64-bit a > b.
+(def- s64-gt ((a int) (b int)) -> bool (s64-lt b a))
+
+;; Returns t iff signed 64-bit v fits in int32 [-2^31, 2^31-1].
+(def- s64-in-i32 ((v int)) -> bool
+  (and (not (s64-lt v (u64- 0 (u64-shl 1 31)))) (not (s64-gt v (u64- (u64-shl 1 31) 1)))))
+
+;; Returns t iff the fixnum v (saturated signed view) is within int32 [-2^31, 2^31-1].
+(def- fx-in-i32 ((v i64)) -> bool
+  (and (fx>= v -2147483648) (fx<= v 2147483647)))
+
+;; Bounded string length up to lim.
+(def- p-strnlen ((s int) (i i64) (lim i64)) -> i64 !ffi
+  (if (or (fx>= i lim) (fx= (ffi-read-u8 s i) 0)) i (p-strnlen s (fx+ i 1) lim)))
+
+;; Parses digits of one CSV item (halves hi:lo) and checks trailing ',' or NUL; limit is (lhi:llo).
+(def- p-csv-dig ((s int) (off i64) (hi i64) (lo i64) (lhi i64) (llo i64) (neg bool) (last bool) (out int) (idx i64)) -> i64 !ffi
+  (let ((c (ffi-read-u8 s off)))
+    (cond
+      ((and (fx>= c 48) (fx<= c 57))
+       (let* ((t0 (fx+ (fx* lo 10) (fx- c 48)))
+              (t1 (fx+ (fx* hi 10) (fxshr t0 32)))
+              (nlo (fxand t0 4294967295)))
+         (if (or (fx> t1 lhi) (and (fx= t1 lhi) (fx> nlo llo)))
+           -1
+           (p-csv-dig s (fx+ off 1) t1 nlo lhi llo neg last out idx))))
+      ((not (if last (fx= c 0) (fx= c 44))) -1)
+      (t
+       (progn
+         (if neg
+           (wr-h out (fx* idx 8) (fxand (fx- (fx- 4294967296 hi) (if (fx= lo 0) 0 1)) 4294967295)
+                 (fxand (fx- 4294967296 lo) 4294967295))
+           (wr-h out (fx* idx 8) hi lo))
+         (if last off (fx+ off 1)))))))
+
+;; Parses expected-n comma-separated i64s into out[0..expected-n).
+(def- p-csv-loop ((s int) (off i64) (i i64) (n i64) (out int)) -> i64 !ffi
+  (if (fx>= i n)
+    1
+    (let* ((neg (fx= (ffi-read-u8 s off) 45))
+           (p0 (if neg (fx+ off 1) off))
+           (c0 (ffi-read-u8 s p0)))
+      (if (or (fx< c0 48) (fx> c0 57))
+        0
+        (let ((nx (p-csv-dig s (fx+ p0 1) 0 (fx- c0 48) (if neg 2147483648 2147483647) (if neg 0 4294967295)
+                             neg (fx= i (fx- n 1)) out i)))
+          (if (fx< nx 0) 0 (p-csv-loop s nx (fx+ i 1) n out)))))))
+
+;; Strict CSV i64 parser (1..8 elements, < 256 bytes).
+(def- p-csv ((s int) (n i64) (out int)) -> i64 !ffi
+  (if (or (u64= s 0) (fx<= n 0) (fx> n 8) (fx= (p-strnlen s 0 256) 256)) 0 (p-csv-loop s 0 0 n out)))
+
+;; Parses RtDtype enum (0..9) or -1.
+(def- p-dtype ((s int)) -> i64 !ffi
+  (cond
+    ((u64= s 0) -1)
+    ((cstr= s "f32") 0)
+    ((cstr= s "f64") 1)
+    ((cstr= s "i32") 2)
+    ((cstr= s "u32") 3)
+    ((cstr= s "i64") 4)
+    ((cstr= s "u64") 5)
+    ((cstr= s "bool") 6)
+    ((cstr= s "f16") 7)
+    ((cstr= s "bf16") 8)
+    ((cstr= s "u8") 9)
+    (t -1)))
+
+;; Parses handle ref token into out-slot (halves); returns 0=ok or the encoded failure kind + 256*diag:
+;; ERR_PARSE/"invalid handle integer" (1+2*256, standalone), ERR_PARSE/"bad handle ref" (1+3*256, batch h:),
+;; ERR_INVALID_ARG/"invalid batch register ref" (3+4*256, batch r:), ERR_PARSE/"batch ref must start with h: or r:" (1+5*256).
+(def- p-ref ((tok int) (in-batch i64) (reg-h int) (cur-op i64) (out-slot int)) -> i64 !ffi
+  (cond
+    ((u64= tok 0) 513)
+    ((fx= in-batch 0) (if (fx= (p-u64 tok out-slot) 1) 0 513))
+    (t
+     (let ((c0 (ffi-read-u8 tok 0)) (c1 (ffi-read-u8 tok 1)))
+       (cond
+         ((and (fx= c0 104) (fx= c1 58))
+          (if (fx= (p-u64 (ffi-ptr-add tok 2) out-slot) 1) 0 769))
+         ((and (fx= c0 114) (fx= c1 58))
+          (if (or (u64= reg-h 0) (fx= (p-u64 (ffi-ptr-add tok 2) out-slot) 0))
+            1027
+            (let ((rh (rd-hi out-slot 0)) (rl (rd-lo out-slot 0)))
+              (if (or (fx<= cur-op 0) (fx> rh 0) (fx>= rl cur-op))
+                1027
+                (let ((vh (rd-hi reg-h (fx* rl 8))) (vl (rd-lo reg-h (fx* rl 8))))
+                  (if (and (fx= vh 0) (fx= vl 0)) 1027 (progn (wr-h out-slot 0 vh vl) 0)))))))
+         (t 1281))))))
+
+;; Helper: records failure ek (kind in the low byte, optional diagnostic id << 8) at out+4 / out+28 and returns ek.
+;; Diagnostic ids (the daemon renders the exact baseline text): 0 ints/dims/args phase, 1 arity, 2 "invalid handle integer",
+;; 3 "bad handle ref", 4 "invalid batch register ref", 5 "batch ref must start with h: or r:", 6 dtype,
+;; 9 shape/strides, 11 "requires CUDA", 12 "is CPU-only".
+(def- fail-out ((out int) (ek i64)) -> i64 !ffi
+  (progn (ffi-write-i32 out 4 (fxand ek 255)) (ffi-write-i32 out 28 (fxshr ek 8)) ek))
+
+;; Helper: parses toks[ti] into out->refs[ri], setting err_kind on failure and nref_ok (offset 20) = ri+1 on success,
+;; so the daemon can resolve every ref parsed before a later syntax error exactly like the sequential baseline.
+(def- parse-ref-at ((toks int) (ti i64) (ri i64) (in-b i64) (reg-h int) (cur-op i64) (out int)) -> i64 !ffi
+  (let ((rc (p-ref (ffi-read-ptr toks (fx* ti 8)) in-b reg-h cur-op (ffi-ptr-add out (fx+ 32 (fx* ri 8))))))
+    (if (fx= rc 0) (progn (ffi-write-i32 out 20 (fx+ ri 1)) 0) (fail-out out rc))))
+
+;; Helper: parses optional ref toks[ti] into out->refs[ri] ("none", or "0" when allow-zero!=0).
+(def- parse-opt-ref-at ((toks int) (ti i64) (ri i64) (allow-zero i64) (in-b i64) (reg-h int) (cur-op i64) (out int)) -> i64 !ffi
+  (let ((tp (ffi-read-ptr toks (fx* ti 8))))
+    (cond
+      ((u64= tp 0) (fail-out out 1))
+      ((or (cstr= tp "none") (and (not (fx= allow-zero 0)) (cstr= tp "0")))
+       (progn
+         (ffi-write-u64 out (fx+ 32 (fx* ri 8)) 0)
+         (ffi-write-i32 out 12 (fxor (ffi-read-i32 out 12) (fxshl 1 ri)))
+         (ffi-write-i32 out 20 (fx+ ri 1))
+         0))
+      (t (parse-ref-at toks ti ri in-b reg-h cur-op out)))))
+
+;; Helper: parses toks[ti] as signed i64 into out->ints[ii]; returns 0=ok or err-kind.
+(def- parse-int-at ((toks int) (ti i64) (ii i64) (out int) (ek i64)) -> i64 !ffi
+  (if (fx= (p-i64 (ffi-read-ptr toks (fx* ti 8)) (ffi-ptr-add out (fx+ 80 (fx* ii 8)))) 1)
+    0
+    (fail-out out ek)))
+
+;; Parses contiguous i64 tokens toks[ti..ti+cnt) into out->ints[ii..ii+cnt).
+(def- parse-ints-run ((toks int) (ti i64) (ii i64) (cnt i64) (out int) (ek i64)) -> i64 !ffi
+  (cond
+    ((fx<= cnt 0) 0)
+    ((not (fx= (parse-int-at toks ti ii out ek) 0)) ek)
+    (t (parse-ints-run toks (fx+ ti 1) (fx+ ii 1) (fx- cnt 1) out ek))))
+
+;; Parses contiguous ref tokens toks[ti..ti+cnt) into out->refs[ri..ri+cnt).
+(def- parse-refs-run ((toks int) (ti i64) (ri i64) (cnt i64) (in-b i64) (reg-h int) (cur-op i64) (out int)) -> i64 !ffi
+  (if (fx<= cnt 0)
+    0
+    (let ((rc (parse-ref-at toks ti ri in-b reg-h cur-op out)))
+      (if (not (fx= rc 0)) rc (parse-refs-run toks (fx+ ti 1) (fx+ ri 1) (fx- cnt 1) in-b reg-h cur-op out)))))
+
+;; ---------------------------------------------------------------------------
+;; O(1) first-byte compute verb classifier (55 verbs -> ID 1..55, 0 = other)
+;; ---------------------------------------------------------------------------
+
+;; Classifies verbs starting with 'A'..'G'.
+(def- verb-id-ag ((v int) (c0 i64)) -> i64 !ffi
+  (cond
+    ((fx= c0 65) (cond ((cstr= v "ALLOC") 1) ((cstr= v "ARANGE") 4) ((cstr= v "ARGSORT") 34) (t 0)))
+    ((fx= c0 66) (cond ((cstr= v "BMM") 13) ((cstr= v "BMM_EX") 14) ((cstr= v "BUCKETIZE") 36) (t 0)))
+    ((fx= c0 67)
+     (cond
+       ((cstr= v "CAST") 8) ((cstr= v "COPY_STRIDED") 9) ((cstr= v "CONCAT2") 10)
+       ((cstr= v "CUDA_VEC_BIN") 44) ((cstr= v "CUDA_VEC_BCAST") 45) ((cstr= v "CUDA_VEC_UNARY") 46)
+       ((cstr= v "CUDA_TRIL_MASK") 47) ((cstr= v "CUDA_COPY_STRIDED_F32") 48)
+       ((cstr= v "CUDA_COPY_STRIDED_INTO_F32") 49) ((cstr= v "CUDA_REDUCE_ROW_F32") 50)
+       ((cstr= v "CUDA_SOFTMAX_ROW_F32") 51) (t 0)))
+    ((fx= c0 69)
+     (cond
+       ((cstr= v "EW_UNARY") 5) ((cstr= v "EW_BINARY") 6) ((cstr= v "EW_TERNARY") 7)
+       ((cstr= v "EMBEDDING_BAG") 28) ((cstr= v "EMBEDDING_BAG_BWD") 29) ((cstr= v "EW_CHAIN") 55) (t 0)))
+    ((fx= c0 70) (cond ((cstr= v "FILL") 2) ((cstr= v "FILL_RAND") 3) ((cstr= v "FILE_READ") 24) (t 0)))
+    ((fx= c0 71) (cond ((cstr= v "GEMM") 11) ((cstr= v "GEMV_ROWS") 12) ((cstr= v "GATHER") 16) ((cstr= v "GEMM_EPI") 52) (t 0)))
+    (t 0)))
+
+;; Classifies verbs starting with 'H'..'U'.
+(def- verb-id-hu ((v int) (c0 i64)) -> i64 !ffi
+  (cond
+    ((fx= c0 72) (cond ((cstr= v "HSTU_ATTN_FWD") 38) ((cstr= v "HSTU_ATTN_BWD") 39) (t 0)))
+    ((fx= c0 73) (cond ((cstr= v "INTERACT_DOT_FWD") 42) ((cstr= v "INTERACT_DOT_BWD") 43) (t 0)))
+    ((fx= c0 74) (if (cstr= v "JAGGED_TO_PADDED") 32 0))
+    ((fx= c0 76) (cond ((cstr= v "LAYERNORM_FWD") 53) ((cstr= v "LAYERNORM_BWD") 54) (t 0)))
+    ((fx= c0 80) (cond ((cstr= v "PAGED_ATTN") 27) ((cstr= v "PADDED_TO_JAGGED") 33) (t 0)))
+    ((fx= c0 81)
+     (cond
+       ((cstr= v "QUANT_PACK_W") 18) ((cstr= v "QUANT_PACK_S") 19) ((cstr= v "QGEMM") 20)
+       ((cstr= v "QUANT_MATMUL") 21) ((cstr= v "QD_PACK_W") 22) ((cstr= v "QD_PACK_S") 23)
+       ((cstr= v "QD_QUANTIZE") 25) ((cstr= v "QGATHER") 26) (t 0)))
+    ((fx= c0 82)
+     (cond
+       ((cstr= v "REDUCE_AXIS") 15) ((cstr= v "ROWWISE_ADAGRAD_STATE") 30)
+       ((cstr= v "ROWWISE_ADAGRAD_PARAM") 31) (t 0)))
+    ((fx= c0 83) (if (cstr= v "SCATTER_ADD") 17 0))
+    ((fx= c0 84) (cond ((cstr= v "TBE_FWD") 40) ((cstr= v "TBE_QUANT_FWD") 41) ((cstr= v "TOPK_F32") 35) (t 0)))
+    ((fx= c0 85) (if (cstr= v "UNIQUE_CONSECUTIVE") 37 0))
+    (t 0)))
+
+;; Maps compute verb string to dense ID 1..55, or 0 if not a core compute verb.
+(def dm-fs-compute-verb-id ((v int)) -> i64 !ffi
+  (if (u64= v 0)
+    0
+    (let ((c0 (ffi-read-u8 v 0)))
+      (if (fx<= c0 71) (verb-id-ag v c0) (verb-id-hu v c0)))))
+
+;; ---------------------------------------------------------------------------
+;; Per-group compute op argument parsers (filling flat 352-byte RtDmComputeParsed)
+;; ---------------------------------------------------------------------------
+
+;; Parses COPY_STRIDED (vid=9), CUDA_COPY_STRIDED_F32 (48), and CUDA_COPY_STRIDED_INTO_F32 (49).
+(def- parse-copy-strided ((vid i64) (toks int) (ntoks i64) (in-b i64) (reg-h int) (cur-op i64) (is-cuda i64) (out int)) -> i64 !ffi
+  (cond
+    ((not (fx= ntoks 9)) (fail-out out 257))
+    ((and (not (fx= vid 9)) (fx= is-cuda 0)) (fail-out out 2820))
+    (t
+     (let* ((into-p (fx= vid 49))
+            (nr (if into-p 2 1))
+            (_nr (ffi-write-i32 out 8 nr))
+            (rc (parse-refs-run toks 1 0 nr in-b reg-h cur-op out)))
+       (if (not (fx= rc 0))
+         rc
+         (let* ((rk-ti (if into-p 3 2))
+                (io-ti (if into-p 4 3))
+                (sh-ti (if into-p 5 4))
+                (is-ti (if into-p 6 5))
+                (oo-ti 7))
+           (if (or (not (fx= (parse-int-at toks rk-ti 0 out 1) 0))
+                   (not (fx= (parse-int-at toks io-ti 1 out 1) 0))
+                   (and (not into-p) (not (fx= (parse-int-at toks 6 2 out 1) 0)))
+                   (not (fx= (parse-int-at toks oo-ti 3 out 1) 0)))
+             1
+             (let ((rk64 (sl-clamp out 80)) (onum (sl-clamp out 96)))
+               (if (or (fx< rk64 1) (fx> rk64 8) (and (fx= vid 48) (fx< onum 0)))
+                 (fail-out out 1)
+                 (let ((rk (ffi-read-i32 out 80)))
+                   (if (or (fx= (p-csv (ffi-read-ptr toks (fx* sh-ti 8)) rk (ffi-ptr-add out 160)) 0)
+                           (fx= (p-csv (ffi-read-ptr toks (fx* is-ti 8)) rk (ffi-ptr-add out 224)) 0)
+                           (fx= (p-csv (ffi-read-ptr toks 64) rk (ffi-ptr-add out 288)) 0))
+                     (fail-out out 2305)
+                     0)))))))))))
+
+;; Parses verbs 1..17 (ALLOC, FILL, FILL_RAND, ARANGE, EW_*, CAST, COPY_STRIDED, CONCAT2, GEMM, GEMV_ROWS, BMM, REDUCE_AXIS, GATHER, SCATTER_ADD).
+(def- parse-group-1 ((vid i64) (toks int) (ntoks i64) (in-b i64) (reg-h int) (cur-op i64) (is-cuda i64) (out int)) -> i64 !ffi
+  (cond
+    ((fx= vid 1) ;; ALLOC
+     (if (and (not (fx= ntoks 3)) (not (fx= ntoks 4)))
+       (fail-out out 257)
+       (let ((zi (if (fx= ntoks 3)
+                   1
+                   (let ((t3 (ffi-read-ptr toks 24)))
+                     (cond ((cstr= t3 "UNINIT") 0) ((cstr= t3 "ZERO_ONCE") 1) (t -1)))))
+             (dt (p-dtype (ffi-read-ptr toks 8))))
+         (cond
+           ((fx< zi 0) (fail-out out 257))
+           ((or (fx< dt 0) (not (fx= (parse-int-at toks 2 0 out 1) 0)) (fx< (sl-clamp out 80) 0)) (fail-out out 1))
+           (t (progn (ffi-write-i32 out 24 dt) (ffi-write-i64 out 88 zi) 0))))))
+    ((fx= vid 2) ;; FILL
+     (if (not (fx= ntoks 4)) (fail-out out 257)
+       (let ((dt (p-dtype (ffi-read-ptr toks 8))))
+         (if (or (fx< dt 0) (not (fx= (parse-int-at toks 2 0 out 1) 0))) (fail-out out 1)
+           (progn (ffi-write-i32 out 24 dt) 0)))))
+    ((fx= vid 3) ;; FILL_RAND
+     (if (not (fx= ntoks 5)) (fail-out out 257)
+       (let ((dt (p-dtype (ffi-read-ptr toks 8))))
+         (if (or (and (not (fx= dt 0)) (not (fx= dt 8)) (not (fx= dt 3)))
+                 (not (fx= (parse-ints-run toks 2 0 2 out 1) 0))
+                 (fx< (sl-clamp out 80) 0))
+           (fail-out out 1)
+           (progn (ffi-write-i32 out 24 dt) 0)))))
+    ((fx= vid 4) ;; ARANGE
+     (cond
+       ((not (fx= ntoks 3)) (fail-out out 257))
+       ((not (fx= is-cuda 0)) (fail-out out 3076))
+       (t
+        (let ((dt (p-dtype (ffi-read-ptr toks 8))))
+          (if (or (fx< dt 0) (not (fx= (parse-int-at toks 2 0 out 1) 0))) (fail-out out 1)
+            (progn (ffi-write-i32 out 24 dt) 0))))))
+    ((fx= vid 5) ;; EW_UNARY
+     (if (not (fx= ntoks 3)) (fail-out out 257)
+       (progn (ffi-write-i32 out 8 1) (parse-ref-at toks 2 0 in-b reg-h cur-op out))))
+    ((fx= vid 6) ;; EW_BINARY
+     (if (not (fx= ntoks 4)) (fail-out out 257)
+       (progn (ffi-write-i32 out 8 2) (parse-refs-run toks 2 0 2 in-b reg-h cur-op out))))
+    ((fx= vid 7) ;; EW_TERNARY
+     (if (or (not (fx= ntoks 5)) (not (cstr= (ffi-read-ptr toks 8) "where"))) (fail-out out 257)
+       (progn (ffi-write-i32 out 8 3) (parse-refs-run toks 2 0 3 in-b reg-h cur-op out))))
+    ((fx= vid 8) ;; CAST
+     (if (not (fx= ntoks 3)) (fail-out out 257)
+       (let ((dt (p-dtype (ffi-read-ptr toks 8))))
+         (if (fx< dt 0) (fail-out out 1537)
+           (progn (ffi-write-i32 out 24 dt) (ffi-write-i32 out 8 1)
+                  (parse-ref-at toks 2 0 in-b reg-h cur-op out))))))
+    ((fx= vid 9) (parse-copy-strided 9 toks ntoks in-b reg-h cur-op is-cuda out))
+    ((or (fx= vid 10) (fx= vid 12)) ;; CONCAT2, GEMV_ROWS
+     (if (not (fx= ntoks 6)) (fail-out out 257)
+       (progn (ffi-write-i32 out 8 2)
+              (let ((rc (parse-refs-run toks 1 0 2 in-b reg-h cur-op out)))
+                (if (not (fx= rc 0)) rc (parse-ints-run toks 3 0 3 out 1))))))
+    ((or (fx= vid 11) (fx= vid 13)) ;; GEMM (8), BMM (9)
+     (let ((want (if (fx= vid 11) 8 9)) (ni (if (fx= vid 11) 5 6)))
+       (if (not (fx= ntoks want)) (fail-out out 257)
+         (progn (ffi-write-i32 out 8 2)
+                (let ((rc (parse-refs-run toks 1 0 2 in-b reg-h cur-op out)))
+                  (if (not (fx= rc 0)) rc (parse-ints-run toks 3 0 ni out 1)))))))
+    ((fx= vid 14) 0) ;; BMM_EX handled directly by rt_bmm_ex_parse
+    ((fx= vid 15) ;; REDUCE_AXIS
+     (if (not (fx= ntoks 6)) (fail-out out 257)
+       (progn (ffi-write-i32 out 8 1)
+              (let ((rc (parse-ref-at toks 2 0 in-b reg-h cur-op out)))
+                (if (not (fx= rc 0)) rc (parse-ints-run toks 3 0 3 out 1))))))
+    ((fx= vid 16) ;; GATHER
+     (if (not (fx= ntoks 5)) (fail-out out 257)
+       (progn (ffi-write-i32 out 8 2)
+              (let ((rc (parse-refs-run toks 1 0 2 in-b reg-h cur-op out)))
+                (if (not (fx= rc 0)) rc (parse-ints-run toks 3 0 2 out 1))))))
+    ((fx= vid 17) ;; SCATTER_ADD
+     (cond
+       ((not (fx= ntoks 5)) (fail-out out 257))
+       ((not (fx= (parse-ints-run toks 1 0 2 out 1) 0)) 1)
+       (t
+        (progn (ffi-write-i32 out 8 2) (parse-refs-run toks 3 0 2 in-b reg-h cur-op out)))))
+    (t (fail-out out 1))))
+
+;; Parses verbs 18..37 (QUANT/QD/FILE_READ/PAGED_ATTN/EMBEDDING_BAG/ADAGRAD/JAGGED/ARGSORT/TOPK/BUCKETIZE/UNIQUE).
+(def- parse-group-2 ((vid i64) (toks int) (ntoks i64) (in-b i64) (reg-h int) (cur-op i64) (out int)) -> i64 !ffi
+  (cond
+    ((or (fx= vid 18) (fx= vid 19) (fx= vid 22) (fx= vid 23)) ;; QUANT_PACK_W/S, QD_PACK_W/S
+     (if (not (fx= ntoks 6)) (fail-out out 258)
+       (progn (ffi-write-i32 out 8 1)
+              (let ((rc (parse-ref-at toks 2 0 in-b reg-h cur-op out)))
+                (if (not (fx= rc 0)) rc (parse-ints-run toks 3 0 3 out 2))))))
+    ((fx= vid 20) ;; QGEMM
+     (if (not (fx= ntoks 8)) (fail-out out 258)
+       (progn (ffi-write-i32 out 8 3)
+              (let ((rc (parse-refs-run toks 2 0 3 in-b reg-h cur-op out)))
+                (if (not (fx= rc 0)) rc (parse-ints-run toks 5 0 3 out 2))))))
+    ((fx= vid 21) ;; QUANT_MATMUL
+     (if (not (fx= ntoks 11)) (fail-out out 258)
+       (let ((dt (p-dtype (ffi-read-ptr toks 80))))
+         (if (fx< dt 0) (fail-out out 1538)
+           (progn
+             (ffi-write-i32 out 24 dt) (ffi-write-i32 out 8 5)
+             (let ((r1 (parse-refs-run toks 2 0 3 in-b reg-h cur-op out)))
+               (if (not (fx= r1 0)) r1
+                 (let ((r2 (parse-opt-ref-at toks 5 3 1 in-b reg-h cur-op out)))
+                   (if (not (fx= r2 0)) r2
+                     (let ((r3 (parse-opt-ref-at toks 6 4 1 in-b reg-h cur-op out)))
+                       (if (not (fx= r3 0)) r3 (parse-ints-run toks 7 0 3 out 2))))))))))))
+    ((fx= vid 24) ;; FILE_READ
+     (if (or (not (fx= ntoks 5)) (not (fx= (parse-int-at toks 2 0 out 2) 0))
+             (not (fx= (parse-int-at toks 4 1 out 2) 0)))
+       (fail-out out 258) 0))
+    ((fx= vid 25) ;; QD_QUANTIZE
+     (if (not (fx= ntoks 5)) (fail-out out 258)
+       (progn (ffi-write-i32 out 8 1)
+              (let ((rc (parse-ref-at toks 2 0 in-b reg-h cur-op out)))
+                (if (not (fx= rc 0)) rc (parse-ints-run toks 3 0 2 out 2))))))
+    ((fx= vid 26) ;; QGATHER
+     (if (not (fx= ntoks 7)) (fail-out out 258)
+       (progn (ffi-write-i32 out 8 3)
+              (let ((rc (parse-refs-run toks 2 0 3 in-b reg-h cur-op out)))
+                (if (not (fx= rc 0)) rc (parse-ints-run toks 5 0 2 out 2))))))
+    ((fx= vid 27) ;; PAGED_ATTN
+     (if (not (fx= ntoks 13)) (fail-out out 258)
+       (progn (ffi-write-i32 out 8 6)
+              (let ((rc (parse-refs-run toks 1 0 6 in-b reg-h cur-op out)))
+                (if (not (fx= rc 0)) rc (parse-ints-run toks 7 0 5 out 2))))))
+    ((or (fx= vid 28) (fx= vid 29)) ;; EMBEDDING_BAG / _BWD
+     (if (not (fx= ntoks 9))
+       (fail-out out 257)
+       (progn
+         (ffi-write-i32 out 8 4)
+         (let ((r1 (parse-refs-run toks 1 0 3 in-b reg-h cur-op out)))
+           (if (not (fx= r1 0))
+             r1
+             (let ((r2 (parse-opt-ref-at toks 4 3 0 in-b reg-h cur-op out)))
+               (cond
+                 ((not (fx= r2 0)) r2)
+                 ((not (fx= (parse-ints-run toks 5 0 4 out 1) 0)) 1)
+                 (t
+                  (let ((md (sl-clamp out 104)))
+                    (if (and (not (fx= md 0)) (not (fx= md 1))) (fail-out out 1) 0))))))))))
+    ((or (fx= vid 30) (fx= vid 31)) ;; ROWWISE_ADAGRAD_STATE (7) / _PARAM (9)
+     (if (not (fx= ntoks (if (fx= vid 30) 7 9))) (fail-out out 257)
+       (progn (ffi-write-i32 out 8 3)
+              (let ((rc (parse-refs-run toks 1 0 3 in-b reg-h cur-op out)))
+                (if (not (fx= rc 0)) rc (parse-ints-run toks 4 0 2 out 1))))))
+    ((fx= vid 32) ;; JAGGED_TO_PADDED
+     (if (not (fx= ntoks 8)) (fail-out out 257)
+       (let ((dt (p-dtype (ffi-read-ptr toks 8))))
+         (if (fx< dt 0) (fail-out out 1537)
+           (progn (ffi-write-i32 out 24 dt) (ffi-write-i32 out 8 2)
+                  (let ((rc (parse-refs-run toks 2 0 2 in-b reg-h cur-op out)))
+                    (if (not (fx= rc 0)) rc (parse-ints-run toks 4 0 3 out 1))))))))
+    ((fx= vid 33) ;; PADDED_TO_JAGGED
+     (if (not (fx= ntoks 7)) (fail-out out 257)
+       (progn (ffi-write-i32 out 8 2)
+              (let ((rc (parse-refs-run toks 1 0 2 in-b reg-h cur-op out)))
+                (if (not (fx= rc 0)) rc (parse-ints-run toks 3 0 4 out 1))))))
+    ((fx= vid 34) ;; ARGSORT
+     (if (not (fx= ntoks 6))
+       (fail-out out 257)
+       (progn
+         (ffi-write-i32 out 8 1)
+         (let ((rc (parse-ref-at toks 1 0 in-b reg-h cur-op out)))
+           (cond
+             ((not (fx= rc 0)) rc)
+             ((not (fx= (parse-ints-run toks 2 0 4 out 1) 0)) 1)
+             (t
+              (let ((ds (sl-clamp out 104)))
+                (if (and (not (fx= ds 0)) (not (fx= ds 1))) (fail-out out 1) 0))))))))
+    ((fx= vid 35) ;; TOPK_F32
+     (if (not (fx= ntoks 6)) (fail-out out 257)
+       (progn (ffi-write-i32 out 8 2)
+              (let ((r1 (parse-ref-at toks 1 0 in-b reg-h cur-op out)))
+                (if (not (fx= r1 0)) r1
+                  (let ((r2 (parse-ref-at toks 5 1 in-b reg-h cur-op out)))
+                    (if (not (fx= r2 0)) r2 (parse-ints-run toks 2 0 3 out 1))))))))
+    ((fx= vid 36) ;; BUCKETIZE
+     (if (not (fx= ntoks 4))
+       (fail-out out 257)
+       (progn
+         (ffi-write-i32 out 8 2)
+         (let ((rc (parse-refs-run toks 1 0 2 in-b reg-h cur-op out)))
+           (cond
+             ((not (fx= rc 0)) rc)
+             ((not (fx= (parse-int-at toks 3 0 out 1) 0)) 1)
+             (t
+              (let ((rt (sl-clamp out 80)))
+                (if (and (not (fx= rt 0)) (not (fx= rt 1))) (fail-out out 1) 0))))))))
+    ((fx= vid 37) ;; UNIQUE_CONSECUTIVE
+     (if (not (fx= ntoks 2)) (fail-out out 257)
+       (progn (ffi-write-i32 out 8 1) (parse-ref-at toks 1 0 in-b reg-h cur-op out))))
+    (t (fail-out out 1))))
+
+;; Parses verbs 38..55 (HSTU/TBE/INTERACT/CUDA_VEC_*/GEMM_EPI/LAYERNORM/EW_CHAIN).
+(def- parse-group-3 ((vid i64) (toks int) (ntoks i64) (in-b i64) (reg-h int) (cur-op i64) (is-cuda i64) (out int)) -> i64 !ffi
+  (cond
+    ((or (fx= vid 38) (fx= vid 39)) ;; HSTU_ATTN_FWD (15) / _BWD (16)
+     (let ((bwd (fx= vid 39)))
+       (if (not (fx= ntoks (if bwd 16 15)))
+         (fail-out out 257)
+         (let ((nr (if bwd 5 4)))
+           (ffi-write-i32 out 8 (fx+ nr 1))
+           (let ((r1 (parse-refs-run toks 1 0 nr in-b reg-h cur-op out)))
+             (if (not (fx= r1 0))
+               r1
+               (let ((r2 (parse-opt-ref-at toks (fx+ 1 nr) nr 0 in-b reg-h cur-op out)))
+                 (cond
+                   ((not (fx= r2 0)) r2)
+                   ((or (not (fx= (parse-ints-run toks (fx+ 2 nr) 0 6 out 1) 0))
+                        (not (fx= (parse-ints-run toks (fx+ 9 nr) 6 2 out 1) 0)))
+                    1)
+                   (t 0)))))))))
+    ((or (fx= vid 40) (fx= vid 41)) ;; TBE_FWD (10), TBE_QUANT_FWD (12)
+     (let ((qf (fx= vid 41)))
+       (if (not (fx= ntoks (if qf 12 10)))
+         (fail-out out 257)
+         (let ((nr (if qf 5 4)))
+           (ffi-write-i32 out 8 (fx+ nr 1))
+           (ffi-write-i32 out 16 (if qf 63 31))
+           (let ((r1 (parse-refs-run toks 1 0 nr in-b reg-h cur-op out)))
+             (if (not (fx= r1 0))
+               r1
+               (let ((r2 (parse-opt-ref-at toks (fx+ 1 nr) nr 0 in-b reg-h cur-op out)))
+                 (cond
+                   ((not (fx= r2 0)) r2)
+                   ((or (not (fx= (parse-ints-run toks (fx+ 2 nr) 0 3 out 1) 0))
+                        (not (fx= (parse-int-at toks (if qf 11 9) 3 out 1) 0)))
+                    1)
+                   (t
+                    (let ((md (sl-clamp out 104)))
+                      (if (and (not (fx= md 0)) (not (fx= md 1))) (fail-out out 1) 0)))))))))))
+    ((or (fx= vid 42) (fx= vid 43)) ;; INTERACT_DOT_FWD (6) / _BWD (7)
+     (let ((nr (if (fx= vid 43) 3 2)))
+       (if (not (fx= ntoks (fx+ nr 4))) (fail-out out 257)
+         (progn (ffi-write-i32 out 8 nr)
+                (let ((rc (parse-refs-run toks 1 0 nr in-b reg-h cur-op out)))
+                  (if (not (fx= rc 0)) rc (parse-ints-run toks (fx+ 1 nr) 0 3 out 1)))))))
+    ((fx= vid 44) ;; CUDA_VEC_BIN
+     (cond
+       ((not (fx= ntoks 4)) (fail-out out 257))
+       ((fx= is-cuda 0) (fail-out out 2820))
+       (t
+        (progn (ffi-write-i32 out 8 2) (parse-refs-run toks 2 0 2 in-b reg-h cur-op out)))))
+    ((fx= vid 45) ;; CUDA_VEC_BCAST
+     (cond
+       ((not (fx= ntoks 8)) (fail-out out 257))
+       ((fx= is-cuda 0) (fail-out out 2820))
+       ((or (not (fx= (parse-ints-run toks 2 0 4 out 1) 0))
+            (not (fx-in-i32 (sl-clamp out 80)))
+            (not (fx-in-i32 (sl-clamp out 88))))
+        (fail-out out 1))
+       (t
+        (progn (ffi-write-i32 out 8 2) (parse-refs-run toks 6 0 2 in-b reg-h cur-op out)))))
+    ((fx= vid 46) ;; CUDA_VEC_UNARY
+     (cond
+       ((not (fx= ntoks 3)) (fail-out out 257))
+       ((fx= is-cuda 0) (fail-out out 2820))
+       (t
+        (progn (ffi-write-i32 out 8 1) (parse-ref-at toks 2 0 in-b reg-h cur-op out)))))
+    ((fx= vid 47) ;; CUDA_TRIL_MASK
+     (cond
+       ((not (fx= ntoks 2)) (fail-out out 257))
+       ((fx= is-cuda 0) (fail-out out 2820))
+       (t (parse-int-at toks 1 0 out 1))))
+    ((or (fx= vid 48) (fx= vid 49)) (parse-copy-strided vid toks ntoks in-b reg-h cur-op is-cuda out))
+    ((or (fx= vid 50) (fx= vid 51)) ;; CUDA_REDUCE_ROW_F32 (5), CUDA_SOFTMAX_ROW_F32 (4)
+     (let ((red (fx= vid 50)))
+       (cond
+         ((not (fx= ntoks (if red 5 4))) (fail-out out 257))
+         ((fx= is-cuda 0) (fail-out out 2820))
+         (t
+          (progn (ffi-write-i32 out 8 1)
+                 (let ((rc (parse-ref-at toks (if red 2 1) 0 in-b reg-h cur-op out)))
+                   (if (not (fx= rc 0)) rc (parse-ints-run toks (if red 3 2) 0 2 out 1))))))))
+    ((fx= vid 52) ;; GEMM_EPI
+     (if (not (fx= ntoks 11))
+       (fail-out out 257)
+       (progn
+         (ffi-write-i32 out 8 4)
+         (let ((r1 (parse-refs-run toks 2 0 2 in-b reg-h cur-op out)))
+           (if (not (fx= r1 0))
+             r1
+             (let ((r2 (parse-opt-ref-at toks 4 2 0 in-b reg-h cur-op out)))
+               (if (not (fx= r2 0))
+                 r2
+                 (let ((r3 (parse-opt-ref-at toks 5 3 0 in-b reg-h cur-op out)))
+                   (cond
+                     ((not (fx= r3 0)) r3)
+                     ((not (fx= (parse-ints-run toks 6 0 5 out 1) 0)) 1)
+                     (t
+                      (let ((ta (sl-clamp out 104)) (tb (sl-clamp out 112)))
+                        (if (or (and (not (fx= ta 0)) (not (fx= ta 1)))
+                                (and (not (fx= tb 0)) (not (fx= tb 1))))
+                          (fail-out out 1) 0))))))))))))
+    ((fx= vid 53) ;; LAYERNORM_FWD
+     (if (not (fx= ntoks 7)) (fail-out out 257)
+       (progn (ffi-write-i32 out 8 3)
+              (let ((r1 (parse-refs-run toks 1 0 2 in-b reg-h cur-op out)))
+                (if (not (fx= r1 0)) r1
+                  (let ((r2 (parse-opt-ref-at toks 3 2 0 in-b reg-h cur-op out)))
+                    (if (not (fx= r2 0)) r2 (parse-ints-run toks 4 0 2 out 1))))))))
+    ((fx= vid 54) ;; LAYERNORM_BWD
+     (if (not (fx= ntoks 8))
+       (fail-out out 257)
+       (progn
+         (ffi-write-i32 out 8 3)
+         (let ((r1 (parse-refs-run toks 1 0 3 in-b reg-h cur-op out)))
+           (cond
+             ((not (fx= r1 0)) r1)
+             ((or (not (fx= (parse-ints-run toks 4 0 2 out 1) 0))
+                  (not (fx= (parse-int-at toks 7 2 out 1) 0)))
+              1)
+             (t
+              (let ((hb (sl-clamp out 96)))
+                (if (and (not (fx= hb 0)) (not (fx= hb 1))) (fail-out out 1) 0))))))))
+    ((fx= vid 55) ;; EW_CHAIN (defer step-count validation to ints[1] so stale handle precedes bad step count)
+     (if (fx< ntoks 4)
+       (fail-out out 257)
+       (progn
+         (ffi-write-i32 out 8 1)
+         (let ((r1 (parse-ref-at toks 1 0 in-b reg-h cur-op out)))
+           (if (not (fx= r1 0))
+             r1
+             (let ((ok-n (p-i64 (ffi-read-ptr toks 16) (ffi-ptr-add out 80))))
+               (if (fx= ok-n 0)
+                 (progn (ffi-write-i64 out 88 1) 0)
+                 (let ((ns (sl-clamp out 80)))
+                   (ffi-write-i64 out 88
+                     (if (or (fx< ns 1) (fx> ns 16) (not (fx= ntoks (fx+ 3 ns)))) 1 0))
+                   0))))))))
+    (t (fail-out out 1))))
+
+;; Unified compute op parser: classifies toks[0] and parses all refs/dtypes/ints/CSVs into out (352 B).
+;; Returns verb_id (1..55) if matched (check out->err_kind == 0 for success), or 0 if unknown verb.
+(def dm-fs-parse-compute-op ((toks int) (ntoks i64) (in-b i64) (reg-h int) (cur-op i64) (is-cuda i64) (out int)) -> i64 !ffi
+  (if (or (u64= toks 0) (u64= out 0) (fx< ntoks 1))
+    0
+    (let ((vid (dm-fs-compute-verb-id (ffi-read-ptr toks 0))))
+      (ffi-write-i32 out 0 vid)
+      (ffi-write-i32 out 4 0)
+      (ffi-write-i32 out 8 0)
+      (ffi-write-i32 out 12 0)
+      (ffi-write-i32 out 16 0)
+      (ffi-write-i32 out 20 0)
+      (ffi-write-i32 out 28 0)
+      (if (fx= vid 0)
+        0
+        (progn
+          (cond
+            ((fx<= vid 17) (parse-group-1 vid toks ntoks in-b reg-h cur-op is-cuda out))
+            ((fx<= vid 37) (parse-group-2 vid toks ntoks in-b reg-h cur-op out))
+            (t (parse-group-3 vid toks ntoks in-b reg-h cur-op is-cuda out)))
+          vid)))))
+
+;; ---------------------------------------------------------------------------
+;; FP8 RPC, DIST_*, TBE_BWD_*, DIST_ALL_TO_ALL_V*, and EPOCH_POP parser leaves
+;; ---------------------------------------------------------------------------
+
+;; Finds '+' in s[off..lim), returning offset or -1.
+(def- p-find-plus ((s int) (off i64) (lim i64)) -> i64 !ffi
+  (if (fx>= off lim)
+    -1
+    (let ((c (ffi-read-u8 s off)))
+      (cond ((fx= c 0) -1) ((fx= c 43) off) (t (p-find-plus s (fx+ off 1) lim))))))
+
+;; True iff the u64 handle at p is non-zero: only the exact literal "0" (optional slots) means absent, every other
+;; zero spelling ("00", "0+5") names handle 0 which no slot owns, so it is a malformed slot exactly like the baseline.
+(def- h-nonzero-p ((p int)) -> bool !ffi
+  (or (fx> (rd-hi p 0) 0) (fx> (rd-lo p 0) 0)))
+
+;; Parses "<handle>[+<elem_off>]" (allow_zero!=0 accepts exactly "0"); returns 1=slot, 2=zero, 0=err.
+(def- p-slot-off ((tok int) (allow-zero i64) (out-h int) (out-off int)) -> i64 !ffi
+  (cond
+    ((u64= tok 0) 0)
+    ((and (not (fx= allow-zero 0)) (cstr= tok "0"))
+     (progn (ffi-write-u64 out-h 0 0) (ffi-write-i64 out-off 0 0) 2))
+    (t
+     (let ((pl (p-find-plus tok 0 64)))
+       (cond
+         ((fx< pl 0)
+          (if (and (fx= (p-u64 tok out-h) 1) (h-nonzero-p out-h)) (progn (ffi-write-i64 out-off 0 0) 1) 0))
+         ((or (fx= pl 0) (fx>= pl 32) (fx= (p-u64-span tok 0 pl out-h) 0) (not (h-nonzero-p out-h))
+              (fx= (p-i64 (ffi-ptr-add tok (fx+ pl 1)) out-off) 0)
+              (fx< (sl-clamp out-off 0) 0))
+          0)
+         (t 1))))))
+
+;; Signed positive i64 multiplication overflow check (a > 0, b > 0).
+(def- s64-pos-mul-ovf ((a int) (b int)) -> bool
+  (or (not (u64= (u64-mulhi a b) 0)) (u64> (u64* a b) (u64-shr (u64-not 0) 1))))
+
+;; Signed positive i64 addition overflow check (a >= 0, b >= 0).
+(def- s64-pos-add-ovf ((a int) (b int)) -> bool
+  (or (fx= (u64-add-carry a b) 1) (u64> (u64+ a b) (u64-shr (u64-not 0) 1))))
+
+;; Parses FP8_LT_GEMM (vid=2), FP8_QUANT_BF16 (3), FP8_RESIDUAL_RMSNORM_BF16 (4), FP8_SWIGLU_BF16 (5), FP8_LT_PREPARE (1).
+;; Writes handles into out_h[0..5] and ints/offsets/products into out_i[0..11].
+;; Returns vid (1..5) on ok, -1 on wrong arity, -2 on malformed/invalid arguments, 0 if not an FP8 verb.
+(def dm-fs-parse-fp8-rpc ((v int) (toks int) (ntoks i64) (out-h int) (out-i int)) -> i64 !ffi
+  (cond
+    ((or (u64= v 0) (u64= toks 0) (u64= out-h 0) (u64= out-i 0)) 0)
+    ((cstr= v "FP8_LT_PREPARE")
+     (cond
+       ((and (not (fx= ntoks 3)) (not (fx= ntoks 4))) -1)
+       ((fx= ntoks 3) (progn (ffi-write-i64 out-i 0 0) 1))
+       ((or (fx= (p-i64 (ffi-read-ptr toks 24) out-i) 0) (fx< (sl-clamp out-i 0) 0))
+        -2)
+       (t 1)))
+    ((cstr= v "FP8_LT_GEMM")
+     (cond
+       ((and (not (fx= ntoks 11)) (not (fx= ntoks 12))) -1)
+       ((or (fx= (p-slot-off (ffi-read-ptr toks 24) 0 out-h out-i) 0)
+            (fx= (p-slot-off (ffi-read-ptr toks 32) 0 (ffi-ptr-add out-h 8) (ffi-ptr-add out-i 8)) 0)
+            (fx= (p-slot-off (ffi-read-ptr toks 40) 0 (ffi-ptr-add out-h 16) (ffi-ptr-add out-i 16)) 0)
+            (fx= (p-u64 (ffi-read-ptr toks 48) (ffi-ptr-add out-h 24)) 0)
+            (fx= (p-u64 (ffi-read-ptr toks 56) (ffi-ptr-add out-h 32)) 0)
+            (fx= (p-i64 (ffi-read-ptr toks 64) (ffi-ptr-add out-i 48)) 0)
+            (fx= (p-i64 (ffi-read-ptr toks 72) (ffi-ptr-add out-i 56)) 0)
+            (fx= (p-i64 (ffi-read-ptr toks 80) (ffi-ptr-add out-i 64)) 0)
+            (and (fx= ntoks 12) (fx= (p-i64 (ffi-read-ptr toks 88) (ffi-ptr-add out-i 72)) 0)))
+        -2)
+       (t
+        (let ((m (ffi-read-i64 out-i 48)) (n (ffi-read-i64 out-i 56)) (k (ffi-read-i64 out-i 64)))
+          (if (fx= ntoks 11) (ffi-write-i64 out-i 72 0) 0)
+          (if (or (not (s64-gt m 0)) (not (s64-gt n 0)) (not (s64-gt k 0))
+                  (s64-pos-mul-ovf m k) (s64-pos-mul-ovf n k) (s64-pos-mul-ovf m n))
+            -2
+            (progn
+              (ffi-write-u64 out-i 24 (u64* m k))
+              (ffi-write-u64 out-i 32 (u64* n k))
+              (ffi-write-u64 out-i 40 (u64* m n))
+              2))))))
+    ((cstr= v "FP8_QUANT_BF16")
+     (cond
+       ((not (fx= ntoks 8)) -1)
+       ((or (fx= (p-slot-off (ffi-read-ptr toks 24) 0 out-h out-i) 0)
+             (fx= (p-slot-off (ffi-read-ptr toks 32) 0 (ffi-ptr-add out-h 8) (ffi-ptr-add out-i 8)) 0)
+             (fx= (p-u64 (ffi-read-ptr toks 40) (ffi-ptr-add out-h 16)) 0)
+             (fx= (p-i64 (ffi-read-ptr toks 48) (ffi-ptr-add out-i 24)) 0)
+             (fx= (p-i64 (ffi-read-ptr toks 56) (ffi-ptr-add out-i 32)) 0))
+        -2)
+       (t
+        (let ((rows (ffi-read-i64 out-i 24)) (cols (ffi-read-i64 out-i 32)))
+          (if (or (not (s64-gt rows 0)) (not (s64-gt cols 0)) (s64-pos-mul-ovf rows cols))
+            -2
+            (progn (ffi-write-u64 out-i 16 (u64* rows cols)) 3))))))
+    ((cstr= v "FP8_RESIDUAL_RMSNORM_BF16")
+     (cond
+       ((not (fx= ntoks 11)) -1)
+       ((or (fx= (p-slot-off (ffi-read-ptr toks 24) 0 out-h out-i) 0)
+             (fx= (p-slot-off (ffi-read-ptr toks 32) 1 (ffi-ptr-add out-h 8) (ffi-ptr-add out-i 8)) 0)
+             (fx= (p-slot-off (ffi-read-ptr toks 40) 0 (ffi-ptr-add out-h 16) (ffi-ptr-add out-i 16)) 0)
+             (fx= (p-slot-off (ffi-read-ptr toks 48) 1 (ffi-ptr-add out-h 24) (ffi-ptr-add out-i 24)) 0)
+             (fx= (p-slot-off (ffi-read-ptr toks 56) 0 (ffi-ptr-add out-h 32) (ffi-ptr-add out-i 32)) 0)
+             (fx= (p-i64 (ffi-read-ptr toks 64) (ffi-ptr-add out-i 56)) 0)
+             (fx= (p-i64 (ffi-read-ptr toks 72) (ffi-ptr-add out-i 40)) 0))
+        -2)
+       (t
+        (let ((rows (ffi-read-i64 out-i 56)) (cols (ffi-read-i64 out-i 40)))
+          (if (or (not (s64-gt rows 0)) (not (s64-gt cols 0)) (s64-pos-mul-ovf rows cols))
+            -2
+            (progn (ffi-write-u64 out-i 48 (u64* rows cols)) 4))))))
+    ((cstr= v "FP8_SWIGLU_BF16")
+     (cond
+       ((not (fx= ntoks 9)) -1)
+       ((or (fx= (p-slot-off (ffi-read-ptr toks 24) 0 out-h out-i) 0)
+             (fx= (p-slot-off (ffi-read-ptr toks 32) 0 (ffi-ptr-add out-h 8) (ffi-ptr-add out-i 8)) 0)
+             (fx= (p-slot-off (ffi-read-ptr toks 40) 0 (ffi-ptr-add out-h 16) (ffi-ptr-add out-i 16)) 0)
+             (fx= (p-i64 (ffi-read-ptr toks 48) (ffi-ptr-add out-i 40)) 0)
+             (fx= (p-i64 (ffi-read-ptr toks 56) (ffi-ptr-add out-i 48)) 0)
+             (fx= (p-i64 (ffi-read-ptr toks 64) (ffi-ptr-add out-i 56)) 0))
+        -2)
+       (t
+        (let ((rows (ffi-read-i64 out-i 40)) (cols (ffi-read-i64 out-i 48)) (ldin (ffi-read-i64 out-i 56)))
+          (if (or (not (s64-gt rows 0)) (not (s64-gt cols 0)) (s64-lt ldin cols)
+                  (s64-pos-mul-ovf (u64- rows 1) ldin)
+                  (s64-pos-mul-ovf rows cols))
+            -2
+            (let ((ist (u64* (u64- rows 1) ldin)))
+              (if (s64-pos-add-ovf ist cols)
+                -2
+                (progn
+                  (ffi-write-u64 out-i 24 (u64+ ist cols))
+                  (ffi-write-u64 out-i 32 (u64* rows cols))
+                  5))))))))
+    (t 0)))
+
+;; Parses int32 via p-i64 + s64-in-i32, storing as i64 in out.
+(def- p-i32-into ((s int) (out int)) -> i64 !ffi
+  (if (and (fx= (p-i64 s out) 1) (fx-in-i32 (sl-clamp out 0))) 1 0))
+
+;; Parses optional handle "<u64>" or "h:<u64>".
+(def- p-opt-h ((tok int) (out int)) -> i64 !ffi
+  (if (u64= tok 0)
+    0
+    (let ((p (if (and (fx= (ffi-read-u8 tok 0) 104) (fx= (ffi-read-u8 tok 1) 58)) (ffi-ptr-add tok 2) tok)))
+      (p-u64 p out))))
+
+;; Parses standalone DIST_* verbs:
+;;   1=DIST_ALL_TO_ALL, 2=DIST_INIT, 3=DIST_ALLREDUCE_SLICE, 4=DIST_ALLREDUCE,
+;;   5=DIST_ALLGATHER, 6=DIST_REDUCESCATTER, 7=DIST_BROADCAST, 8=DIST_BARRIER, 9=DIST_DESTROY.
+;; Returns vid (1..9) on ok, -1 on a wrong token count ("<VERB> expects ..."), -2 on a malformed argument ("bad <VERB> args",
+;; "bad DIST_INIT integer args"), 0 if not one of these verbs.
+(def dm-fs-parse-dist-verb ((v int) (toks int) (ntoks i64) (out-i int) (out-h int)) -> i64 !ffi
+  (if (or (u64= v 0) (u64= toks 0) (u64= out-i 0) (u64= out-h 0) (not (fx= (ffi-read-u8 v 0) 68)))
+    0
+    (progn
+      (ffi-write-u64 out-h 0 0) (ffi-write-u64 out-h 8 0)
+      (cond
+        ((cstr= v "DIST_ALL_TO_ALL")
+         (cond
+           ((not (fx= ntoks 6)) -1)
+           ((or (fx= (p-i32-into (ffi-read-ptr toks 24) out-i) 0)
+                (fx= (p-i64 (ffi-read-ptr toks 32) (ffi-ptr-add out-i 8)) 0)
+                (fx= (p-u64 (ffi-read-ptr toks 40) out-h) 0))
+            -2)
+           (t 1)))
+        ((cstr= v "DIST_INIT")
+         (cond
+           ((not (fx= ntoks 11)) -1)
+           ((or (fx= (p-i32-into (ffi-read-ptr toks 24) out-i) 0)
+                (fx= (p-i32-into (ffi-read-ptr toks 32) (ffi-ptr-add out-i 8)) 0)
+                (fx= (p-i32-into (ffi-read-ptr toks 40) (ffi-ptr-add out-i 16)) 0)
+                (fx= (p-i32-into (ffi-read-ptr toks 64) (ffi-ptr-add out-i 24)) 0)
+                (fx= (p-i32-into (ffi-read-ptr toks 80) (ffi-ptr-add out-i 32)) 0))
+            -2)
+           (t 2)))
+        ((cstr= v "DIST_ALLREDUCE_SLICE")
+         (cond
+           ((not (fx= ntoks 10)) -1)
+           ((or (fx= (p-i32-into (ffi-read-ptr toks 24) out-i) 0)
+                (fx= (p-i64 (ffi-read-ptr toks 32) (ffi-ptr-add out-i 8)) 0)
+                (fx= (p-u64 (ffi-read-ptr toks 48) out-h) 0)
+                (fx= (p-u64 (ffi-read-ptr toks 56) (ffi-ptr-add out-h 8)) 0)
+                (fx= (p-i64 (ffi-read-ptr toks 64) (ffi-ptr-add out-i 16)) 0)
+                (fx= (p-i64 (ffi-read-ptr toks 72) (ffi-ptr-add out-i 24)) 0)
+                (fx< (sl-clamp out-i 16) 0) (fx< (sl-clamp out-i 24) 0))
+            -2)
+           (t
+            (let* ((op (ffi-read-ptr toks 40))
+                   (rop (cond ((cstr= op "sum") 0) ((cstr= op "mean") 1) ((cstr= op "max") 2) (t -1))))
+              (ffi-write-i64 out-i 32 rop) 3))))
+        ((or (cstr= v "DIST_ALLREDUCE") (cstr= v "DIST_REDUCESCATTER"))
+         (let ((vid (if (cstr= v "DIST_ALLREDUCE") 4 6)))
+           (cond
+             ((and (not (fx= ntoks 7)) (not (fx= ntoks 8))) -1)
+             ((or (fx= (p-i32-into (ffi-read-ptr toks 24) out-i) 0)
+                  (fx= (p-i64 (ffi-read-ptr toks 32) (ffi-ptr-add out-i 8)) 0)
+                  (fx= (p-u64 (ffi-read-ptr toks 48) out-h) 0)
+                  (and (fx= ntoks 8) (fx= (p-u64 (ffi-read-ptr toks 56) (ffi-ptr-add out-h 8)) 0)))
+              -2)
+             (t vid))))
+        ((cstr= v "DIST_ALLGATHER")
+         (cond
+           ((and (not (fx= ntoks 6)) (not (fx= ntoks 7))) -1)
+           ((or (fx= (p-i32-into (ffi-read-ptr toks 24) out-i) 0)
+                (fx= (p-i64 (ffi-read-ptr toks 32) (ffi-ptr-add out-i 8)) 0)
+                (fx= (p-u64 (ffi-read-ptr toks 40) out-h) 0)
+                (and (fx= ntoks 7) (fx= (p-u64 (ffi-read-ptr toks 48) (ffi-ptr-add out-h 8)) 0)))
+            -2)
+           (t 5)))
+        ((cstr= v "DIST_BROADCAST")
+         (cond
+           ((and (not (fx= ntoks 7)) (not (fx= ntoks 8))) -1)
+           ((or (fx= (p-i32-into (ffi-read-ptr toks 24) out-i) 0)
+                (fx= (p-i64 (ffi-read-ptr toks 32) (ffi-ptr-add out-i 8)) 0)
+                (fx= (p-i32-into (ffi-read-ptr toks 40) (ffi-ptr-add out-i 16)) 0)
+                (fx= (p-u64 (ffi-read-ptr toks 48) out-h) 0)
+                (and (fx= ntoks 8) (fx= (p-u64 (ffi-read-ptr toks 56) (ffi-ptr-add out-h 8)) 0)))
+            -2)
+           (t 7)))
+        ((cstr= v "DIST_BARRIER")
+         (cond
+           ((not (fx= ntoks 5)) -1)
+           ((or (fx= (p-i32-into (ffi-read-ptr toks 24) out-i) 0)
+                (fx= (p-i64 (ffi-read-ptr toks 32) (ffi-ptr-add out-i 8)) 0))
+            -2)
+           (t 8)))
+        ((cstr= v "DIST_DESTROY")
+         (cond
+           ((not (fx= ntoks 4)) -1)
+           ((fx= (p-i32-into (ffi-read-ptr toks 24) out-i) 0) -2)
+           (t 9)))
+        (t 0)))))
+
+;; Parses TBE_BWD_ADAGRAD (is_sr=0, ntoks=18) and TBE_BWD_ADAGRAD_SR (is_sr=1, ntoks=21).
+;; Writes out_h[0..6] = [hw, ha, hd, hro, hi, hbo, hpsw_or_0] and out_i[0..7] = [B, T, D, mode, in_place, sr_mode, sr_seed, sr_step].
+;; Returns 0=ok (has_psw=0), 1=ok (has_psw=1), or the first failing baseline step: -1 wrong token count, -2 malformed handle
+;; arguments, -3 malformed psw handle, -4 malformed scalar arguments, -5 malformed scalar arguments with a parsed psw handle in
+;; out_h[6] (the daemon resolves a stale psw handle BEFORE reporting scalar errors, like the sequential baseline).
+(def dm-fs-parse-tbe-bwd ((is-sr i64) (toks int) (ntoks i64) (out-h int) (out-i int)) -> i64 !ffi
+  (let ((want (if (not (fx= is-sr 0)) 21 18)))
+    (cond
+      ((or (u64= toks 0) (u64= out-h 0) (u64= out-i 0) (not (fx= ntoks want))) -1)
+      ((or (fx= (p-opt-h (ffi-read-ptr toks 24) out-h) 0)
+           (fx= (p-opt-h (ffi-read-ptr toks 32) (ffi-ptr-add out-h 8)) 0)
+           (fx= (p-opt-h (ffi-read-ptr toks 40) (ffi-ptr-add out-h 16)) 0)
+           (fx= (p-opt-h (ffi-read-ptr toks 48) (ffi-ptr-add out-h 24)) 0)
+           (fx= (p-opt-h (ffi-read-ptr toks 56) (ffi-ptr-add out-h 32)) 0)
+           (fx= (p-opt-h (ffi-read-ptr toks 64) (ffi-ptr-add out-h 40)) 0))
+       -2)
+      (t
+       (let* ((t9 (ffi-read-ptr toks 72))
+              (has-psw
+                (cond
+                  ((cstr= t9 "none") 0)
+                  ((fx= (p-opt-h t9 (ffi-ptr-add out-h 48)) 1) 1)
+                  (t -1))))
+         (if (fx< has-psw 0)
+           -3
+           (let ((bad (if (fx= has-psw 1) -5 -4)))
+             (cond
+               ((or (fx= (p-i64 (ffi-read-ptr toks 80) out-i) 0)
+                    (fx= (p-i64 (ffi-read-ptr toks 88) (ffi-ptr-add out-i 8)) 0)
+                    (fx= (p-i64 (ffi-read-ptr toks 96) (ffi-ptr-add out-i 16)) 0)
+                    (fx= (p-i64 (ffi-read-ptr toks 128) (ffi-ptr-add out-i 24)) 0)
+                    (fx= (p-i64 (ffi-read-ptr toks 136) (ffi-ptr-add out-i 32)) 0))
+                bad)
+               ((let ((md (sl-clamp out-i 24)) (ip (sl-clamp out-i 32)))
+                  (or (and (not (fx= md 0)) (not (fx= md 1)))
+                      (and (not (fx= ip 0)) (not (fx= ip 1)))))
+                bad)
+               ((fx= is-sr 0) has-psw)
+               ((or (fx= (p-i64 (ffi-read-ptr toks 144) (ffi-ptr-add out-i 40)) 0)
+                    (fx= (p-u64 (ffi-read-ptr toks 152) (ffi-ptr-add out-i 48)) 0)
+                    (fx= (p-u64 (ffi-read-ptr toks 160) (ffi-ptr-add out-i 56)) 0))
+                bad)
+               (t
+                (let ((srm (sl-clamp out-i 40)))
+                  (if (and (not (fx= srm 0)) (not (fx= srm 1))) bad has-psw)))))))))))
+
+;; Parses 2*W split integers for DIST_ALL_TO_ALL_V / DIST_ALLTOALLV_QUANT.
+(def- parse-a2av-splits ((dtoks int) (base i64) (i i64) (w i64) (ss int) (rs int)) -> i64 !ffi
+  (cond
+    ((fx>= i w) 1)
+    ((or (fx= (p-i64 (ffi-read-ptr dtoks (fx* (fx+ base i) 8)) (ffi-ptr-add ss (fx* i 8))) 0)
+         (fx= (p-i64 (ffi-read-ptr dtoks (fx* (fx+ (fx+ base w) i) 8)) (ffi-ptr-add rs (fx* i 8))) 0))
+     0)
+    (t (parse-a2av-splits dtoks base (fx+ i 1) w ss rs))))
+
+;; Parses DIST_ALL_TO_ALL_V (is_quant=0) or DIST_ALLTOALLV_QUANT (is_quant=1).
+;; out_hdr[0..5] = [pg_id, seq_num, in_h, W, row_dim, 0]. Returns 1=ok, 0=malformed header/count ("bad <VERB> args"),
+;; -1=malformed split integer ("bad <VERB> split integer").
+(def dm-fs-parse-dist-a2av ((is-quant i64) (dtoks int) (nr i64) (max-w i64) (out-hdr int) (ss int) (rs int)) -> i64 !ffi
+  (let ((base (if (not (fx= is-quant 0)) 6 4)))
+    (if (or (u64= dtoks 0) (u64= out-hdr 0) (u64= ss 0) (u64= rs 0) (fx<= max-w 0) (fx< nr base)
+            (fx= (p-i32-into (ffi-read-ptr dtoks 0) out-hdr) 0)
+            (fx= (p-i64 (ffi-read-ptr dtoks 8) (ffi-ptr-add out-hdr 8)) 0)
+            (fx= (p-u64 (ffi-read-ptr dtoks 16) (ffi-ptr-add out-hdr 16)) 0)
+            (and (not (fx= is-quant 0)) (fx= (p-i64 (ffi-read-ptr dtoks 32) (ffi-ptr-add out-hdr 32)) 0))
+            (fx= (p-i32-into (ffi-read-ptr dtoks (fx* (fx- base 1) 8)) (ffi-ptr-add out-hdr 24)) 0))
+      0
+      (let ((w (ffi-read-i32 out-hdr 24)))
+        (cond
+          ((or (fx<= w 0) (fx> w max-w) (not (fx= nr (fx+ base (fx* 2 w)))))
+           0)
+          ((fx= (parse-a2av-splits dtoks base 0 w ss rs) 0) -1)
+          (t 1))))))
+
+;; Skips spaces/tabs in s starting at off.
+(def- p-skip-sp ((s int) (off i64)) -> i64 !ffi
+  (let ((c (ffi-read-u8 s off))) (if (or (fx= c 32) (fx= c 9)) (p-skip-sp s (fx+ off 1)) off)))
+
+;; Advances to space/tab/NUL in s starting at off.
+(def- p-skip-tok ((s int) (off i64)) -> i64 !ffi
+  (let ((c (ffi-read-u8 s off))) (if (or (fx= c 0) (fx= c 32) (fx= c 9)) off (p-skip-tok s (fx+ off 1)))))
+
+;; Parses nkeep u64 handles from whitespace-separated rest[off..] into keep_h[0..nkeep). Returns 0=ok or on failure
+;; -(2*parsed + 1) for a token-count mismatch (ERR_PARSE "bad EPOCH_POP args") / -(2*parsed + 2) for an unparsable handle
+;; token (reported as ERR_STALE_HANDLE "invalid keep handle"), where `parsed` handles were accepted first: the daemon
+;; validates those earlier handles BEFORE reporting the failure, exactly like a token-by-token scan.
+(def- parse-ep-loop ((s int) (off i64) (parsed i64) (nkeep i64) (keep-h int)) -> i64 !ffi
+  (let ((p (p-skip-sp s off)))
+    (cond
+      ((fx= (ffi-read-u8 s p) 0) (if (fx= parsed nkeep) 0 (fx- 0 (fx+ 1 (fx* parsed 2)))))
+      ((fx>= parsed nkeep) (fx- 0 (fx+ 1 (fx* parsed 2))))
+      (t
+       (let* ((e (p-skip-tok s p))
+              (ec (ffi-read-u8 s e)))
+         (if (fx= (p-u64-span s p e (ffi-ptr-add keep-h (fx* parsed 8))) 0)
+           (fx- 0 (fx+ 2 (fx* parsed 2)))
+           (parse-ep-loop s (if (fx= ec 0) e (fx+ e 1)) (fx+ parsed 1) nkeep keep-h)))))))
+
+;; Two-mode EPOCH_POP parser: if nkeep_in < 0, parses count into *keep_h (0=ok, -1=bad);
+;; if nkeep_in >= 0, parses all nkeep_in handles into keep_h (0=ok, else the parse-ep-loop failure encoding).
+(def dm-fs-parse-epoch-pop ((rest int) (max-slots i64) (keep-h int) (nkeep-in i64)) -> i64 !ffi
+  (if (or (u64= rest 0) (u64= keep-h 0) (fx< max-slots 0))
+    -1
+    (let ((p0 (p-skip-sp rest 0)))
+      (if (fx= (ffi-read-u8 rest p0) 0)
+        -1
+        (let* ((e0 (p-skip-tok rest p0))
+               (ec (ffi-read-u8 rest e0)))
+          (if (fx< nkeep-in 0)
+            (if (or (fx= (p-u64-span rest p0 e0 keep-h) 0)
+                    (fx> (rd-hi keep-h 0) 0) (fx> (rd-lo keep-h 0) max-slots))
+              -1
+              0)
+            (parse-ep-loop rest (if (fx= ec 0) e0 (fx+ e0 1)) 0 nkeep-in keep-h)))))))
+
+;; Parses "0" -> 0, "1" -> 1, else -1.
+(def- p-bit01 ((s int)) -> i64 !ffi
+  (cond ((u64= s 0) -1) ((cstr= s "0") 0) ((cstr= s "1") 1) (t -1)))
+
+;; Parses optional writable flag for TBE_MMAP_OPEN: "1"|"writable=1" -> 1, "0"|"writable=0" -> 0, else -1.
+(def- p-mmap-wr ((s int)) -> i64 !ffi
+  (cond ((u64= s 0) -1)
+        ((or (cstr= s "1") (cstr= s "writable=1")) 1)
+        ((or (cstr= s "0") (cstr= s "writable=0")) 0)
+        (t -1)))
+
+;; Strict MiB count parser matching rt_cu_pool_parse_mb: 1..9 ASCII digits and <= 16777216 (RT_CU_POOL_MAX_MB).
+(def- p-cu-pool-mb ((s int) (out int)) -> i64 !ffi
+  (if (u64= s 0)
+    0
+    (let ((slen (p-strnlen s 0 10)))
+      (if (or (fx<= slen 0) (fx> slen 9) (fx= (p-u64 s out) 0) (fx> (rd-hi out 0) 0) (fx> (rd-lo out 0) 16777216))
+        0
+        1))))
+
+;; Records the exact-diagnostic id (see the table in alien_ml_rt.c rt_handle_misc_verbs) in out_i[5] on error and returns rc.
+(def- misc-err ((out-i int) (eid i64) (rc i64)) -> i64 !ffi
+  (ffi-write-i64 out-i 40 eid) rc)
+
+;; Parses misc control/session verbs:
+;;   1=SET_DETERMINISTIC, 2=SET_TF32, 3=SET_PLAN_CGRAPH, 4=EPOCH_KEEP,
+;;   5=KV_POOL_ALLOC, 6=KV_POOL_APPLY, 7=SHM_ENTER, 8=SHM_DETACH,
+;;   9=PLAN_CG_PATCH, 10=CU_POOL_STATS, 11=CU_POOL_CAP, 12=CU_POOL_TRIM,
+;;   13=TBE_QUANT_PACK, 14=TBE_MMAP_OPEN.
+;; Returns vid (1..14) on ok, -1 on ERR_PARSE, -2 on BAD_ARGS, -3 on ERR_INVALID_ARG (with the exact-diagnostic id 1..20
+;; in out_i[5]: 1..3 SET_*, 4 EPOCH_KEEP, 5/6 KV_POOL_ALLOC arity/args, 7/8 KV_POOL_APPLY arity/args, 9/10 SHM_ENTER/DETACH,
+;; 11/12 PLAN_CG_PATCH args/plan id, 13..15 CU_POOL_STATS/CAP/TRIM, 16/17 TBE_QUANT_PACK arity/args,
+;; 18/19/20 TBE_MMAP_OPEN arity/dtype-numel/writable flag), 0 if not matched.
+(def dm-fs-parse-misc-verb ((v int) (toks int) (ntoks i64) (out-i int) (out-h int)) -> i64 !ffi
+  (cond
+    ((or (u64= v 0) (u64= toks 0) (u64= out-i 0) (u64= out-h 0)) 0)
+    ((or (cstr= v "SET_DETERMINISTIC") (cstr= v "SET_TF32") (cstr= v "SET_PLAN_CGRAPH"))
+     (let ((vid
+             (cond
+               ((cstr= v "SET_DETERMINISTIC") 1)
+               ((cstr= v "SET_TF32") 2)
+               (t 3))))
+       (if (not (fx= ntoks 4)) (misc-err out-i vid -1)
+         (let ((b (p-bit01 (ffi-read-ptr toks 24))))
+           (if (fx< b 0) (misc-err out-i vid -1) (progn (ffi-write-i64 out-i 0 b) vid))))))
+    ((cstr= v "EPOCH_KEEP")
+     (if (or (not (fx= ntoks 4)) (fx= (p-u64 (ffi-read-ptr toks 24) out-h) 0)) (misc-err out-i 4 -2) 4))
+    ((cstr= v "KV_POOL_ALLOC")
+     (if (not (fx= ntoks 8)) (misc-err out-i 5 -2)
+       (let ((dt (p-dtype (ffi-read-ptr toks 24))))
+         (if (or (fx< dt 0)
+                 (fx= (p-i64 (ffi-read-ptr toks 32) (ffi-ptr-add out-i 8)) 0)
+                 (fx= (p-i64 (ffi-read-ptr toks 40) (ffi-ptr-add out-i 16)) 0)
+                 (fx= (p-i64 (ffi-read-ptr toks 48) (ffi-ptr-add out-i 24)) 0)
+                 (fx= (p-i64 (ffi-read-ptr toks 56) (ffi-ptr-add out-i 32)) 0))
+           (misc-err out-i 6 -2)
+           (progn (ffi-write-i64 out-i 0 dt) 5)))))
+    ((cstr= v "KV_POOL_APPLY")
+     (cond
+       ((not (fx= ntoks 11)) (misc-err out-i 7 -2))
+       ((or (fx= (p-opt-h (ffi-read-ptr toks 24) out-h) 0)
+            (fx= (p-opt-h (ffi-read-ptr toks 32) (ffi-ptr-add out-h 8)) 0)
+            (fx= (p-opt-h (ffi-read-ptr toks 40) (ffi-ptr-add out-h 16)) 0)
+            (fx= (p-i64 (ffi-read-ptr toks 48) out-i) 0)
+            (fx= (p-opt-h (ffi-read-ptr toks 56) (ffi-ptr-add out-h 24)) 0)
+            (fx= (p-opt-h (ffi-read-ptr toks 64) (ffi-ptr-add out-h 32)) 0)
+            (fx= (p-opt-h (ffi-read-ptr toks 72) (ffi-ptr-add out-h 40)) 0)
+            (fx= (p-i64 (ffi-read-ptr toks 80) (ffi-ptr-add out-i 8)) 0))
+        (misc-err out-i 8 -2))
+       (t 6)))
+    ((cstr= v "SHM_ENTER") (if (fx= ntoks 3) 7 (misc-err out-i 9 -1)))
+    ((cstr= v "SHM_DETACH") (if (fx= ntoks 3) 8 (misc-err out-i 10 -1)))
+    ((cstr= v "PLAN_CG_PATCH")
+     (if (not (fx= ntoks 5))
+       (misc-err out-i 11 -1)
+       (let ((b (p-bit01 (ffi-read-ptr toks 32))))
+         (cond
+           ((fx< b 0) (misc-err out-i 11 -1))
+           ((fx= (p-i32-into (ffi-read-ptr toks 24) out-i) 0) (misc-err out-i 12 -3))
+           (t (progn (ffi-write-i64 out-i 8 b) 9))))))
+    ((cstr= v "CU_POOL_STATS") (if (fx= ntoks 3) 10 (misc-err out-i 13 -1)))
+    ((cstr= v "CU_POOL_CAP")
+     (if (or (not (fx= ntoks 4)) (fx= (p-cu-pool-mb (ffi-read-ptr toks 24) out-i) 0))
+       (misc-err out-i 14 -1) 11))
+    ((cstr= v "CU_POOL_TRIM")
+     (cond
+       ((fx= ntoks 3) (progn (ffi-write-u64 out-i 0 0) 12))
+       ((and (fx= ntoks 4) (fx= (p-cu-pool-mb (ffi-read-ptr toks 24) out-i) 1)) 12)
+       (t (misc-err out-i 15 -1))))
+    ((cstr= v "TBE_QUANT_PACK")
+     (if (not (fx= ntoks 7)) (misc-err out-i 16 -1)
+       (let* ((t6 (ffi-read-ptr toks 48))
+              (is-fp8 (and (not (u64= t6 0))
+                           (or (cstr= t6 "fp8") (cstr= t6 "e4m3") (cstr= t6 "e4m3fn")))))
+         (if (or (fx= (p-opt-h (ffi-read-ptr toks 24) out-h) 0)
+                 (fx= (p-i64 (ffi-read-ptr toks 32) out-i) 0)
+                 (fx= (p-i64 (ffi-read-ptr toks 40) (ffi-ptr-add out-i 8)) 0)
+                 (and (not is-fp8) (fx= (p-i64 t6 (ffi-ptr-add out-i 16)) 0)))
+           (misc-err out-i 17 -1)
+           (progn
+             (if is-fp8 (ffi-write-i64 out-i 16 0) 0)
+             (ffi-write-i64 out-i 24 (if is-fp8 1 0))
+             13)))))
+    ((cstr= v "TBE_MMAP_OPEN")
+     (if (and (not (fx= ntoks 6)) (not (fx= ntoks 7))) (misc-err out-i 18 -1)
+       (let ((dt (p-dtype (ffi-read-ptr toks 32))))
+         (if (or (fx< dt 0) (fx= (p-i64 (ffi-read-ptr toks 40) (ffi-ptr-add out-i 8)) 0))
+           (misc-err out-i 19 -1)
+           (let ((wr (if (fx= ntoks 7) (p-mmap-wr (ffi-read-ptr toks 48)) 0)))
+             (if (fx< wr 0)
+               (misc-err out-i 20 -1)
+               (progn (ffi-write-i64 out-i 0 dt) (ffi-write-i64 out-i 16 wr) 14)))))))
+    (t 0)))
+
+;; Maps backend string to code: 0=auto, 1=cpu, 2=cuda, 3=metal, 4=vulkan, -1=invalid.
+(def- p-backend-code ((s int)) -> i64 !ffi
+  (cond ((u64= s 0) -1) ((cstr= s "auto") 0) ((cstr= s "cpu") 1) ((cstr= s "cuda") 2)
+        ((cstr= s "metal") 3) ((cstr= s "vulkan") 4) (t -1)))
+
+;; Parses "<be>:<ord>" (cuda/metal/vulkan ONLY) or plain "<be>" device name into out2[0..1],
+;; matching rt_parse_device_name exactly (rejects cpu:<ord> and auto:<ord>).
+(def- p-dev-name ((s int) (out2 int)) -> i64 !ffi
+  (if (u64= s 0)
+    0
+    (let ((c0 (p-backend-code s)))
+      (if (fx>= c0 0)
+        (progn (ffi-write-i64 out2 0 c0) (ffi-write-i64 out2 8 0) 1)
+        (let* ((pfx-be (cond
+                         ((and (fx= (ffi-read-u8 s 0) 99) (fx= (ffi-read-u8 s 1) 117) (fx= (ffi-read-u8 s 2) 100) (fx= (ffi-read-u8 s 3) 97) (fx= (ffi-read-u8 s 4) 58)) 2)
+                         ((and (fx= (ffi-read-u8 s 0) 109) (fx= (ffi-read-u8 s 1) 101) (fx= (ffi-read-u8 s 2) 116) (fx= (ffi-read-u8 s 3) 97) (fx= (ffi-read-u8 s 4) 108) (fx= (ffi-read-u8 s 5) 58)) 3)
+                         ((and (fx= (ffi-read-u8 s 0) 118) (fx= (ffi-read-u8 s 1) 117) (fx= (ffi-read-u8 s 2) 108) (fx= (ffi-read-u8 s 3) 107) (fx= (ffi-read-u8 s 4) 97) (fx= (ffi-read-u8 s 5) 110) (fx= (ffi-read-u8 s 6) 58)) 4)
+                         (t -1)))
+               (off (cond ((fx= pfx-be 2) 5) ((fx= pfx-be 3) 6) ((fx= pfx-be 4) 7) (t 0))))
+          (if (or (fx< pfx-be 0) (fx= (p-u64 (ffi-ptr-add s off) (ffi-ptr-add out2 8)) 0)
+                  (fx> (rd-hi out2 8) 0) (fx> (rd-lo out2 8) 2147483647))
+            0
+            (progn (ffi-write-i64 out2 0 pfx-be) 1)))))))
+
+;; Loops over argv[i..argc) for main() CLI flags (--serve, --backend, --device).
+;; Stores offending argv index in out4[3] for diagnostic formatting.
+(def- p-cli-loop ((i i64) (argc i64) (argv int) (be i64) (bad-be-idx i64) (dev i64)
+                  (dset i64) (dseen i64) (out4 int)) -> i64 !ffi
+  (if (fx>= i argc)
+    (cond
+      ((fx< be 0) (progn (ffi-write-i64 out4 24 bad-be-idx) -4))
+      ((and (fx= be 4) (not (fx= dev 0))) -5)
+      (t
+       (ffi-write-i64 out4 0 be) (ffi-write-i64 out4 8 dev)
+       (ffi-write-i64 out4 16 dset) (ffi-write-i64 out4 24 0) 0))
+    (let ((arg (ffi-read-ptr argv (fx* i 8))))
+      (cond
+        ((u64= arg 0) (progn (ffi-write-i64 out4 24 i) -6))
+        ((cstr= arg "--serve") (p-cli-loop (fx+ i 1) argc argv be bad-be-idx dev dset dseen out4))
+        ((cstr= arg "--backend")
+         (if (fx>= (fx+ i 1) argc) -1
+           (let ((nb (p-backend-code (ffi-read-ptr argv (fx* (fx+ i 1) 8)))))
+             (p-cli-loop (fx+ i 2) argc argv nb (if (fx< nb 0) (fx+ i 1) -1) dev dset dseen out4))))
+        ((cstr= arg "--device")
+         (if (or (fx>= (fx+ i 1) argc) (not (fx= dseen 0)))
+           -2
+           (let ((varg (ffi-read-ptr argv (fx* (fx+ i 1) 8))))
+             (cond
+               ((fx= (p-dev-name varg out4) 1)
+                (let ((dbe (ffi-read-i32 out4 0)) (dv (ffi-read-i32 out4 8)))
+                  (p-cli-loop (fx+ i 2) argc argv dbe -1 dv (if (fx= dbe 0) 0 1) 1 out4)))
+               ((or (fx= (p-u64 varg (ffi-ptr-add out4 8)) 0)
+                    (fx> (rd-hi out4 8) 0) (fx> (rd-lo out4 8) 2147483647))
+                (progn (ffi-write-i64 out4 24 (fx+ i 1)) -3))
+               (t
+                (p-cli-loop (fx+ i 2) argc argv be bad-be-idx (ffi-read-i32 out4 8) 1 1 out4))))))
+        (t (progn (ffi-write-i64 out4 24 i) -6))))))
+
+;; Parses main() CLI flags + optional env ALIEN_ML_DEVICE_ID into out4 = [be_code(0..4), dev_id, dev_set, err_argv_idx].
+;; Returns 0=ok, -1=missing --backend, -2=bad/dup --device arity, -3=bad --device val,
+;; -4=bad --backend val, -5=vulkan!=0, -6=unknown arg, -7=bad ALIEN_ML_DEVICE_ID.
+(def dm-fs-parse-cli ((argc i64) (argv int) (env-dev int) (out4 int)) -> i64 !ffi
+  (if (or (u64= argv 0) (u64= out4 0) (fx< argc 0))
+    -1
+    (let ((rc (p-cli-loop 1 argc argv 0 -1 0 0 0 out4)))
+      (if (not (fx= rc 0))
+        rc
+        (let ((be (ffi-read-i32 out4 0)) (dset (ffi-read-i32 out4 16)))
+          (if (and (fx= dset 0) (or (fx= be 0) (fx= be 2)) (not (u64= env-dev 0)) (not (fx= (ffi-read-u8 env-dev 0) 0)))
+            (if (or (fx= (p-u64 env-dev (ffi-ptr-add out4 8)) 0) (fx> (rd-hi out4 8) 0) (fx> (rd-lo out4 8) 2147483647))
+              -7
+              (progn (ffi-write-i64 out4 16 1) 0))
+            0))))))
+
+(export-c "dm_fs_compute_verb_id" dm-fs-compute-verb-id ((v c-ptr)) -> i32)
+(export-c "dm_fs_parse_compute_op" dm-fs-parse-compute-op
+  ((toks c-ptr) (ntoks i32) (in-b i32) (reg-h c-ptr) (cur-op i32) (is-cuda i32) (out c-ptr)) -> i32)
+(export-c "dm_fs_parse_fp8_rpc" dm-fs-parse-fp8-rpc
+  ((v c-ptr) (toks c-ptr) (ntoks i32) (out-h c-ptr) (out-i c-ptr)) -> i32)
+(export-c "dm_fs_parse_dist_verb" dm-fs-parse-dist-verb
+  ((v c-ptr) (toks c-ptr) (ntoks i32) (out-i c-ptr) (out-h c-ptr)) -> i32)
+(export-c "dm_fs_parse_tbe_bwd" dm-fs-parse-tbe-bwd
+  ((is-sr i32) (toks c-ptr) (ntoks i32) (out-h c-ptr) (out-i c-ptr)) -> i32)
+(export-c "dm_fs_parse_dist_a2av" dm-fs-parse-dist-a2av
+  ((is-quant i32) (dtoks c-ptr) (nr i32) (max-w i32) (out-hdr c-ptr) (ss c-ptr) (rs c-ptr)) -> i32)
+(export-c "dm_fs_parse_epoch_pop" dm-fs-parse-epoch-pop
+  ((rest c-ptr) (max-slots i32) (keep-h c-ptr) (nkeep-in i32)) -> i32)
+(export-c "dm_fs_parse_misc_verb" dm-fs-parse-misc-verb
+  ((v c-ptr) (toks c-ptr) (ntoks i32) (out-i c-ptr) (out-h c-ptr)) -> i32)
+;; Parses IO/blob/plan header verbs:
+;;   1=SHM_INIT, 2=BLOB_ALLOC, 3=UPLOAD_INLINE, 4=DOWNLOAD_INLINE,
+;;   5=UPLOAD, 6=DOWNLOAD, 7=BLOB_ACK, 8=BATCH_RUN, 9=PLAN_CREATE, 10=PLAN_FREE, 11=PLAN_INFO.
+;; out4 = [arg0(u64/i64), arg1(dt/i64), arg2(numel/nbytes), arg3(expected_bytes)].
+;; Returns vid (1..11) on ok, 0=not matched, or -(vid*2 + sub) on error (sub=0 ERR_PARSE, sub=1 alt/ERR_INVALID_ARG).
+(def dm-fs-parse-io-verb ((v int) (toks int) (ntoks i64) (default-shm int) (out4 int)) -> i64 !ffi
+  (cond
+    ((or (u64= v 0) (u64= toks 0) (u64= out4 0)) 0)
+    ((cstr= v "SHM_INIT")
+     (cond
+       ((fx= ntoks 3) (progn (ffi-write-u64 out4 0 default-shm) 1))
+       ((fx= ntoks 4) (if (fx= (p-u64 (ffi-read-ptr toks 24) out4) 1) 1 -2))
+       (t -3)))
+    ((or (cstr= v "BLOB_ALLOC") (cstr= v "DOWNLOAD_INLINE") (cstr= v "DOWNLOAD")
+         (cstr= v "BLOB_ACK") (cstr= v "BATCH_RUN") (cstr= v "PLAN_CREATE"))
+     (let ((vid (cond ((cstr= v "BLOB_ALLOC") 2) ((cstr= v "DOWNLOAD_INLINE") 4)
+                      ((cstr= v "DOWNLOAD") 6) ((cstr= v "BLOB_ACK") 7)
+                      ((cstr= v "BATCH_RUN") 8) (t 9))))
+       (if (or (not (fx= ntoks 4)) (fx= (p-u64 (ffi-read-ptr toks 24) out4) 0)) (fx- 0 (fx* vid 2)) vid)))
+    ((or (cstr= v "PLAN_FREE") (cstr= v "PLAN_INFO"))
+     (let ((vid (if (cstr= v "PLAN_FREE") 10 11)))
+       (if (or (not (fx= ntoks 4)) (fx= (p-i32-into (ffi-read-ptr toks 24) out4) 0)) (fx- 0 (fx+ (fx* vid 2) 1)) vid)))
+    ((cstr= v "UPLOAD_INLINE")
+     (if (and (not (fx= ntoks 5)) (not (fx= ntoks 6)))
+       -6
+       (let ((dt (p-dtype (ffi-read-ptr toks 24))))
+         (if (or (fx< dt 0) (fx= (p-i64 (ffi-read-ptr toks 32) (ffi-ptr-add out4 16)) 0)
+                 (fx< (sl-clamp out4 16) 0))
+           -6
+           (let* ((numel (sl-clamp out4 16))
+                  (es (cond ((or (fx= dt 0) (fx= dt 2) (fx= dt 3)) 4)
+                            ((or (fx= dt 1) (fx= dt 4) (fx= dt 5)) 8)
+                            ((or (fx= dt 7) (fx= dt 8)) 2) (t 1))))
+             (if (fx> (fx* numel es) 4096)
+               -7
+               (progn
+                 (ffi-write-i64 out4 8 dt)
+                 (ffi-write-u64 out4 24 (fx* numel es))
+                 3)))))))
+    ((cstr= v "UPLOAD")
+     (if (not (fx= ntoks 6))
+       -10
+       (let ((dt (p-dtype (ffi-read-ptr toks 32))))
+         (if (or (fx< dt 0) (fx= (p-u64 (ffi-read-ptr toks 24) out4) 0)
+                 (fx= (p-i64 (ffi-read-ptr toks 40) (ffi-ptr-add out4 16)) 0)
+                 (fx< (sl-clamp out4 16) 0))
+           -10
+           (progn (ffi-write-i64 out4 8 dt) 5)))))
+    (t 0)))
+
+(export-c "dm_fs_parse_cli" dm-fs-parse-cli
+  ((argc i32) (argv c-ptr) (env-dev c-ptr) (out4 c-ptr)) -> i32)
+(export-c "dm_fs_parse_io_verb" dm-fs-parse-io-verb
+  ((v c-ptr) (toks c-ptr) (ntoks i32) (default-shm u64) (out4 c-ptr)) -> i32)
