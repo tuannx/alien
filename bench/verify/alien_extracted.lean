@@ -21,6 +21,7 @@ inductive AVal where
   | map : List (AVal × AVal) -> AVal
   | err : String -> AVal
   | strbuf : List UInt8 -> AVal
+  | slice : List UInt8 -> Nat -> Nat -> AVal
   deriving Repr, BEq
 
 -- Alien strings are byte strings: source text enters as its exact UTF-8 bytes.
@@ -62,6 +63,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
     | isFalse h => isFalse (by intro he; cases he; exact h rfl)
   | .err a, .err b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
   | .strbuf a, .strbuf b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
+  | .slice a1 a2 a3, .slice b1 b2 b3 => if h1 : a1 = b1 then if h2 : a2 = b2 then if h3 : a3 = b3 then isTrue (by subst h1; subst h2; subst h3; rfl) else isFalse (by intro he; cases he; exact h3 rfl) else isFalse (by intro he; cases he; exact h2 rfl) else isFalse (by intro he; cases he; exact h1 rfl)
   | .nil, .int _ => isFalse (by intro h; cases h)
   | .nil, .float _ => isFalse (by intro h; cases h)
   | .nil, .str _ => isFalse (by intro h; cases h)
@@ -77,6 +79,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .nil, .map _ => isFalse (by intro h; cases h)
   | .nil, .err _ => isFalse (by intro h; cases h)
   | .nil, .strbuf _ => isFalse (by intro h; cases h)
+  | .nil, .slice _ _ _ => isFalse (by intro h; cases h)
   | .int _, .nil => isFalse (by intro h; cases h)
   | .int _, .float _ => isFalse (by intro h; cases h)
   | .int _, .str _ => isFalse (by intro h; cases h)
@@ -92,6 +95,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .int _, .map _ => isFalse (by intro h; cases h)
   | .int _, .err _ => isFalse (by intro h; cases h)
   | .int _, .strbuf _ => isFalse (by intro h; cases h)
+  | .int _, .slice _ _ _ => isFalse (by intro h; cases h)
   | .float _, .nil => isFalse (by intro h; cases h)
   | .float _, .int _ => isFalse (by intro h; cases h)
   | .float _, .str _ => isFalse (by intro h; cases h)
@@ -107,6 +111,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .float _, .map _ => isFalse (by intro h; cases h)
   | .float _, .err _ => isFalse (by intro h; cases h)
   | .float _, .strbuf _ => isFalse (by intro h; cases h)
+  | .float _, .slice _ _ _ => isFalse (by intro h; cases h)
   | .str _, .nil => isFalse (by intro h; cases h)
   | .str _, .int _ => isFalse (by intro h; cases h)
   | .str _, .float _ => isFalse (by intro h; cases h)
@@ -122,6 +127,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .str _, .map _ => isFalse (by intro h; cases h)
   | .str _, .err _ => isFalse (by intro h; cases h)
   | .str _, .strbuf _ => isFalse (by intro h; cases h)
+  | .str _, .slice _ _ _ => isFalse (by intro h; cases h)
   | .sym _, .nil => isFalse (by intro h; cases h)
   | .sym _, .int _ => isFalse (by intro h; cases h)
   | .sym _, .float _ => isFalse (by intro h; cases h)
@@ -137,6 +143,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .sym _, .map _ => isFalse (by intro h; cases h)
   | .sym _, .err _ => isFalse (by intro h; cases h)
   | .sym _, .strbuf _ => isFalse (by intro h; cases h)
+  | .sym _, .slice _ _ _ => isFalse (by intro h; cases h)
   | .pair _ _, .nil => isFalse (by intro h; cases h)
   | .pair _ _, .int _ => isFalse (by intro h; cases h)
   | .pair _ _, .float _ => isFalse (by intro h; cases h)
@@ -152,6 +159,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .pair _ _, .map _ => isFalse (by intro h; cases h)
   | .pair _ _, .err _ => isFalse (by intro h; cases h)
   | .pair _ _, .strbuf _ => isFalse (by intro h; cases h)
+  | .pair _ _, .slice _ _ _ => isFalse (by intro h; cases h)
   | .vec _, .nil => isFalse (by intro h; cases h)
   | .vec _, .int _ => isFalse (by intro h; cases h)
   | .vec _, .float _ => isFalse (by intro h; cases h)
@@ -167,6 +175,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .vec _, .map _ => isFalse (by intro h; cases h)
   | .vec _, .err _ => isFalse (by intro h; cases h)
   | .vec _, .strbuf _ => isFalse (by intro h; cases h)
+  | .vec _, .slice _ _ _ => isFalse (by intro h; cases h)
   | .rawStruct _ _ _, .nil => isFalse (by intro h; cases h)
   | .rawStruct _ _ _, .int _ => isFalse (by intro h; cases h)
   | .rawStruct _ _ _, .float _ => isFalse (by intro h; cases h)
@@ -182,6 +191,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .rawStruct _ _ _, .map _ => isFalse (by intro h; cases h)
   | .rawStruct _ _ _, .err _ => isFalse (by intro h; cases h)
   | .rawStruct _ _ _, .strbuf _ => isFalse (by intro h; cases h)
+  | .rawStruct _ _ _, .slice _ _ _ => isFalse (by intro h; cases h)
   | .i64vec _, .nil => isFalse (by intro h; cases h)
   | .i64vec _, .int _ => isFalse (by intro h; cases h)
   | .i64vec _, .float _ => isFalse (by intro h; cases h)
@@ -197,6 +207,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .i64vec _, .map _ => isFalse (by intro h; cases h)
   | .i64vec _, .err _ => isFalse (by intro h; cases h)
   | .i64vec _, .strbuf _ => isFalse (by intro h; cases h)
+  | .i64vec _, .slice _ _ _ => isFalse (by intro h; cases h)
   | .f64vec _, .nil => isFalse (by intro h; cases h)
   | .f64vec _, .int _ => isFalse (by intro h; cases h)
   | .f64vec _, .float _ => isFalse (by intro h; cases h)
@@ -212,6 +223,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .f64vec _, .map _ => isFalse (by intro h; cases h)
   | .f64vec _, .err _ => isFalse (by intro h; cases h)
   | .f64vec _, .strbuf _ => isFalse (by intro h; cases h)
+  | .f64vec _, .slice _ _ _ => isFalse (by intro h; cases h)
   | .f32vec _, .nil => isFalse (by intro h; cases h)
   | .f32vec _, .int _ => isFalse (by intro h; cases h)
   | .f32vec _, .float _ => isFalse (by intro h; cases h)
@@ -227,6 +239,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .f32vec _, .map _ => isFalse (by intro h; cases h)
   | .f32vec _, .err _ => isFalse (by intro h; cases h)
   | .f32vec _, .strbuf _ => isFalse (by intro h; cases h)
+  | .f32vec _, .slice _ _ _ => isFalse (by intro h; cases h)
   | .i32vec _, .nil => isFalse (by intro h; cases h)
   | .i32vec _, .int _ => isFalse (by intro h; cases h)
   | .i32vec _, .float _ => isFalse (by intro h; cases h)
@@ -242,6 +255,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .i32vec _, .map _ => isFalse (by intro h; cases h)
   | .i32vec _, .err _ => isFalse (by intro h; cases h)
   | .i32vec _, .strbuf _ => isFalse (by intro h; cases h)
+  | .i32vec _, .slice _ _ _ => isFalse (by intro h; cases h)
   | .u8vec _, .nil => isFalse (by intro h; cases h)
   | .u8vec _, .int _ => isFalse (by intro h; cases h)
   | .u8vec _, .float _ => isFalse (by intro h; cases h)
@@ -257,6 +271,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .u8vec _, .map _ => isFalse (by intro h; cases h)
   | .u8vec _, .err _ => isFalse (by intro h; cases h)
   | .u8vec _, .strbuf _ => isFalse (by intro h; cases h)
+  | .u8vec _, .slice _ _ _ => isFalse (by intro h; cases h)
   | .map _, .nil => isFalse (by intro h; cases h)
   | .map _, .int _ => isFalse (by intro h; cases h)
   | .map _, .float _ => isFalse (by intro h; cases h)
@@ -272,6 +287,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .map _, .u8vec _ => isFalse (by intro h; cases h)
   | .map _, .err _ => isFalse (by intro h; cases h)
   | .map _, .strbuf _ => isFalse (by intro h; cases h)
+  | .map _, .slice _ _ _ => isFalse (by intro h; cases h)
   | .err _, .nil => isFalse (by intro h; cases h)
   | .err _, .int _ => isFalse (by intro h; cases h)
   | .err _, .float _ => isFalse (by intro h; cases h)
@@ -287,6 +303,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .err _, .u8vec _ => isFalse (by intro h; cases h)
   | .err _, .map _ => isFalse (by intro h; cases h)
   | .err _, .strbuf _ => isFalse (by intro h; cases h)
+  | .err _, .slice _ _ _ => isFalse (by intro h; cases h)
   | .strbuf _, .nil => isFalse (by intro h; cases h)
   | .strbuf _, .int _ => isFalse (by intro h; cases h)
   | .strbuf _, .float _ => isFalse (by intro h; cases h)
@@ -302,6 +319,23 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .strbuf _, .u8vec _ => isFalse (by intro h; cases h)
   | .strbuf _, .map _ => isFalse (by intro h; cases h)
   | .strbuf _, .err _ => isFalse (by intro h; cases h)
+  | .strbuf _, .slice _ _ _ => isFalse (by intro h; cases h)
+  | .slice _ _ _, .nil => isFalse (by intro h; cases h)
+  | .slice _ _ _, .int _ => isFalse (by intro h; cases h)
+  | .slice _ _ _, .float _ => isFalse (by intro h; cases h)
+  | .slice _ _ _, .str _ => isFalse (by intro h; cases h)
+  | .slice _ _ _, .sym _ => isFalse (by intro h; cases h)
+  | .slice _ _ _, .pair _ _ => isFalse (by intro h; cases h)
+  | .slice _ _ _, .vec _ => isFalse (by intro h; cases h)
+  | .slice _ _ _, .rawStruct _ _ _ => isFalse (by intro h; cases h)
+  | .slice _ _ _, .i64vec _ => isFalse (by intro h; cases h)
+  | .slice _ _ _, .f64vec _ => isFalse (by intro h; cases h)
+  | .slice _ _ _, .f32vec _ => isFalse (by intro h; cases h)
+  | .slice _ _ _, .i32vec _ => isFalse (by intro h; cases h)
+  | .slice _ _ _, .u8vec _ => isFalse (by intro h; cases h)
+  | .slice _ _ _, .map _ => isFalse (by intro h; cases h)
+  | .slice _ _ _, .err _ => isFalse (by intro h; cases h)
+  | .slice _ _ _, .strbuf _ => isFalse (by intro h; cases h)
 def decAValList : (xs ys : List AVal) -> Decidable (xs = ys)
   | [], [] => isTrue rfl
   | x :: xs, y :: ys =>
@@ -485,6 +519,7 @@ mutual
   | .u8vec xs, .u8vec ys => decide (xs = ys)
   | .map xs, .map ys => aMapFwdEq xs ys && aPairListAll (fun q => aMapMemEq xs q.1 q.2) ys
   | .err a, .err b => decide (a = b)
+  | .slice b1 o1 n1, .slice b2 o2 n2 => decide ((b1.drop o1).take n1 = (b2.drop o2).take n2)
   | _, _ => false
 @[simp] def aValListEq : List AVal -> List AVal -> Bool
   | [], [] => true
@@ -1310,6 +1345,46 @@ def aAdler32Combine : AVal -> AVal -> AVal -> AVal
 @[simp] def aU8VecU16At (v o : AVal) : AVal := aU8VecLoad 2 v o
 @[simp] def aU8VecU32At (v o : AVal) : AVal := aU8VecLoad 4 v o
 @[simp] def aU8VecU56At (v o : AVal) : AVal := aU8VecLoad 7 v o
+@[simp] def aU8VecU64At (v o : AVal) : AVal := aU8VecLoad 8 v o
+-- Byte-exact string slice model (bs, base offset, length) matching rt_b_slice / slice-ref / slice-u64-at.
+@[simp] def aIsSlice : AVal -> Bool | AVal.slice _ _ _ => true | _ => false
+@[simp] def aSliceP : AVal -> AVal | AVal.slice _ _ _ => aTrue | _ => AVal.nil
+@[simp] def aSliceLen : AVal -> AVal | AVal.slice _ _ n => AVal.int (Int.ofNat n) | _ => AVal.err "type"
+@[simp] def aSliceToStr : AVal -> AVal | AVal.slice bs off n => AVal.str ((bs.drop off).take n) | _ => AVal.err "type"
+@[simp] def aSlice : AVal -> AVal -> AVal -> AVal
+  | s, AVal.int i, AVal.int j =>
+    if !(aIsFix i && aIsFix j) then AVal.err "oob"
+    else match s with
+      | AVal.str bs =>
+        if i < 0 || i > j || j > Int.ofNat bs.length then AVal.err "oob"
+        else AVal.slice bs i.toNat (j - i).toNat
+      | AVal.slice bs off n =>
+        if i < 0 || i > j || j > Int.ofNat n then AVal.err "oob"
+        else AVal.slice bs (off + i.toNat) (j - i).toNat
+      | _ => AVal.err "type"
+  | _, _, _ => AVal.err "oob"
+@[simp] def aSliceRef : AVal -> AVal -> AVal
+  | AVal.slice bs off n, AVal.int i =>
+    if !aIsFix i then AVal.err "oob"
+    else
+      let j := if i < 0 then i + Int.ofNat n else i
+      if j < 0 || Int.ofNat n <= j then AVal.err "oob"
+      else AVal.int (Int.ofNat (bs.getD (off + j.toNat) 0).toNat)
+  | AVal.slice _ _ _, _ => AVal.err "oob"
+  | _, _ => AVal.err "type"
+@[simp] def aSliceU64At : AVal -> AVal -> AVal
+  | AVal.slice bs off n, AVal.int o =>
+    if !aIsFix o then AVal.err "oob"
+    else if o < 0 || n < o.toNat + 8 then AVal.err "oob"
+    else AVal.int (Int.ofNat (aLeNat ((bs.drop (off + o.toNat)).take 8)))
+  | AVal.slice _ _ _, _ => AVal.err "oob"
+  | _, _ => AVal.err "type"
+@[simp] def aSliceEq : AVal -> AVal -> AVal
+  | AVal.str a, AVal.str b => aBool (decide (a = b))
+  | AVal.str a, AVal.slice b o n => aBool (decide (a = (b.drop o).take n))
+  | AVal.slice a o n, AVal.str b => aBool (decide ((a.drop o).take n = b))
+  | AVal.slice a o1 n1, AVal.slice b o2 n2 => aBool (decide ((a.drop o1).take n1 = (b.drop o2).take n2))
+  | _, _ => AVal.err "type"
 -- Little-endian word stores on u8-vec (width 2, 4, or 7): validates receiver, bounds, and fixnum val.
 @[simp] def aU8VecSetWord (w : Nat) : AVal -> AVal -> AVal -> AVal
   | AVal.u8vec xs, AVal.int o, AVal.int x =>
@@ -1481,6 +1556,7 @@ def aTvecSliceBytes {α : Type} (elemBytes : Nat) (xs : List α) (s cnt : Int) (
   | v, s, cnt => aUnmodelled "bytes-from-tvec-type" (AVal.pair v (AVal.pair s cnt))
 @[simp] def aLen : AVal -> AVal
   | AVal.str s => AVal.int (Int.ofNat s.length)
+  | AVal.slice _ _ n => AVal.int (Int.ofNat n)
   | AVal.vec xs => AVal.int xs.length
   | AVal.rawStruct _ _ fs => AVal.int (fs.length + 1)
   | AVal.i64vec xs => AVal.int xs.length
@@ -1554,6 +1630,7 @@ mutual
   | .float _ => true
   | .err _ => true
   | .strbuf _ => true
+  | .slice _ _ _ => true
   | .str s => (aDecodeUtf8 s).isNone
   | .pair a b => aHasUnprintable a || aHasUnprintable b
   | .vec xs => aHasUnprintableList xs
@@ -1582,6 +1659,7 @@ mutual
   | .map kvs => "#<map:" ++ toString kvs.length ++ ">"
   | .err _ => "#<err>"
   | .strbuf _ => "#<strbuf>"
+  | .slice _ _ _ => "#<slice>"
 @[simp] def aPrintTail : AVal -> String
   | .nil => ""
   | .pair h t => " " ++ aPrint h ++ aPrintTail t
@@ -1707,6 +1785,7 @@ theorem aLenAcc_shift : ∀ (xs : AVal) (n : Int), aLenAcc xs n = aLenAcc xs 0 +
   | AVal.map _, n => by simp [aLenAcc]
   | AVal.err _, n => by simp [aLenAcc]
   | AVal.strbuf _, n => by simp [aLenAcc]
+  | AVal.slice _ _ _, n => by simp [aLenAcc]
 theorem aAllList_car (P : AVal -> Bool) (xs : AVal)
     (h : aAllList P xs = true) (hne : xs ≠ AVal.nil) : P (aCar xs) = true := by
   cases xs with
@@ -1776,6 +1855,7 @@ theorem aAllList_append (P : AVal -> Bool) : ∀ (xs ys : AVal),
   | AVal.map _, _, hx, _ => by simp [aAllList] at hx
   | AVal.err _, _, hx, _ => by simp [aAllList] at hx
   | AVal.strbuf _, _, hx, _ => by simp [aAllList] at hx
+  | AVal.slice _ _ _, _, hx, _ => by simp [aAllList] at hx
 theorem aAllList_revAcc (P : AVal -> Bool) : ∀ (xs acc : AVal),
     aAllList P xs = true → aAllList P acc = true → aAllList P (aRevAcc xs acc) = true
   | AVal.nil, acc, _, ha => by simp [aRevAcc, ha]
@@ -1797,6 +1877,7 @@ theorem aAllList_revAcc (P : AVal -> Bool) : ∀ (xs acc : AVal),
   | AVal.map _, _, hx, _ => by simp [aAllList] at hx
   | AVal.err _, _, hx, _ => by simp [aAllList] at hx
   | AVal.strbuf _, _, hx, _ => by simp [aAllList] at hx
+  | AVal.slice _ _ _, _, hx, _ => by simp [aAllList] at hx
 @[simp] theorem aAllList_reverse (P : AVal -> Bool) (xs : AVal)
     (hx : aAllList P xs = true) : aAllList P (aReverse xs) = true :=
   aAllList_revAcc P xs AVal.nil hx rfl
@@ -2218,6 +2299,7 @@ theorem aAllList_mono (P Q : AVal -> Bool) (h : ∀ x, P x = true → Q x = true
   | AVal.map _, hx => by simp [aAllList] at hx
   | AVal.err _, hx => by simp [aAllList] at hx
   | AVal.strbuf _, hx => by simp [aAllList] at hx
+  | AVal.slice _ _ _, hx => by simp [aAllList] at hx
 theorem aAllElems_mono (P Q : AVal -> Bool) (h : ∀ x, P x = true → Q x = true) (xs : List AVal)
     (hx : aAllElems P xs = true) : aAllElems Q xs = true := by
   induction xs with

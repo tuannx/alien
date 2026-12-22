@@ -91,7 +91,7 @@ Suppose an engineer or AI agent maintains a billing helper whose contract guaran
   (if (> spend balance) 0 (- balance spend)))
 ```
 
-`alien --verify-native` checks the postcondition with Alien's native proof kernel. `alien --verify` generates and checks a Lean 4 theorem like [`debit_safe_spec`](../bench/verify/contracts_demo.lean#L2463). Neither route requires handwritten proofs for this example.
+`alien --verify-native` checks the postcondition with Alien's native proof kernel. `alien --verify` generates and checks a Lean 4 theorem like [`debit_safe_spec`](../bench/verify/contracts_demo.lean#L2545). Neither route requires handwritten proofs for this example.
 
 Now suppose an agent simplifies or refactors the body and accidentally drops the overdraft guard:
 
@@ -153,13 +153,13 @@ Rust is widely respected for compile-time safety, and its borrow checker genuine
   - **Alien (`--verify-native` / `--verify`):** Statically enforced across modules (`!io`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`, `!dyn`)
 - **Array / vector bounds without runtime panics:**
   - **Rust (Borrow Checker):** Runtime bounds checks panic on out-of-bounds access
-  - **Alien (`--verify-native` / `--verify`):** Provable in-bounds indexing via `requires` / refinements ([`set_len_spec`](../bench/verify/contracts_demo.lean#L2616), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L2640)) with zero runtime panic
+  - **Alien (`--verify-native` / `--verify`):** Provable in-bounds indexing via `requires` / refinements ([`set_len_spec`](../bench/verify/contracts_demo.lean#L2698), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L2722)) with zero runtime panic
 - **Arbitrary postconditions & business invariants:**
   - **Rust (Borrow Checker):** Runtime `assert!` / `debug_assert!` or unit tests only
   - **Alien (`--verify-native` / `--verify`):** Automatically proved for **all inputs** via `--verify-native` or Lean 4 (`0 sorry`)
 - **Termination of recursive functions:**
   - **Rust (Borrow Checker):** Not checked (infinite loops compile)
-  - **Alien (`--verify-native` / `--verify`):** Kernel-checked via `(decreases ...)` ([`countdown_spec`](../bench/verify/contracts_demo.lean#L2693))
+  - **Alien (`--verify-native` / `--verify`):** Kernel-checked via `(decreases ...)` ([`countdown_spec`](../bench/verify/contracts_demo.lean#L2775))
 - **Proof-carrying optimizer rewrites:**
   - **Rust (Borrow Checker):** Trusted LLVM backend (miscompilations are unchecked)
   - **Alien (`--verify-native` / `--verify`):** 53/53 E-graph laws kernel-checked + live Lean 4 [`AlienOptCert`](../tools/opt/xa_opt_lean.aln#L934) certificates
@@ -175,8 +175,8 @@ Every link below points to real Lean 4 proofs checked with `0 sorry` and `0 sorr
   - **Source `.aln`:** [`bench/verify/contracts_demo.aln`](../bench/verify/contracts_demo.aln)
   - **Lean 4 File:** [`bench/verify/contracts_demo.lean`](../bench/verify/contracts_demo.lean)
   - **Auto-Proved Lean Scope:** **13/13** auto-discharged `theorem *_spec` proofs:
-    - Arithmetic & bounds: [`unwrap_positive_spec`](../bench/verify/contracts_demo.lean#L2388), [`score_result_spec`](../bench/verify/contracts_demo.lean#L2412), [`clamp_spec`](../bench/verify/contracts_demo.lean#L2436), [`debit_safe_spec`](../bench/verify/contracts_demo.lean#L2463), [`abs_val_spec`](../bench/verify/contracts_demo.lean#L2490), [`max2_spec`](../bench/verify/contracts_demo.lean#L2517), [`half_nonneg_spec`](../bench/verify/contracts_demo.lean#L2544)
-    - Containers & termination: [`list_empty_len_spec`](../bench/verify/contracts_demo.lean#L2568), [`make_len_spec`](../bench/verify/contracts_demo.lean#L2592), [`set_len_spec`](../bench/verify/contracts_demo.lean#L2616), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L2640), [`list_nonneg_spec`](../bench/verify/contracts_demo.lean#L2664), [`countdown_spec`](../bench/verify/contracts_demo.lean#L2693)
+    - Arithmetic & bounds: [`unwrap_positive_spec`](../bench/verify/contracts_demo.lean#L2470), [`score_result_spec`](../bench/verify/contracts_demo.lean#L2494), [`clamp_spec`](../bench/verify/contracts_demo.lean#L2518), [`debit_safe_spec`](../bench/verify/contracts_demo.lean#L2545), [`abs_val_spec`](../bench/verify/contracts_demo.lean#L2572), [`max2_spec`](../bench/verify/contracts_demo.lean#L2599), [`half_nonneg_spec`](../bench/verify/contracts_demo.lean#L2626)
+    - Containers & termination: [`list_empty_len_spec`](../bench/verify/contracts_demo.lean#L2650), [`make_len_spec`](../bench/verify/contracts_demo.lean#L2674), [`set_len_spec`](../bench/verify/contracts_demo.lean#L2698), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L2722), [`list_nonneg_spec`](../bench/verify/contracts_demo.lean#L2746), [`countdown_spec`](../bench/verify/contracts_demo.lean#L2775)
   - **Native Verifier Scope:** Passes `--verify-native` (**93** VCs, **67** kernel certs; `~7 ms` standalone `alien-verify`).
 - **Mechanically extracted compiler/evaluator targets:**
   - **Source `.aln`:** [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln)
@@ -385,9 +385,9 @@ Passing `--typed` with `--import-prelude` to `build/alien-lean` emits an additiv
   - Static monomorphization resolves trait dispatch into direct calls to concrete `impl` functions, so Lean 4 verifies each concrete instance with zero runtime dictionaries or vtables.
   - Explicit `(dyn Trait)` extracts as a closed-world variant `inductive` with total dispatchers.
 - Safe stdlib helpers:
-  - [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) / [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1835) + [`aMapGetOrList_remove_ne`](../tools/lean/xa_lean_prelude.aln#L1876) with key-safety and NaN guards.
-  - [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1942) with an [`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1504) ADT-tag guard.
-  - [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1778).
+  - [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) / [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1838) + [`aMapGetOrList_remove_ne`](../tools/lean/xa_lean_prelude.aln#L1879) with key-safety and NaN guards.
+  - [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1945) with an [`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1506) ADT-tag guard.
+  - [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1781).
 - Inline refinements and `requires`/`ensures`/`decreases` -> auto-discharged **`termination_by`** + **`theorem <fn>_spec`**
 - Enforces **lexical hygiene**, **value-position effect blocking**, and **contract domain checking**.
 - On Workload 5 ([`bench/verify/`](../bench/verify/)), Alien requires **5.09x less handwritten proof LOC** (`103` vs `524` LOC) and **53x fewer hypotheses** (`1` vs `53`, `0` vs `968` hazards) than C11 across 7 universal theorems.
@@ -406,7 +406,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - A proven theorem therefore means: *"if the compiled program returns a value, it is this one."*
 2. **Exact value equality where the runtime returns**:
    - **Symbols**: Interned with **ASCII-only case folding** (e.g. `(sym "ABC")` evaluates to `abc`).
-     - [`aPrint`](../tools/lean/xa_lean_prelude.aln#L2474) / [`aSymRepr`](../tools/lean/xa_lean_prelude.aln#L2458) escapes float-like, uppercase ASCII `A-Z`, and special symbols identically to [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) with no vector depth cutoff.
+     - [`aPrint`](../tools/lean/xa_lean_prelude.aln#L2479) / [`aSymRepr`](../tools/lean/xa_lean_prelude.aln#L2462) escapes float-like, uppercase ASCII `A-Z`, and special symbols identically to [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) with no vector depth cutoff.
    - **String-to-int parsing**: `int` matches the runtime's lenient arbitrary-precision parser (`(int "12abc")` is `12`, `(int "abc")` is `0`).
    - **Compound `str`**: `str` on compound values matches the runtime printer (`(str (list 1 "a"))` is `"(1 \"a\")"`).
    - **Byte strings**:
@@ -418,9 +418,9 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
      - `<struct>-p` and struct `match` arms are subtag-exact: raw all-`f64` or all-`i64` predicates match only `AVal.rawStruct` values of that kind, and boxed structs match only `AVal.vec`, preventing forged `(vec '__struct_<name> ...)` values.
      - ADT runtime guards (`aIsDataTag`) match the compiled tag-range check (independent of payload length), leaving forged integer-tagged vectors to `aIsUnmodelledTag`.
 3. **Explicit interpretations for unmodelled operations (`AValModel`)**:
-   - **Unmodelled values**: Non-UTF-8 symbol/print conversions, float printing, `NaN` equality/map lookups, ADT data-tag vs integer-tagged vector comparisons in `equal`/`case`/`member`/`assoc`/`map-*`, and `at` on maps evaluate to **[`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1504)** from an arbitrary `AValModel` instance.
-   - **Unmodelled runtime predicates**: [`aIsPid`](../tools/lean/xa_lean_prelude.aln#L1992) (`pidp`/`(pid M)`) and [`aIsUnmodelledTag`](../tools/lean/xa_lean_prelude.aln#L2004) are fields of the same instance.
-   - **Unvalidated integer payloads**: Arithmetic on two unvalidated payloads (such as generic ADT payloads or container elements where float operands would not trap) lowers through **[`aUtdInt`](../tools/lean/xa_lean_prelude.aln#L1506)** (built on [`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1504)) so no unsound integer identity can be proved.
+   - **Unmodelled values**: Non-UTF-8 symbol/print conversions, float printing, `NaN` equality/map lookups, ADT data-tag vs integer-tagged vector comparisons in `equal`/`case`/`member`/`assoc`/`map-*`, and `at` on maps evaluate to **[`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1506)** from an arbitrary `AValModel` instance.
+   - **Unmodelled runtime predicates**: [`aIsPid`](../tools/lean/xa_lean_prelude.aln#L1995) (`pidp`/`(pid M)`) and [`aIsUnmodelledTag`](../tools/lean/xa_lean_prelude.aln#L2007) are fields of the same instance.
+   - **Unvalidated integer payloads**: Arithmetic on two unvalidated payloads (such as generic ADT payloads or container elements where float operands would not trap) lowers through **[`aUtdInt`](../tools/lean/xa_lean_prelude.aln#L1508)** (built on [`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1506)) so no unsound integer identity can be proved.
    - **Zero `opaque` / `axiom` / bypass tokens**:
      - The extractor emits no `opaque`, `axiom`, or default instance; definitions reaching unmodelled ops take `[AValModel]` so every theorem holds across all interpretations.
      - `make verify` and `alien --verify` reject every `opaque` token unconditionally. `alien-lean --self-test` checks the prelude without Lean (`prelude-zero-opaque`) and compiles live bypass witnesses (`prelude-scanner-live-bypasses`).
@@ -434,9 +434,9 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - Contracts over string or symbol operations.
    - **Float literals** anywhere in a program (parse error: `"not modelled"`).
    - **Packed float ops**: [`f64-vec-*`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-32), [`f32-vec-dot`](api-reference.md#packed-8-wide-avx2-f32-vec-10), and [`f32-vec-sum`](api-reference.md#packed-8-wide-avx2-f32-vec-10) fail closed as `"forbidden impure form"`.
-     - The predicate [`f64-vecp`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-32) is accepted and maps to [`aF64VecP`](../tools/lean/xa_lean_prelude.aln#L1794) over [`AVal.f64vec`](../tools/lean/xa_lean_prelude.aln#L1424).
+     - The predicate [`f64-vecp`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-32) is accepted and maps to [`aF64VecP`](../tools/lean/xa_lean_prelude.aln#L1797) over [`AVal.f64vec`](../tools/lean/xa_lean_prelude.aln#L1424).
    - **Unmodelled safe stdlib helpers**: [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) and [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) fail closed as `"disallowed or unmodeled op"`.
-     - `map-get-or`/`get-or`, `vec-get-or`, and `list-head-or` are modeled via [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1835), [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1942), and [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1778).
+     - `map-get-or`/`get-or`, `vec-get-or`, and `list-head-or` are modeled via [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1838), [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1945), and [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1781).
    - **Concurrency & impure callbacks**: `future` / `(future T)` / `force`, typed actor handles `(pid M)`, and concrete impure `(fn (...) R !cap)` function types are syntax-validated then rejected fail-closed.
      - A pure instantiation of an effect-polymorphic annotation does not make an indirect `(f x)` call through a function parameter extractable.
    - **Asymmetric `or`-patterns** and trailing/nested catch-all `match` arms over unvalidated ADT/struct payloads (fail closed in both `alien-lean` and `alien-verify`).

@@ -1,0 +1,1275 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/unboxed_u64_hash_test.aln
+;;; End-to-end multi-target verification for P2 unboxed 64-bit integer hashing on hot paths:
+;;;   (1) Bit-exact parity across x86-64 (-O1/-O2), AArch64 (qemu-aarch64), Wasm32 (node),
+;;;       alien-eval, and alien-air-eval for FNV-1a-64 (str/u8-vec/slice), SplitMix64,
+;;;       MurmurHash3 fmix64, Wyhash widening multiply, unaligned 64-bit loads (bytes-u64-at,
+;;;       u8-vec-u64-at, slice-u64-at), conditional join accumulators, dynamic-mask hash-table
+;;;       probing, and closed-world def- unboxed u64 helper calls (SipHash rounds & FNV batch).
+;;;   (2) Exact zero marginal heap allocations (delta ALLOC_BYTES == 0 after exit-box accounting)
+;;;       across 10 hot hash cases on x86-64 (hi=1,000,000) and AArch64 (hi=100,000) under --gc-stats:
+;;;       cases 0..8 assert exact 0 GCs; case 9 (fixed 1 MiB input setup) asserts +0 extra GCs
+;;;       (gc_hi == gc_lo); batch cases 2/3/4/8 scale outer reps by 1/64 or 1/8 of hi.
+;;;   (3) --verify-ir + standalone alien-ir-verify (x86-64 & AArch64, including --strict-unpriv)
+;;;       and AIR-L structural pins (raw-mv closed-world i64 ABI, zero in-loop BigInt boxing).
+;;;   (4) Full Round-1 & Round-2 regression matrix: catch-return block-0 'raw cache dominance (C1),
+;;;       20-param tail-recursive shift loop guard soundness (C2 / Sol H2), 12-deep caller-first
+;;;       and callee-first def- RCC worklist soundness (C3 / Opus C2 / Opus H1), caller self-jump
+;;;       entry back-edge integer fact soundness (Sol H1), 24-deep nested inlined int-identity
+;;;       chain (C4 / Opus H2), u64-rcc constant fixnum KD untagging, W13-C verified twin
+;;;       (__air_u_<name>) vs u64-rcc exclusion across x64 --bin/--link-exe, a64, and wasm32
+;;;       (Opus R2 C1), pinned h.refine block-merge preservation on pure source -O1/-O2 and H2L
+;;;       (Neon/Sol R2 H1), imm-fact peer substitution with --check-facts (Neon/Sol R2 M1),
+;;;       linear exit-materialization scaling on one candidate across 512..2048 exit blocks
+;;;       (Sol R3 M1), zero-copy nonzero-offset slice reads in alien-air-eval with bounded GC
+;;;       allocation bytes & RSS (Sol R3 M3 / Opus R4 L2), byte-for-byte deterministic compilation
+;;;       across x64/a64/wasm32 (Opus R4 H1), 61-accumulator f64 & u64 zero-alloc loops (Opus R4 M1),
+;;;       and verified AIR-L backing-field slice-view parity on string ops (Sol R4 M1),
+;;;       plus per-function u64 gating of h.refine fix-narrowing so u64-free formatting keeps
+;;;       rt_b_number_to_string & compact Wasm32 sizes while rot32-chain keeps l.rotr32 (Opus R7 M1).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Execute argv via sys-exec and raise with stdout/stderr on non-zero exit.
+(def- run-ok ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (if (fx= (nth 0 r) 0)
+      (nth 1 r)
+      (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) (nth 2 r))))))
+
+;; Execute argv and return `(list rc stdout stderr)`.
+(def- run-raw ((argv (list str))) -> (list any) !exec
+  (sys-exec argv ""))
+
+;; Extract the first trimmed line of stdout.
+(def- first-line ((out str)) -> str
+  (let* ((t0 (s/trim out))
+         (nl (string-find t0 "\n" 0)))
+    (if (fx< nl 0) t0 (sub t0 0 nl))))
+
+;; Extract integer counter `key=<digits>` from `--gc-stats` output, or -1 if absent.
+(def- parse-gc-field ((txt str) (key str)) -> i64
+  (let* ((pat (cat key "="))
+         (p0 (string-find txt pat 0)))
+    (if (fx< p0 0)
+      -1
+      (parse-digits txt (fx+ p0 (len pat)) (len txt) 0 nil))))
+
+;; Tail-recursive decimal integer parser for `parse-gc-field`.
+(def- parse-digits ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i n)
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; Locate `qemu-aarch64` via `sh/find-qemu-aarch64` or `$HOME/bin/qemu-aarch64`.
+(def- find-qemu-a64 () -> str (!fs-ro !exec)
+  (let ((q (or (sh/find-qemu-aarch64)
+               (let ((h (sh/getenv "HOME")))
+                 (if (and (stringp h) (sh/exec-p (cat h "/bin/qemu-aarch64")))
+                   (cat h "/bin/qemu-aarch64") nil)))))
+    (if (stringp q) q "")))
+
+;; Locate `node` via `sh/which`.
+(def- find-node () -> str (!fs-ro !exec)
+  (let ((n (sh/which "node")))
+    (if (stringp n) n "")))
+
+;; Extract `(func <name> ...)` slice from AIR-L text `ir`.
+(def- ir-func-body ((ir str) (name str)) -> str
+  (let* ((needle (cat "(func " name " "))
+         (p0 (string-find ir needle 0)))
+    (if (fx< p0 0)
+      ""
+      (let ((p1 (string-find ir "\n  (func " (fx+ p0 (len needle)))))
+        (sub ir p0 (if (fx< p1 0) (len ir) p1))))))
+
+;; Assert `actual` equals `expected`, raising with a clear message on mismatch.
+(def- assert-eq ((label str) (actual str) (expected str)) -> i64
+  (if (equal actual expected)
+    0
+    (error (cat label " mismatch:\n  expected: " expected "\n  actual:   " actual))))
+
+;; Part 1 of shared pure 64-bit hash kernels: FNV-1a-64 (str/u8-vec/slice), SplitMix64, fmix64.
+(def- src-kernels-a () -> str
+  (cat "(def fnv1a-str ((s str) (i i64) (n i64) (h int)) -> int\n"
+       "  (if (fx>= i n) h\n"
+       "    (fnv1a-str s (fx+ i 1) n (u64* (u64-xor h (byte s i)) 1099511628211))))\n"
+       "(def fnv1a-u8vec ((v u8-vec) (i i64) (n i64) (h int)) -> int\n"
+       "  (if (fx>= i n) h\n"
+       "    (fnv1a-u8vec v (fx+ i 1) n (u64* (u64-xor h (u8-vec-ref v i)) 1099511628211))))\n"
+       "(def fnv1a-slice ((sl slice) (i i64) (n i64) (h int)) -> int\n"
+       "  (if (fx>= i n) h\n"
+       "    (fnv1a-slice sl (fx+ i 1) n (u64* (u64-xor h (slice-ref sl i)) 1099511628211))))\n"
+       "(def- splitmix64-step ((z0 int)) -> int\n"
+       "  (let* ((z1 (u64* (u64-xor z0 (u64-shr z0 30)) 13787848793156543929))\n"
+       "         (z2 (u64* (u64-xor z1 (u64-shr z1 27)) 10723151780598845931)))\n"
+       "    (u64-xor z2 (u64-shr z2 31))))\n"
+       "(def splitmix64-loop ((i i64) (n i64) (s int) (acc int)) -> int\n"
+       "  (if (fx>= i n) acc\n"
+       "    (let* ((ns (u64+ s 11400714819323198485))\n"
+       "           (v (splitmix64-step ns)))\n"
+       "      (splitmix64-loop (fx+ i 1) n ns (u64-xor acc v)))))\n"
+       "(def- fmix64 ((k0 int)) -> int\n"
+       "  (let* ((k1 (u64* (u64-xor k0 (u64-shr k0 33)) 18397679294719823053))\n"
+       "         (k2 (u64* (u64-xor k1 (u64-shr k1 33)) 14181476777654086739)))\n"
+       "    (u64-xor k2 (u64-shr k2 33))))\n"
+       "(def fmix64-loop ((i i64) (n i64) (acc int)) -> int\n"
+       "  (if (fx>= i n) acc\n"
+       "    (fmix64-loop (fx+ i 1) n (u64-xor acc (fmix64 i)))))\n"))
+
+;; Part 2 of shared pure 64-bit hash kernels: unaligned u64 loads, Wyhash, cond-join, SipHash RCC, probe.
+(def- src-kernels-b () -> str
+  (cat "(def hash-str-u64 ((s str) (i i64) (lim i64) (h int)) -> int\n"
+       "  (if (fx> (fx+ i 8) lim) h\n"
+       "    (let* ((w (bytes-u64-at s i))\n"
+       "           (h1 (u64* (u64-rotl (u64-xor h w) 27) 11400714785074694791)))\n"
+       "      (hash-str-u64 s (fx+ i 8) lim (u64+ h1 9650029242287828579)))))\n"
+       "(def hash-u8vec-u64 ((v u8-vec) (i i64) (lim i64) (h int)) -> int\n"
+       "  (if (fx> (fx+ i 8) lim) h\n"
+       "    (let* ((w (u8-vec-u64-at v i))\n"
+       "           (h1 (u64* (u64-rotl (u64-xor h w) 27) 11400714785074694791)))\n"
+       "      (hash-u8vec-u64 v (fx+ i 8) lim (u64+ h1 9650029242287828579)))))\n"
+       "(def hash-slice-u64 ((sl slice) (i i64) (lim i64) (h int)) -> int\n"
+       "  (if (fx> (fx+ i 8) lim) h\n"
+       "    (let* ((w (slice-u64-at sl i))\n"
+       "           (h1 (u64* (u64-rotl (u64-xor h w) 27) 11400714785074694791)))\n"
+       "      (hash-slice-u64 sl (fx+ i 8) lim (u64+ h1 9650029242287828579)))))\n"
+       "(def wyhash-mix-loop ((i i64) (n i64) (h int)) -> int\n"
+       "  (if (fx>= i n) h\n"
+       "    (let* ((a (u64-xor h 11400714819323198485))\n"
+       "           (b (u64-xor (u64+ i 1) 14029467366897019727)))\n"
+       "      (wyhash-mix-loop (fx+ i 1) n (u64-xor (u64* a b) (u64-mulhi a b))))))\n"
+       "(def cond-hash-loop ((i i64) (n i64) (h int)) -> int\n"
+       "  (if (fx>= i n) h\n"
+       "    (let ((h1 (if (fx= (fxand i 1) 0)\n"
+       "                (u64* (u64-xor h i) 1099511628211)\n"
+       "                (u64+ (u64-rotl h 17) 11400714819323198485))))\n"
+       "      (cond-hash-loop (fx+ i 1) n h1))))\n"
+       "(def- sip-round ((v0 int) (v1 int) (v2 int) (v3 int) (rounds i64)) -> int\n"
+       "  (if (fx<= rounds 0)\n"
+       "    (u64-xor (u64-xor v0 v1) (u64-xor v2 v3))\n"
+       "    (let* ((a0 (u64+ v0 v1))\n"
+       "           (a1 (u64-xor (u64-rotl v1 13) a0))\n"
+       "           (a0b (u64-rotl a0 32))\n"
+       "           (a2 (u64+ v2 v3))\n"
+       "           (a3 (u64-xor (u64-rotl v3 16) a2))\n"
+       "           (b0 (u64+ a0b a3))\n"
+       "           (b3 (u64-xor (u64-rotl a3 21) b0))\n"
+       "           (b2 (u64+ a2 a1))\n"
+       "           (b1 (u64-xor (u64-rotl a1 17) b2))\n"
+       "           (b2b (u64-rotl b2 32)))\n"
+       "      (sip-round b0 b1 b2b b3 (fx- rounds 1)))))\n"
+       "(def- sip-bench-loop ((i i64) (n i64) (acc int)) -> int\n"
+       "  (if (fx>= i n) acc\n"
+       "    (let ((h (sip-round acc 8317987319222330741 7237128888997146477 (u64+ acc i) 2)))\n"
+       "      (sip-bench-loop (fx+ i 1) n (u64-xor acc h)))))\n"
+       "(def run-sip-bench ((n i64)) -> int (sip-bench-loop 0 n 14695981039346656037))\n"
+       "(def- fnv1a-str-priv ((s str) (i i64) (n i64) (h int)) -> int\n"
+       "  (if (fx>= i n) h\n"
+       "    (fnv1a-str-priv s (fx+ i 1) n (u64* (u64-xor h (byte s i)) 1099511628211))))\n"
+       "(def- fnv1a-batch-loop ((s str) (i i64) (reps i64) (acc int)) -> int\n"
+       "  (if (fx>= i reps) acc\n"
+       "    (fnv1a-batch-loop s (fx+ i 1) reps\n"
+       "      (u64-xor acc (fnv1a-str-priv s 0 (len s) (u64+ 14695981039346656037 i))))))\n"
+       "(def run-fnv-batch ((s str) (reps i64)) -> int (fnv1a-batch-loop s 0 reps 0))\n"
+       "(def probe-dyn ((tbl i64-vec) (mask i64) (key i64) (h int) (step i64) (lim i64)) -> i64\n"
+       "  (if (fx>= step lim) -1\n"
+       "    (let* ((m (u64-and h mask))\n"
+       "           (slot (if (fixnump m) m 0))\n"
+       "           (cur (i64-vec-ref tbl slot)))\n"
+       "      (if (fx= cur key) slot\n"
+       "        (probe-dyn tbl mask key (u64+ h 11400714819323198485) (fx+ step 1) lim)))))\n"))
+
+;; Pure (--caps none) parity & exact-zero-alloc corpus.
+(def- src-parity ((print-p bool)) -> str
+  (cat (src-kernels-a)
+       (src-kernels-b)
+       "(def- repeat-fnv-slice-priv ((sl slice) (i i64) (reps i64) (acc int)) -> int\n"
+       "  (if (fx>= i reps) acc\n"
+       "    (repeat-fnv-slice-priv sl (fx+ i 1) reps\n"
+       "      (u64-xor acc (fnv1a-slice-priv sl 0 (slice-len sl) (u64+ 14695981039346656037 i))))))\n"
+       "(def- fnv1a-slice-priv ((sl slice) (i i64) (n i64) (h int)) -> int\n"
+       "  (if (fx>= i n) h\n"
+       "    (fnv1a-slice-priv sl (fx+ i 1) n (u64* (u64-xor h (slice-ref sl i)) 1099511628211))))\n"
+       "(def- hash-u8vec-u64-priv ((v u8-vec) (i i64) (lim i64) (h int)) -> int\n"
+       "  (if (fx> (fx+ i 8) lim) h\n"
+       "    (let* ((w (u8-vec-u64-at v i))\n"
+       "           (h1 (u64* (u64-rotl (u64-xor h w) 27) 11400714785074694791)))\n"
+       "      (hash-u8vec-u64-priv v (fx+ i 8) lim (u64+ h1 9650029242287828579)))))\n"
+       "(def- repeat-hash-u8 ((v u8-vec) (i i64) (reps i64) (acc int)) -> int\n"
+       "  (if (fx>= i reps) acc\n"
+       "    (repeat-hash-u8 v (fx+ i 1) reps\n"
+       "      (u64-xor acc (hash-u8vec-u64-priv v 0 (u8-vec-len v) (u64+ 14695981039346656037 i))))))\n"
+       "(def- hash-slice-u64-priv ((sl slice) (i i64) (lim i64) (h int)) -> int\n"
+       "  (if (fx> (fx+ i 8) lim) h\n"
+       "    (let* ((w (slice-u64-at sl i))\n"
+       "           (h1 (u64* (u64-rotl (u64-xor h w) 27) 11400714785074694791)))\n"
+       "      (hash-slice-u64-priv sl (fx+ i 8) lim (u64+ h1 9650029242287828579)))))\n"
+       "(def- repeat-hash-sl ((sl slice) (i i64) (reps i64) (acc int)) -> int\n"
+       "  (if (fx>= i reps) acc\n"
+       "    (repeat-hash-sl sl (fx+ i 1) reps\n"
+       "      (u64-xor acc (hash-slice-u64-priv sl 0 (slice-len sl) (u64+ 14695981039346656037 i))))))\n"
+       "(def- mk-big-str ((s str) (k i64)) -> str\n"
+       "  (if (fx<= k 0) s (mk-big-str (cat s s) (fx- k 1))))\n"
+       "(def run-alloc-case ((kind i64) (n i64)) -> i64\n"
+       "  (let* ((s \"xxxx0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefyyyy\")\n"
+       "         (sl (slice s 4 68))\n"
+       "         (uv (u8-vec-copy-str (u8-vec-make 64 0) 0 (sub s 4 68))))\n"
+       "    (if (fx= kind 9)\n"
+       "      (let* ((big (mk-big-str (sub s 4 68) 14))\n"
+       "             (bsl (slice big 0 1048576))\n"
+       "             (buv (u8-vec-copy-str (u8-vec-make 1048576 0) 0 big))\n"
+       "             (a (fnv1a-slice bsl 0 n 14695981039346656037))\n"
+       "             (b (hash-u8vec-u64 buv 0 n 14695981039346656037))\n"
+       "             (c (hash-slice-u64 bsl 0 n 14695981039346656037))\n"
+       "             (eb (fx+ (if (fixnump a) 0 1) (fx+ (if (fixnump b) 0 1) (if (fixnump c) 0 1))))\n"
+       "             (m (u64-and (u64-xor (u64-xor a b) c) 1073741823))\n"
+       "             (chk (if (fixnump m) m 0)))\n"
+       "        (fx+ (fx* eb 1073741824) chk))\n"
+       "      (let* ((r (case kind\n"
+       "                  (0 (splitmix64-loop 0 n 0 0))\n"
+       "                  (1 (fmix64-loop 0 n 0))\n"
+       "                  (2 (repeat-fnv-slice-priv sl 0 (fx/ n 64) 0))\n"
+       "                  (3 (repeat-hash-u8 uv 0 (fx/ n 8) 0))\n"
+       "                  (4 (repeat-hash-sl sl 0 (fx/ n 8) 0))\n"
+       "                  (5 (cond-hash-loop 0 n 14695981039346656037))\n"
+       "                  (6 (run-sip-bench n))\n"
+       "                  (7 (wyhash-mix-loop 0 n 14695981039346656037))\n"
+       "                  (else (run-fnv-batch (sub s 4 68) (fx/ n 64)))))\n"
+       "             (eb (if (fixnump r) 0 1))\n"
+       "             (m (u64-and r 1073741823))\n"
+       "             (chk (if (fixnump m) m 0)))\n"
+       "        (fx+ (fx* eb 1073741824) chk)))))\n"
+       "(def main ()"
+       (if print-p " !io" "")
+       "\n"
+       "  (let* ((s \"xxxx0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefyyyy\")\n"
+       "         (mid (sub s 4 68))\n"
+       "         (sl (slice s 4 68))\n"
+       "         (uv (u8-vec-copy-str (u8-vec-make 64 0) 0 mid))\n"
+       "         (fnv-empty (fnv1a-str \"\" 0 0 14695981039346656037))\n"
+       "         (fnv-a (fnv1a-str \"a\" 0 1 14695981039346656037))\n"
+       "         (fnv-foobar (fnv1a-str \"foobar\" 0 6 14695981039346656037))\n"
+       "         (fs (fnv1a-str mid 0 64 14695981039346656037))\n"
+       "         (fu (fnv1a-u8vec uv 0 64 14695981039346656037))\n"
+       "         (fl (fnv1a-slice sl 0 64 14695981039346656037))\n"
+       "         (hs (hash-str-u64 mid 0 64 14695981039346656037))\n"
+       "         (hu (hash-u8vec-u64 uv 0 64 14695981039346656037))\n"
+       "         (hl (hash-slice-u64 sl 0 64 14695981039346656037))\n"
+       "         (sm (splitmix64-loop 0 256 0 0))\n"
+       "         (fm (fmix64-loop 0 256 0))\n"
+       "         (wy (wyhash-mix-loop 0 256 14695981039346656037))\n"
+       "         (cd (cond-hash-loop 0 256 14695981039346656037))\n"
+       "         (sp (run-sip-bench 128))\n"
+       "         (fb (run-fnv-batch mid 64))\n"
+       "         (tbl (i64-vec-set (i64-vec-make 16 0) 11 4242))\n"
+       "         (pr (probe-dyn tbl 15 4242 14695981039346656037 0 64))\n"
+       "         (b-u8 (u8-vec-u64-at (u8-vec-set-u64 (u8-vec-make 8 0) 0 18446744073709551615) 0))\n"
+       "         (b-sl (slice-u64-at (slice (bytes-u64 18446744073709551615) 0 8) 0))\n"
+       "         (b-lo (u8-vec-u64-at (u8-vec-set-u64 (u8-vec-make 8 0) 0 1152921504606846975) 0))\n"
+       "         (b-hi (slice-u64-at (slice (bytes-u64 1152921504606846976) 0 8) 0))\n"
+       "         (res (list (= fnv-empty 14695981039346656037) (= fnv-a 12638187200555641996)\n"
+       "                    (= fnv-foobar 9625390261332436968)\n"
+       "                    (and (u64= fs fu) (u64= fs fl)) (and (u64= hs hu) (u64= hs hl))\n"
+       "                    fs hs sm fm wy cd sp fb pr b-u8 b-sl b-lo b-hi (slice-ref sl -1))))\n"
+       (if print-p "    (print res)))\n" "    res))\n")))
+
+;; Round-1 regression corpus Part 1: optional C1 (catch-return block-0 'raw dominance, native x64/a64/eval/air-eval),
+;; C4/Opus H2 (24 nested id-int), Sol H1 (caller self-jump entry backedge), and u64-rcc constant fixnum KD untagging.
+(def- src-r1-regress-a ((with-catch-p bool)) -> str
+  (cat "(def- hide (x) (car (list x)))\n"
+       (if with-catch-p
+         (cat "(def- maybe-ret ((flag i64)) -> i64 (if (fx= flag 1) (return-val 99) 1))\n"
+              "(def f-catch ((flag i64) (x int)) -> int\n"
+              "  (let ((r (catch-return (let ((a (maybe-ret flag))) (u64+ a (u64+ x 1))))))\n"
+              "    (u64+ x r)))\n"
+              "(def g-untyped (n) (if (> n 0) (return-val 7) n))\n"
+              "(def f-untyped (x n)\n"
+              "  (let ((r (catch-return (let* ((a (g-untyped n)) (b (u64+ x 1))) (u64-xor a b)))))\n"
+              "    (u64+ (u64* x 3) r)))\n"
+              "(def- step-c1 ((n i64)) -> i64 (if (fx> n 3) (return-val 7) (fx+ n 1)))\n"
+              "(def- mix-c1 ((x int) (n i64)) -> int\n"
+              "  (let ((r (catch-return (u64-xor (step-c1 n) (u64* x 31)))))\n"
+              "    (u64+ (u64* x 17) r)))\n")
+         "")
+       "(def id-int ((x int)) -> int x)\n"
+       "(def f24 ((k int)) -> int\n"
+       "  (id-int (id-int (id-int (id-int (id-int (id-int (id-int (id-int\n"
+       "    (id-int (id-int (id-int (id-int (id-int (id-int (id-int (id-int\n"
+       "      (id-int (id-int (id-int (id-int (id-int (id-int (id-int (id-int (u64+ k 1))))))))))))))))))))))))))\n"
+       "(def- sol-h1-inner (cnt v)\n"
+       "  (cond ((< cnt 0) (sol-h1-inner (+ cnt 1) v)) ((= cnt 0) 42) (t (u64+ v 1))))\n"
+       "(def- sol-h1-outer (cnt v)\n"
+       "  (if (> cnt 0) (sol-h1-outer (- cnt 1) (hide \"bad\")) (list (sol-h1-inner 0 v))))\n"
+       "(def- rcc-const-mul ((a int) (b int)) -> int (u64* a b))\n"
+       "(def- rcc-const-mix ((x int)) -> int (u64* x 3))\n"))
+
+;; Round-1 regression corpus Part 2: Opus C2 (12-deep caller-first solve-fix chain),
+;; Opus H1 / Neon C3 (12-deep callee-first fip-fix chain), and C2 (20-param shift loop valid int case).
+(def- src-r1-regress-b ((with-catch-p bool) (print-p bool)) -> str
+  (cat (src-r1-regress-a with-catch-p)
+       "(def- c01 (p k) (if (fx> k 0) (c01 p (fx- k 1)) (u64+ (c02 p 0) 0)))\n"
+       "(def- c02 (p k) (if (fx> k 0) (c02 p (fx- k 1)) (u64+ (c03 p 0) 0)))\n"
+       "(def- c03 (p k) (if (fx> k 0) (c03 p (fx- k 1)) (u64+ (c04 p 0) 0)))\n"
+       "(def- c04 (p k) (if (fx> k 0) (c04 p (fx- k 1)) (u64+ (c05 p 0) 0)))\n"
+       "(def- c05 (p k) (if (fx> k 0) (c05 p (fx- k 1)) (u64+ (c06 p 0) 0)))\n"
+       "(def- c06 (p k) (if (fx> k 0) (c06 p (fx- k 1)) (u64+ (c07 p 0) 0)))\n"
+       "(def- c07 (p k) (if (fx> k 0) (c07 p (fx- k 1)) (u64+ (c08 p 0) 0)))\n"
+       "(def- c08 (p k) (if (fx> k 0) (c08 p (fx- k 1)) (u64+ (c09 p 0) 0)))\n"
+       "(def- c09 (p k) (if (fx> k 0) (c09 p (fx- k 1)) (u64+ (c10 p 0) 0)))\n"
+       "(def- c10 (p k) (if (fx> k 0) (c10 p (fx- k 1)) (u64+ (c11 p 0) 0)))\n"
+       "(def- c11 (p k) (if (fx> k 0) (c11 p (fx- k 1)) (u64+ (c12 p 0) 0)))\n"
+       "(def- c12 (p k) (if (fx> k 0) (c12 p (fx- k 1)) (if (= p -1) 111 (u64+ p 0))))\n"
+       "(def- h00 (fl x k) (if (fx> k 0) (h00 fl x (fx- k 1)) (if (fx= fl 0) 0 (u64+ x 1))))\n"
+       "(def- h01 (fl x k) (if (fx> k 0) (h01 fl x (fx- k 1)) (u64+ (h00 fl x 0) 0)))\n"
+       "(def- h02 (fl x k) (if (fx> k 0) (h02 fl x (fx- k 1)) (u64+ (h01 fl x 0) 0)))\n"
+       "(def- h03 (fl x k) (if (fx> k 0) (h03 fl x (fx- k 1)) (u64+ (h02 fl x 0) 0)))\n"
+       "(def- h04 (fl x k) (if (fx> k 0) (h04 fl x (fx- k 1)) (u64+ (h03 fl x 0) 0)))\n"
+       "(def- h05 (fl x k) (if (fx> k 0) (h05 fl x (fx- k 1)) (u64+ (h04 fl x 0) 0)))\n"
+       "(def- h06 (fl x k) (if (fx> k 0) (h06 fl x (fx- k 1)) (u64+ (h05 fl x 0) 0)))\n"
+       "(def- h07 (fl x k) (if (fx> k 0) (h07 fl x (fx- k 1)) (u64+ (h06 fl x 0) 0)))\n"
+       "(def- h08 (fl x k) (if (fx> k 0) (h08 fl x (fx- k 1)) (u64+ (h07 fl x 0) 0)))\n"
+       "(def- h09 (fl x k) (if (fx> k 0) (h09 fl x (fx- k 1)) (u64+ (h08 fl x 0) 0)))\n"
+       "(def- h10 (fl x k) (if (fx> k 0) (h10 fl x (fx- k 1)) (u64+ (h09 fl x 0) 0)))\n"
+       "(def- h11 (fl x k) (if (fx> k 0) (h11 fl x (fx- k 1)) (u64+ (h10 fl x 0) 0)))\n"
+       "(def- shift-20 (n p0 p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19)\n"
+       "  (if (fx<= n 0) p0\n"
+       "    (shift-20 (fx- n 1) p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p0)))\n"
+       "(def f-shift20 ((n i64) (x any)) -> int\n"
+       "  (shift-20 n 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 x))\n"
+       "(def main ()"
+       (if print-p " !io" "")
+       "\n"
+       "  (let ((res (list\n"
+       (if with-catch-p
+         (cat "               (list (f-catch 1 14695981039346656037) (f-catch 0 14695981039346656037))\n"
+              "               (list (f-untyped 1000000000000000000000 1) (f-untyped 5 1) (f-untyped 5 0)\n"
+              "                     (f-untyped -1 1) (f-untyped 18446744073709551615 1))\n"
+              "               (list (mix-c1 1000000000000000000000 4) (mix-c1 5 4) (mix-c1 5 2)\n"
+              "                     (mix-c1 18446744073709551615 4))\n")
+         "")
+       "               (list (c01 8 0) (c01 16 0) (c01 800 0) (c01 1152921504606846976 0) (c01 -1 0) (c01 6 0))\n"
+       "               (list (h11 0 (hide \"bad\") 1) (h11 1 41 1))\n"
+       "               (sol-h1-outer 1 3)\n"
+       "               (f24 5)\n"
+       "               (list (rcc-const-mul 1 2) (rcc-const-mix 5))\n"
+       "               (f-shift20 19 42))))\n"
+       (if print-p "    (print res)))\n" "    res))\n")))
+
+;; Error/boundary fixture testing u8-vec-u64-at / slice-u64-at OOB/type traps, public def entry-guard traps,
+;; and C2 20-param tail-recursive shift-loop type trap on non-integer input.
+(def- src-traps ((print-p bool)) -> str
+  (cat "(def fnv-pub ((s str) (i i64) (n i64) (h int)) -> int\n"
+       "  (if (fx>= i n) h (fnv-pub s (fx+ i 1) n (u64* (u64-xor h (byte s i)) 1099511628211))))\n"
+       "(def- shift-20 (n p0 p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19)\n"
+       "  (if (fx<= n 0) p0\n"
+       "    (shift-20 (fx- n 1) p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p0)))\n"
+       "(def f-shift20 ((n i64) (x any)) -> int\n"
+       "  (shift-20 n 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 x))\n"
+       "(def- hide (x) (car (list x)))\n"
+       "(def- err-has ((r any) (needle str)) -> bool\n"
+       "  (and (vecp r) (eq (vec-ref r 0) 'err) (stringp (vec-ref r 1))\n"
+       "       (fx>= (string-find (string-downcase (vec-ref r 1)) (string-downcase needle) 0) 0)))\n"
+       "(def main () " (if print-p "(!io !try)" "!try") "\n"
+       "  (let* ((uv (u8-vec-make 7 0)) (sl (slice \"0123456\" 0 7))\n"
+       "         (res (list\n"
+       "           (err-has (xa-try (lambda () (u8-vec-u64-at uv 0))) \"Index out of bounds\")\n"
+       "           (err-has (xa-try (lambda () (u8-vec-u64-at (u8-vec-make 8 0) -1))) \"Index out of bounds\")\n"
+       "           (err-has (xa-try (lambda () (u8-vec-u64-at (u8-vec-make 8 0) 1))) \"Index out of bounds\")\n"
+       "           (err-has (xa-try (lambda () (u8-vec-u64-at (hide \"abc\") 0))) \"u8-vec\")\n"
+       "           (err-has (xa-try (lambda () (slice-u64-at sl 0))) \"Index out of bounds\")\n"
+       "           (err-has (xa-try (lambda () (slice-u64-at (slice \"01234567\" 0 8) -1))) \"Index out of bounds\")\n"
+       "           (err-has (xa-try (lambda () (slice-u64-at (slice \"01234567\" 0 8) 1))) \"Index out of bounds\")\n"
+       "           (err-has (xa-try (lambda () (slice-u64-at (hide \"01234567\") 0))) \"slice\")\n"
+       "           (err-has (xa-try (lambda () (fnv-pub \"ab\" 0 2 (hide \"bad\")))) \"type\")\n"
+       "           (err-has (xa-try (lambda () (fnv-pub \"ab\" 0 2 (hide 1.5)))) \"type\")\n"
+       "           (err-has (xa-try (lambda () (f-shift20 19 (hide \"bad\")))) \"type\"))))\n"
+       (if print-p "    (print res)))\n" "    res))\n")))
+
+;; Build `n` reverse-ordered AIR-H forwarding blocks `b1..bN` feeding `chk` (Sol H2 regression).
+(def- mk-rev-chain ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx> i n) (apply cat (reverse acc))
+    (let* ((bn (cat "b" (str i))) (pn (cat "p" (str i)))
+           (nxt (if (fx= i 1) "chk" (cat "b" (str (fx- i 1))))))
+      (mk-rev-chain (fx+ i 1) n
+        (cons (cat " (block " bn " ((" pn " val)) (jump " nxt " " pn "))") acc)))))
+
+;; Build `n` single-predecessor AIR-H forwarding blocks `c1..cN` (Sol H3 / Neon C4 >16 substitution regression).
+(def- mk-chain-25 ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx> i n) (apply cat (reverse acc))
+    (let* ((bn (cat "c" (str i))) (pn (cat "a" (str i)))
+           (nxt (if (fx= i n) (cat "(ret " pn ")") (cat "(jump c" (str (fx+ i 1)) " " pn ")"))))
+      (mk-chain-25 (fx+ i 1) n
+        (cons (cat " (block " bn " ((" pn " val)) " nxt ")") acc)))))
+
+;; Direct AIR-H unit regressions (Sol H2, Sol H3/Neon M1, Sol H4) via build/alien-compiler-selftest + alien-air-eval.
+(def- run-airh-units ((td str)) -> i64 (!fs !fs-ro !exec)
+  (let* ((p-h2-in (cat td "/sol_h2.in.airh")) (p-h2-out (cat td "/sol_h2.out.airh"))
+         (p-h3-in (cat td "/sol_h3.in.airh")) (p-h3-out (cat td "/sol_h3.out.airh"))
+         (p-h4-in (cat td "/sol_h4.in.airh")) (p-h4-peel (cat td "/sol_h4.peel.airh")) (p-h4-l (cat td "/sol_h4.airl"))
+         (s-h2 (cat "(air-module m (attrs target-independent) "
+                    "(func f ((x val)) -> (val) (attrs (effects read write alloc move hp trap div noreturn) loop-opt) "
+                    "(block entry ((x val)) (jump b18 x)) " (mk-rev-chain 1 18 nil)
+                    " (block chk ((v val)) (= (kf b1) (h.is (kind fix) v)) (br kf bf bn)) "
+                    "(block bf () (= (rf val) (h.refine v (fact fix))) (jump bok rf)) "
+                    "(block bn () (= (kb b1) (h.is (kind bigint) v)) (br kb bb btr)) "
+                    "(block bb () (= (rb val) (h.refine v (fact (kind bigint)))) (jump bok rb)) "
+                    "(block btr () (trap (sym type))) "
+                    "(block bok ((o val)) (ret o))))\n"))
+         (s-h3 (cat "(air-module m (attrs target-independent) "
+                    "(func f ((x val (fix)) (y val) (s val ((kind string)))) -> (val) (attrs (effects read write alloc move hp trap div noreturn) loop-opt) "
+                    "(block entry ((x val (fix)) (y val) (s val ((kind string)))) "
+                    "(= (kf b1) (h.is (kind fix) x)) (br kf bf bn)) "
+                    "(block bf () (= (rf val) (h.refine x (fact fix))) (jump bok rf)) "
+                    "(block bn () (= (kb b1) (h.is (kind bigint) x)) (br kb bb btr)) "
+                    "(block bb () (= (rb val) (h.refine x (fact (kind bigint)))) (jump bok rb)) "
+                    "(block btr () (trap (sym type))) "
+                    "(block bok ((o val)) (= (ln val) (h.str.len s) (facts fix (len-of s))) (jump m1 s)) "
+                    "(block m1 ((ms val)) (= (ln2 val) (h.str.len ms) (facts fix (len-of ms))) (jump im1 (i 7))) "
+                    "(block im1 ((k i64)) (jump c1 y)) " (mk-chain-25 1 25 nil) "))\n"))
+         (s-h4 (cat "(air-module m (attrs target-independent) "
+                    "(func f ((h val) (n val (fix))) -> (val) (attrs (effects read write alloc move hp trap div noreturn) loop-opt) "
+                    "(block entry ((h val) (n val (fix))) (jump hdr h n)) "
+                    "(block ex () (ret ha)) "
+                    "(block hdr ((ha val) (cn val (fix))) (attrs loop-header) "
+                    "(= (z val) (h.const (i 0)) (facts fix)) (= (c b1) (h.fx.le cn z)) (br c ex body)) "
+                    "(block body () (= (o val) (h.const (i 1)) (facts fix)) "
+                    "(= (nh val) (call.rt (sym rt_b_u64_add) ha o)) "
+                    "(= (nn val) (h.fx.sub cn o)) (jump hdr nh nn))))\n")))
+    (write-file p-h2-in s-h2)
+    (write-file p-h3-in s-h3)
+    (write-file p-h4-in s-h4)
+    (run-ok (list "build/alien-compiler-selftest" "--call" "xa-air-u64-r2-airh-run"
+                  "--args" (cat "(\"fold\" \"" p-h2-in "\" \"" p-h2-out "\")")) "airh Sol H2 fold")
+    (let ((h2-txt (read-file p-h2-out))
+          (h2-bad (run-raw (list "build/alien-air-eval" "--file" p-h2-out "--call" "f" "--args" "(\"bad\")")))
+          (h2-ok (first-line (run-ok (list "build/alien-air-eval" "--file" p-h2-out "--call" "f" "--args" "(4611686018427387904)") "h2 ok"))))
+      (if (fx< (string-find h2-txt "(trap (sym type))" 0) 0)
+        (error "Sol H2 regression: 18-hop reverse chain dropped type trap") 0)
+      (if (fx= (nth 0 h2-bad) 0) (error "Sol H2 regression: string did not trap in air-eval") 0)
+      (assert-eq "Sol H2 2^62 control" h2-ok "4611686018427387904"))
+    (run-ok (list "build/alien-compiler-selftest" "--call" "xa-air-u64-r2-airh-run"
+                  "--args" (cat "(\"fold\" \"" p-h3-in "\" \"" p-h3-out "\")")) "airh Sol H3/M1 fold")
+    (let ((h3-txt (read-file p-h3-out))
+          (h3-ev (first-line (run-ok (list "build/alien-air-eval" "--file" p-h3-out "--call" "f" "--args" "(5 99 \"hi\")") "h3 eval"))))
+      (if (fx>= (string-find h3-txt "(trap (sym type))" 0) 0)
+        (error "Sol H3 control: proven fix guard did not fold") 0)
+      (assert-eq "Sol H3/M1 25-link eval" h3-ev "99"))
+    (run-ok (list "build/alien-compiler-selftest" "--call" "xa-air-u64-r2-airh-run"
+                  "--args" (cat "(\"peel\" \"" p-h4-in "\" \"" p-h4-peel "\")")) "airh Sol H4 peel")
+    (run-ok (list "build/alien-compiler-selftest" "--call" "xa-air-u64-r2-airh-run"
+                  "--args" (cat "(\"h2l\" \"" p-h4-in "\" \"" p-h4-l "\")")) "airh Sol H4 h2l")
+    (assert-eq "Sol H4 peel 2-trip"
+      (first-line (run-ok (list "build/alien-air-eval" "--file" p-h4-peel "--call" "f" "--args" "(9223372036854775808 2)") "h4 peel 2-trip"))
+      "9223372036854775810")
+    (assert-eq "Sol H4 h2l 0-trip"
+      (first-line (run-ok (list "build/alien-air-eval" "--file" p-h4-l "--call" "f" "--args" "(9223372036854775808 0)") "h4 0-trip"))
+      "9223372036854775808")
+    (assert-eq "Sol H4 h2l 1-trip"
+      (first-line (run-ok (list "build/alien-air-eval" "--file" p-h4-l "--call" "f" "--args" "(9223372036854775808 1)") "h4 1-trip"))
+      "9223372036854775809")
+    (assert-eq "Sol H4 h2l 2-trip"
+      (first-line (run-ok (list "build/alien-air-eval" "--file" p-h4-l "--call" "f" "--args" "(9223372036854775808 2)") "h4 2-trip"))
+      "9223372036854775810")
+    0))
+
+;; Node.js WASI runner snippet for executing compiled Wasm32 binaries.
+(def- node-wasi-js () -> str
+  (cat "const fs = require('fs');\n"
+       "const bytes = fs.readFileSync(process.argv[2]);\n"
+       "let mem; const dec = new TextDecoder(); let out = '';\n"
+       "const imports = { wasi_snapshot_preview1: {\n"
+       "  fd_write(fd, iovs, n, nw) { const dv = new DataView(mem.buffer); let t = 0;\n"
+       "    for (let i = 0; i < n; i++) { const p = dv.getUint32(iovs + i*8, true), l = dv.getUint32(iovs + i*8 + 4, true);\n"
+       "      out += dec.decode(new Uint8Array(mem.buffer, p, l)); t += l; }\n"
+       "    dv.setUint32(nw, t, true); return 0; },\n"
+       "  proc_exit(c) { process.stdout.write(out); process.exit(c); },\n"
+       "  args_sizes_get(c, b) { const dv = new DataView(mem.buffer); dv.setUint32(c, 0, true); dv.setUint32(b, 0, true); return 0; },\n"
+       "  args_get() { return 0; },\n"
+       "  clock_time_get(i, p, o) { new DataView(mem.buffer).setBigUint64(o, 0n, true); return 0; },\n"
+       "  random_get() { return 0; }, fd_read() { return 0; }, fd_close() { return 0; }, fd_seek() { return 0; },\n"
+       "  fd_prestat_get() { return 8; }, fd_prestat_dir_name() { return 8; }, path_open() { return 8; },\n"
+       "  environ_sizes_get(c, b) { const dv = new DataView(mem.buffer); dv.setUint32(c, 0, true); dv.setUint32(b, 0, true); return 0; },\n"
+       "  environ_get() { return 0; }\n"
+       "} };\n"
+       "WebAssembly.instantiate(bytes, imports).then(({instance}) => {\n"
+       "  mem = instance.exports.memory; instance.exports._start(); process.stdout.write(out);\n"
+       "});\n"))
+
+;; Zero-pad decimal string `s` to length `w` so CLI argv byte lengths match between low and high runs.
+(def- pad-num ((n i64) (w i64)) -> str
+  (let ((s (str n)))
+    (if (fx>= (len s) w) s (cat (pad-zeros (fx- w (len s)) "") s))))
+
+;; Build `k` ASCII `'0'` characters.
+(def- pad-zeros ((k i64) (acc str)) -> str
+  (if (fx<= k 0) acc (pad-zeros (fx- k 1) (cat "0" acc))))
+
+;; Verify one hot hash loop case `kind` has EXACT 0 B marginal loop allocation between lo and hi
+;; (explicitly subtracting 32 B * exit-BigInt-count from bits 30+ of `run-alloc-case`), exact 0 GCs on cases 0..8,
+;; and exact +0 extra GCs (`gc_hi == gc_lo`) on case 9 (which allocates a fixed 1 MiB input buffer before looping).
+(def- check-zero-alloc-case ((cmd-pfx (list str)) (tag str) (kind i64) (hi i64)) -> i64 !exec
+  (let* ((hi-n hi)
+         (lo-n 64)
+         (w (len (str hi-n)))
+         (lo-s (pad-num lo-n w))
+         (hi-s (pad-num hi-n w))
+         (r-lo (run-raw (append cmd-pfx (list "--call" "run-alloc-case" "--args" (cat "(" (str kind) " " lo-s ")") "--gc-stats"))))
+         (r-hi (run-raw (append cmd-pfx (list "--call" "run-alloc-case" "--args" (cat "(" (str kind) " " hi-s ")") "--gc-stats")))))
+    (if (or (not (fx= (nth 0 r-lo) 0)) (not (fx= (nth 0 r-hi) 0)))
+      (error (cat tag " kind=" (str kind) " exited nonzero"))
+      (let* ((ret-lo (parse-digits (first-line (nth 1 r-lo)) 0 (len (first-line (nth 1 r-lo))) 0 nil))
+             (ret-hi (parse-digits (first-line (nth 1 r-hi)) 0 (len (first-line (nth 1 r-hi))) 0 nil))
+             (eb-lo (fx* (fx/ ret-lo 1073741824) 32))
+             (eb-hi (fx* (fx/ ret-hi 1073741824) 32))
+             (txt-lo (cat (nth 1 r-lo) "\n" (nth 2 r-lo)))
+             (txt-hi (cat (nth 1 r-hi) "\n" (nth 2 r-hi)))
+             (gc-hi (parse-gc-field txt-hi "GC_COLLECTIONS"))
+             (gc-lo (parse-gc-field txt-lo "GC_COLLECTIONS"))
+             (al-lo (parse-gc-field txt-lo "ALLOC_BYTES"))
+             (al-hi (parse-gc-field txt-hi "ALLOC_BYTES"))
+             (loop-lo (fx- al-lo eb-lo))
+             (loop-hi (fx- al-hi eb-hi))
+             (delta (fx- loop-hi loop-lo)))
+        (cond
+          ((or (fx< gc-hi 0) (fx< gc-lo 0) (fx< al-lo 0) (fx< al-hi 0) (fx< ret-lo 0) (fx< ret-hi 0))
+           (error (cat tag " kind=" (str kind) ": missing --gc-stats or return fields")))
+          ((or (not (fx= gc-hi gc-lo)) (and (not (fx= kind 9)) (not (fx= gc-hi 0))) (not (fx= delta 0)))
+           (error (cat tag " kind=" (str kind) " allocated in hot loop: GC(lo)=" (str gc-lo) " GC(hi)=" (str gc-hi)
+                       " loop-alloc(" (str lo-n) ")=" (str loop-lo) " loop-alloc(" (str hi-n) ")=" (str loop-hi)
+                       " delta=" (str delta) " B (expected exact 0 B)")))
+          (t 0))))))
+
+;; Run exact-zero-alloc verification across all 10 hot hash kernels (`0..9`) at `hi` iterations.
+(def- check-zero-alloc-all ((cmd-pfx (list str)) (tag str) (kind i64) (hi i64)) -> i64 !exec
+  (if (fx>= kind 10)
+    0
+    (progn
+      (check-zero-alloc-case cmd-pfx tag kind hi)
+      (check-zero-alloc-all cmd-pfx tag (fx+ kind 1) hi))))
+
+;; Verify AIR-L structural invariants (raw-mv i64 ABI on sip-round & fnv1a-str-priv, no rt_b_slice_ref in fnv1a-slice).
+(def- check-airl-pins ((airl-path str)) -> i64 !fs-ro
+  (let* ((ir (read-file airl-path))
+         (f-sip (ir-func-body ir "sip-round"))
+         (f-fnv (ir-func-body ir "fnv1a-str-priv"))
+         (f-slc (ir-func-body ir "fnv1a-slice"))
+         (f-sm (ir-func-body ir "splitmix64-loop")))
+    (cond
+      ((fx< (string-find f-sip "-> (i64)" 0) 0) (error "AIR-L pin: sip-round must return raw i64"))
+      ((fx< (string-find f-sip "raw-mv" 0) 0) (error "AIR-L pin: sip-round must carry raw-mv"))
+      ((fx>= (string-find f-sip "rt_w1d_u64_to_val" 0) 0) (error "AIR-L pin: sip-round must not box"))
+      ((fx>= (string-find f-sip "rt_w1d_val_to_low_u64" 0) 0) (error "AIR-L pin: sip-round must not unbox"))
+      ((fx< (string-find f-fnv "-> (i64)" 0) 0) (error "AIR-L pin: fnv1a-str-priv must return raw i64"))
+      ((fx>= (string-find f-fnv "rt_w1d_u64_to_val" 0) 0) (error "AIR-L pin: fnv1a-str-priv must not box"))
+      ((fx>= (string-find f-slc "rt_b_slice_ref" 0) 0) (error "AIR-L pin: fnv1a-slice must inline slice-ref"))
+      ((fx>= (string-find f-sm "orfx_" 0) 0) (error "AIR-L pin: splitmix64-loop must fold redundant int guard"))
+      (t 0))))
+
+;; Run all Round-1 source-level regression pins (C1, C2, C3/Opus C2/H1, Sol H1, C4/Opus H2, RCC KD untag) across targets.
+(def- run-r1-regress ((td str) (p-wasi str) (qemu str) (node str)) -> i64 (!fs !fs-ro !exec)
+  (let* ((p-reg (cat td "/r1_regress.aln"))
+         (p-reg-w (cat td "/r1_regress_w.aln"))
+         (p-airl (cat td "/r1_regress.airl"))
+         (b-o1 (cat td "/r1_reg_o1"))
+         (b-o2 (cat td "/r1_reg_o2"))
+         (b-a64 (cat td "/r1_reg_a64"))
+         (b-w (cat td "/r1_reg.wasm")))
+    (write-file p-reg (src-r1-regress-b t nil))
+    (write-file p-reg-w (src-r1-regress-b nil t))
+    (run-ok (list "build/alien" "--file" p-reg "-O1" "--caps" "none" "--verify-ir" "--bin" b-o1) "r1 reg x64 -O1")
+    (run-ok (list "build/alien" "--file" p-reg "-O2" "--caps" "none" "--verify-ir" "--bin" b-o2) "r1 reg x64 -O2")
+    (run-ok (list "build/alien" "--file" p-reg "-O2" "--caps" "none" "--emit-air-l" "--out" p-airl) "r1 reg AIR-L")
+    (run-ok (list "build/alien-ir-verify" "--strict-unpriv" "--file" p-reg) "r1 reg irv x64")
+    (run-ok (list "build/alien" "--file" p-reg "-O2" "--caps" "none" "--target" "aarch64-linux" "--verify-ir" "--bin" b-a64) "r1 reg a64 -O2")
+    (run-ok (list "build/alien-ir-verify" "--strict-unpriv" "--target" "aarch64-linux" "--file" p-reg) "r1 reg irv a64")
+    (run-ok (list "build/alien" "--file" p-reg-w "-O2" "--target" "wasm32-wasi" "--out-obj" b-w) "r1 reg wasm32 -O2")
+    (let* ((ref (first-line (run-ok (list "build/alien-eval" "--eval-file" p-reg "--call" "main") "r1 reg eval")))
+           (ref-w (first-line (run-ok (list "build/alien-eval" "--eval-file" p-reg-w "--call" "main") "r1 reg wasm eval")))
+           (o1 (first-line (run-ok (list b-o1 "--call" "main") "r1 reg run x64 -O1")))
+           (o2 (first-line (run-ok (list b-o2 "--call" "main") "r1 reg run x64 -O2")))
+           (ae (first-line (run-ok (list "build/alien-air-eval" "--file" p-airl "--call" "main") "r1 reg air-eval"))))
+      (assert-eq "r1 reg x64 -O1" o1 ref)
+      (assert-eq "r1 reg x64 -O2" o2 ref)
+      (assert-eq "r1 reg air-eval" ae ref)
+      (if (not (equal qemu ""))
+        (assert-eq "r1 reg a64 -O2" (first-line (run-ok (list qemu b-a64 "--call" "main") "r1 reg run a64")) ref)
+        0)
+      (if (not (equal node ""))
+        (assert-eq "r1 reg wasm32 -O2" (first-line (run-ok (list node p-wasi b-w) "r1 reg run wasm32")) ref-w)
+        0)
+      0)))
+
+;; Opus R2 C1 fixture: W13-C certified twin (`__air_u_rows2`) + u64 accumulator across h=6, 21, 8, 2^60, 2^63.
+(def- src-r2-c1 ((print-p bool)) -> str
+  (cat "(def- rows2 ((rowptr i64-vec) (y f64-vec) (i i64) (h int)) -> int\n"
+       "  (if (fx>= i (len y)) h\n"
+       "    (rows2 rowptr y (fx+ i 1) (u64* (u64-xor h (i64-vec-ref rowptr (fx+ i 1))) 1099511628211))))\n"
+       "(def- caller2 ((rowptr i64-vec) (y f64-vec) (h int)) -> int\n"
+       "  (if (= (len rowptr) (+ (len y) 1)) (u64+ (rows2 rowptr y 0 h) 1) (u64+ h 2)))\n"
+       "(def main ()" (if print-p " !io" "") "\n"
+       "  (let ((r (i64-vec-from-list '(0 0 0 0)))\n"
+       "        (y (f64-vec-from-list '(1.5 2.0 0.5))))\n"
+       "    (let ((res (list (caller2 r y (u64* 8 1)) (caller2 r y 16) (caller2 r y 800)\n"
+       "                     (caller2 r y 0) (caller2 r y 1152921504606846976)\n"
+       "                     (caller2 r y 9223372036854775808)\n"
+       "                     (caller2 r y 6) (caller2 r y 21) (caller2 r y 1) (caller2 r y 7))))\n"
+       (if print-p "      (print res))))\n" "      res)))\n")))
+
+;; Neon R2 H1 fixture: literal vector constant-folded branch producing pinned `h.refine` after non-empty predecessor.
+(def- src-r2-h1 () -> str
+  (cat "(def f-litvec3 ((n i64) (x int) (z any) (k any)) -> int\n"
+       "  (if (fx<= n 0) x\n"
+       "    (let* ((v '#(1 2 3))\n"
+       "           (m (if (vecp v) (vec-ref v (if (fixnump k) k 0)) 0))\n"
+       "           (nx (if (vecp v) (u64+ x (if (fixnump m) m 0)) z)))\n"
+       "      (f-litvec3 (fx- n 1) nx z k))))\n"
+       "(def main () (f-litvec3 3 5 \"nope\" 1))\n"))
+
+;; Run Round-2 source-level regressions: Opus R2 C1 (`w13c_spmv` + u64 across x64 --bin/--link-exe, a64, wasm32)
+;; and Neon R2 H1 (`f-litvec3` at -O1/-O2 --emit-air-l and native -O2).
+(def- run-r2-regress ((td str) (p-wasi str) (qemu str) (node str)) -> i64 (!fs !fs-ro !exec)
+  (let* ((p-c1 (cat td "/r2_c1.aln")) (p-c1-w (cat td "/r2_c1_w.aln"))
+         (p-c1-airl (cat td "/r2_c1.airl"))
+         (b-c1-bin (cat td "/r2_c1_bin")) (b-c1-exe (cat td "/r2_c1_exe"))
+         (b-c1-a64 (cat td "/r2_c1_a64")) (b-c1-w (cat td "/r2_c1.wasm"))
+         (p-h1 (cat td "/r2_h1.aln")) (p-h1-o1 (cat td "/r2_h1_o1.airl"))
+         (p-h1-o2 (cat td "/r2_h1_o2.airl")) (b-h1-o2 (cat td "/r2_h1_o2")))
+    (write-file p-c1 (src-r2-c1 nil))
+    (write-file p-c1-w (src-r2-c1 t))
+    (write-file p-h1 (src-r2-h1))
+    (run-ok (list "build/alien" "--file" p-c1 "-O2" "--caps" "none" "--emit-air-l" "--out" p-c1-airl) "r2 c1 AIR-L")
+    (if (fx< (string-find (read-file p-c1-airl) "__air_u_rows2" 0) 0)
+      (error "Opus R2 C1 pin: W13-C twin __air_u_rows2 was not certified") 0)
+    (run-ok (list "build/alien" "--file" p-c1 "-O2" "--caps" "none" "--verify-ir" "--bin" b-c1-bin) "r2 c1 x64 --bin")
+    (run-ok (list "build/alien" "--file" p-c1-w "-O2" "--verify-ir" "--link-exe" b-c1-exe) "r2 c1 x64 --link-exe")
+    (run-ok (list "build/alien" "--file" p-c1 "-O2" "--caps" "none" "--target" "aarch64-linux" "--verify-ir" "--bin" b-c1-a64) "r2 c1 a64 -O2")
+    (run-ok (list "build/alien" "--file" p-c1-w "-O2" "--target" "wasm32-wasi" "--out-obj" b-c1-w) "r2 c1 wasm32 -O2")
+    (run-ok (list "build/alien-ir-verify" "--strict-unpriv" "--file" p-c1) "r2 c1 irv x64")
+    (run-ok (list "build/alien-ir-verify" "--strict-unpriv" "--target" "aarch64-linux" "--file" p-c1) "r2 c1 irv a64")
+    (let* ((ref (first-line (run-ok (list "build/alien-eval" "--eval-file" p-c1 "--call" "main") "r2 c1 eval")))
+           (o-bin (first-line (run-ok (list b-c1-bin "--call" "main") "r2 c1 run x64 --bin")))
+           (o-exe (first-line (run-ok (list b-c1-exe) "r2 c1 run x64 --link-exe")))
+           (o-air (first-line (run-ok (list "build/alien-air-eval" "--file" p-c1-airl "--call" "main") "r2 c1 air-eval"))))
+      (assert-eq "r2 c1 x64 --bin" o-bin ref)
+      (assert-eq "r2 c1 x64 --link-exe" o-exe ref)
+      (assert-eq "r2 c1 air-eval" o-air ref)
+      (if (not (equal qemu ""))
+        (assert-eq "r2 c1 a64 -O2" (first-line (run-ok (list qemu b-c1-a64 "--call" "main") "r2 c1 run a64")) ref)
+        0)
+      (if (not (equal node ""))
+        (assert-eq "r2 c1 wasm32 -O2" (first-line (run-ok (list node p-wasi b-c1-w) "r2 c1 run wasm32")) ref)
+        0))
+    (run-ok (list "build/alien" "--file" p-h1 "-O1" "--caps" "none" "--emit-air-l" "--out" p-h1-o1) "r2 h1 -O1 AIR-L")
+    (run-ok (list "build/alien" "--file" p-h1 "-O2" "--caps" "none" "--emit-air-l" "--out" p-h1-o2) "r2 h1 -O2 AIR-L")
+    (run-ok (list "build/alien" "--file" p-h1 "-O2" "--caps" "none" "--verify-ir" "--bin" b-h1-o2) "r2 h1 x64 -O2")
+    (assert-eq "r2 h1 f-litvec3"
+      (first-line (run-ok (list b-h1-o2 "--call" "main") "r2 h1 run"))
+      (first-line (run-ok (list "build/alien-eval" "--eval-file" p-h1 "--call" "main") "r2 h1 eval")))
+    0))
+
+;; Direct AIR-H unit regressions for Round-2 H1 (pinned h.refine via fold & H2L across empty intermediate block)
+;; and Round-2 M1 (imm-fact peer substitution verified via alien-air-eval --check-facts).
+(def- run-airh-r2-units ((td str)) -> i64 (!fs !fs-ro !exec)
+  (let* ((p-h1-in (cat td "/r2_h1.in.airh")) (p-h1-fold (cat td "/r2_h1.fold.airh")) (p-h1-h2l (cat td "/r2_h1.h2l.airl"))
+         (p-m1-in (cat td "/r2_m1.in.airh")) (p-m1-fold (cat td "/r2_m1.fold.airh"))
+         (s-h1 (cat "(air-module m (attrs target-independent) "
+                    "(func f ((x val (fix)) (p val)) -> (val) (attrs (effects read write alloc move hp trap div noreturn) loop-opt) "
+                    "(block entry ((x val (fix)) (p val)) (= (kf b1) (h.is (kind fix) x)) (br kf bf bn)) "
+                    "(block bf () (= (rf val) (h.refine x (fact fix))) (jump bok rf)) "
+                    "(block bn () (= (kb b1) (h.is (kind bigint) x)) (br kb bb btr)) "
+                    "(block bb () (= (rb val) (h.refine x (fact (kind bigint)))) (jump bok rb)) "
+                    "(block btr () (trap (sym type))) "
+                    "(block bok ((o val)) (= (kp b1) (h.is (kind pair) p)) (br kp count bad)) "
+                    "(block bad () (trap (sym type))) "
+                    "(block count () (= (z val) (h.const (i 0)) (facts fix)) (jump mid z)) "
+                    "(block mid ((u val)) (jump next u)) "
+                    "(block next ((w val)) (= (pr val) (h.refine p (fact (kind pair)))) (= (r val) (h.cons pr o)) (ret r))))\n"))
+         (s-m1 (cat "(air-module m (attrs target-independent) "
+                    "(func f ((x val (fix)) (y val) (s val ((kind string)))) -> (val) (attrs (effects read write alloc move hp trap div noreturn) loop-opt) "
+                    "(block entry ((x val (fix)) (y val) (s val ((kind string)))) (= (kf b1) (h.is (kind fix) x)) (br kf bf bn)) "
+                    "(block bf () (= (rf val) (h.refine x (fact fix))) (jump bok rf)) "
+                    "(block bn () (= (kb b1) (h.is (kind bigint) x)) (br kb bb btr)) "
+                    "(block bb () (= (rb val) (h.refine x (fact (kind bigint)))) (jump bok rb)) "
+                    "(block btr () (trap (sym type))) "
+                    "(block bok ((o val)) (= (ln val) (h.str.len s) (facts fix (len-of s))) (jump m1 s ln)) "
+                    "(block m1 ((ms val) (ml val)) (= (ln2 val) (h.str.len ms) (facts fix (len-of ms))) (jump m2 ml)) "
+                    "(block m2 ((mm val)) (= (ln3 val) (h.refine mm (fact (len-of ms)))) (ret y))))\n")))
+    (write-file p-h1-in s-h1)
+    (write-file p-m1-in s-m1)
+    (run-ok (list "build/alien-compiler-selftest" "--call" "xa-air-u64-r2-airh-run"
+                  "--args" (cat "(\"fold\" \"" p-h1-in "\" \"" p-h1-fold "\")")) "airh R2 H1 fold")
+    (run-ok (list "build/alien-compiler-selftest" "--call" "xa-air-u64-r2-airh-run"
+                  "--args" (cat "(\"h2l\" \"" p-h1-in "\" \"" p-h1-h2l "\")")) "airh R2 H1 h2l")
+    (assert-eq "R2 H1 fold --check-facts"
+      (first-line (run-ok (list "build/alien-air-eval" "--check-facts" "--file" p-h1-fold "--call" "f" "--args" "(5 (1 2))") "r2 h1 fold eval"))
+      "((1 2) . 5)")
+    (assert-eq "R2 H1 h2l eval"
+      (first-line (run-ok (list "build/alien-air-eval" "--file" p-h1-h2l "--call" "f" "--args" "(5 (1 2))") "r2 h1 h2l eval"))
+      "((1 2) . 5)")
+    (run-ok (list "build/alien-compiler-selftest" "--call" "xa-air-u64-r2-airh-run"
+                  "--args" (cat "(\"fold\" \"" p-m1-in "\" \"" p-m1-fold "\")")) "airh R2 M1 fold")
+    (let ((m1-txt (read-file p-m1-fold)))
+      (if (or (fx< (string-find m1-txt "(fact (len-of s))" 0) 0)
+              (fx>= (string-find m1-txt "(fact (len-of ms))" 0) 0))
+        (error "R2 M1 regression: imm-fact (len-of ms) was not rewritten to (len-of s)") 0))
+    (assert-eq "R2 M1 fold --check-facts"
+      (first-line (run-ok (list "build/alien-air-eval" "--check-facts" "--file" p-m1-fold "--call" "f" "--args" "(5 99 \"hi\")") "r2 m1 eval"))
+      "99")
+    0))
+
+;; Build `S` successive final-region blocks `e0..e{S-1}` boxing candidate `x` via `h.cons` (or only in `e{S-1}` when `single-p`).
+(def- mk-m1-exit-blks ((k i64) (s i64) (single-p bool) (acc (list str))) -> str
+  (if (fx>= k s)
+    (bytes-concat (reverse acc))
+    (let* ((ks (str k))
+           (box-p (or (not single-p) (fx= k (fx- s 1))))
+           (body (if box-p (cat "(= (p" ks " val) (h.cons x acc" ks ")) ") ""))
+           (res (if box-p (cat "p" ks) (cat "acc" ks)))
+           (term (if (fx< k (fx- s 1)) (cat "(jump e" (str (fx+ k 1)) " " res ")") (cat "(ret " res ")"))))
+      (mk-m1-exit-blks (fx+ k 1) s single-p (cons (cat "(block e" ks " ((acc" ks " val)) " body term ") ") acc)))))
+
+;; Build a valid AIR-H function with 1 promoted `u64` loop param `x` exiting into `s` final-region blocks.
+(def- mk-m1-exit-airh ((s i64) (single-p bool)) -> str
+  (cat "(air-module m1_scale (attrs target-independent) "
+       "(func f ((n val (fix))) -> (val) (attrs (effects read write alloc move hp trap div noreturn) loop-opt) "
+       "(block entry ((n val (fix))) "
+       "(= (v1 val) (h.const (i 1)) (facts fix)) (= (v2 val) (h.const (i 2)) (facts fix)) "
+       "(= (v0 val) (h.const (i 0)) (facts fix)) (= (x0 val) (call.rt (sym rt_b_u64_add) v1 v2)) (jump hdr x0 v0)) "
+       "(block hdr ((x val) (i val (fix))) (attrs loop-header) (= (done b1) (h.fx.ge i n)) (br done ex body)) "
+       "(block body () (= (nx val) (call.rt (sym rt_b_u64_add) x v1)) (= (ni val) (h.fx.add i v1)) (jump hdr nx ni)) "
+       "(block ex () (jump e0 v0)) "
+       (mk-m1-exit-blks 0 s single-p nil) "))\n"))
+
+;; Find index immediately after the last newline before `pos` in `s` (or 0 if none).
+(def- line-start-before ((s str) (pos i64)) -> i64
+  (cond
+    ((fx<= pos 0) 0)
+    ((fx= (byte s (fx- pos 1)) 10) pos)
+    (t (line-start-before s (fx- pos 1)))))
+
+;; Parse the `instructions:u` counter from `perf stat -e instructions:u -x,` stderr, or -1 if unavailable.
+(def- parse-perf-insns ((err str)) -> i64
+  (let ((p (string-find err ",instructions" 0)))
+    (if (fx< p 0)
+      -1
+      (parse-digits err (line-start-before err p) p 0 nil))))
+
+;; Measure `instructions:u` via `perf stat` for `argv`, returning -1 when `perf` / PMU counters are unavailable.
+(def- measure-perf-insns ((perf str) (argv (list str))) -> i64 !exec
+  (if (equal perf "")
+    -1
+    (let ((r (run-raw (append (list perf "stat" "-e" "instructions:u" "-x," "--") argv))))
+      (if (fx= (nth 0 r) 0) (parse-perf-insns (nth 2 r)) -1))))
+
+;; Build deterministic ASCII bytes of length `n` using a linear-time `strbuf`.
+(def- mk-slice-bytes ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (mk-slice-bytes (fx+ i 1) n (strbuf-push-byte! sb (fx+ 65 (fxmod (fx+ (fx* i 37) 13) 26))))))
+
+;; Measure GC `ALLOC_BYTES` of `argv` using `env ALIEN_GC_STATS=1`, returning -1 if `env` is unavailable.
+(def- measure-alloc-bytes ((env-bin str) (argv (list str))) -> i64 !exec
+  (if (equal env-bin "")
+    -1
+    (let ((r (run-raw (append (list env-bin "ALIEN_GC_STATS=1") argv))))
+      (if (fx= (nth 0 r) 0) (parse-gc-field (cat (nth 1 r) "\n" (nth 2 r)) "ALLOC_BYTES") -1))))
+
+;; Measure peak RSS in KiB of `argv` via `/usr/bin/time -f RSS_KB=%M`, returning -1 if unavailable.
+(def- measure-rss-kb ((argv (list str))) -> i64 (!fs-ro !exec)
+  (if (not (sh/exec-p "/usr/bin/time"))
+    -1
+    (let ((r (run-raw (append (list "/usr/bin/time" "-f" "RSS_KB=%M") argv))))
+      (if (fx= (nth 0 r) 0) (parse-gc-field (nth 2 r) "RSS_KB") -1))))
+
+;; Compile `src-path` `reps` times with `build-argv-fn` into `out-prefix` and assert byte-identical outputs.
+(def- check-determ-loop ((i i64) (reps i64) (ref-bytes str) (out-p str) (argv (list str)) (label str)) -> i64 (!fs !fs-ro !exec)
+  (if (fx>= i reps)
+    0
+    (progn
+      (run-ok argv (cat label " run " (str i)))
+      (let ((cur (read-file out-p)))
+        (if (and (fx> i 0) (not (equal cur ref-bytes)))
+          (error (cat "R5 H1 determinism regression: " label " run " (str i) " bytes differed"))
+          (check-determ-loop (fx+ i 1) reps (if (fx= i 0) cur ref-bytes) out-p argv label))))))
+
+;; Round-5 Opus R4 H1 determinism regression: multi-candidate exit-boxing program + `bench/u64/u64_bench.aln`
+;; must produce 100% byte-identical outputs across repeated compilations on x64, a64, and wasm32.
+(def- run-r5-determ-units ((td str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((p-src (cat td "/r5_determ.aln"))
+         (o-x64 (cat td "/r5_det_x64")) (o-a64 (cat td "/r5_det_a64")) (o-w (cat td "/r5_det.wasm"))
+         (b-x64 (cat td "/r5_bench_x64")) (b-a64 (cat td "/r5_bench_a64")) (b-w (cat td "/r5_bench.wasm"))
+         (src (cat "(def- mix3 ((n i64) (h1 int) (h2 int) (h3 int)) -> (list int)\n"
+                   "  (if (fx<= n 0) (list h1 h2 h3)\n"
+                   "    (mix3 (fx- n 1) (u64* (u64-xor h1 n) 1099511628211)\n"
+                   "          (u64-rotl (u64+ h2 h1) 17) (u64* (u64-xor h3 h2) 13787848793156543929))))\n"
+                   "(def main () !io (print (mix3 16 14695981039346656037 11400714819323198485 18397679294719823053)) 0)\n")))
+    (write-file p-src src)
+    (check-determ-loop 0 5 "" o-x64 (list "build/alien" "--file" p-src "-O2" "--bin" o-x64) "r5 determ mix3 x64")
+    (check-determ-loop 0 5 "" o-a64 (list "build/alien" "--file" p-src "-O2" "--target" "aarch64-linux" "--bin" o-a64) "r5 determ mix3 a64")
+    (check-determ-loop 0 5 "" o-w (list "build/alien" "--file" p-src "-O2" "--target" "wasm32-wasi" "--out-obj" o-w) "r5 determ mix3 wasm32")
+    (if (sh/file-p "bench/u64/u64_bench.aln")
+      (progn
+        (check-determ-loop 0 3 "" b-x64 (list "build/alien" "--file" "bench/u64/u64_bench.aln" "-O2" "--bin" b-x64) "r5 determ u64_bench x64")
+        (check-determ-loop 0 3 "" b-a64 (list "build/alien" "--file" "bench/u64/u64_bench.aln" "-O2" "--target" "aarch64-linux" "--bin" b-a64) "r5 determ u64_bench a64")
+        (check-determ-loop 0 3 "" b-w (list "build/alien" "--file" "bench/u64/u64_bench.aln" "-O2" "--target" "wasm32-wasi" "--out-obj" b-w) "r5 determ u64_bench wasm32"))
+      0)
+    (print "  [R5 H1] deterministic multi-candidate exit codegen: x64/a64/wasm32 100% byte-identical")
+    0))
+
+;; Build `k` comma/space-separated fragments for the 61-accumulator `f64` and `u64` loops.
+(def- mk-wide-parts ((i i64) (k i64) (mode i64) (acc (list str))) -> str
+  (if (fx>= i k)
+    (bytes-concat (reverse acc))
+    (let* ((is (str i))
+           (s (case mode
+                (0 (cat " (a" is " f64)"))
+                (1 (cat " " (str (fx+ i 1)) ".0"))
+                (2 (cat " (f64+ a" is " 0.25)"))
+                (3 (cat " a" is))
+                (4 (cat " (a" is " int)"))
+                (5 (cat " " (str (+ 14695981039346656037 (fx* i 17)))))
+                (else (cat " (u64-or (u64* (u64-xor a" is " (fx+ n " (str (fx+ i 1)) ")) " (str (+ 1099511628211 (fx* i 2))) ") 9223372036854775808)")))))
+      (mk-wide-parts (fx+ i 1) k mode (cons s acc)))))
+
+;; Fold `(u64-xor a1 .. a{k-1})` for the single-exit-boxed 61-accumulator `u64` test.
+(def- mk-wide-xor-tail ((i i64) (k i64) (cur str)) -> str
+  (if (fx>= i k)
+    cur
+    (mk-wide-xor-tail (fx+ i 1) k (cat "(u64-xor " cur " a" (str i) ")"))))
+
+;; Assert a wide-accumulator loop binary allocates exact `0 B` marginally between `n=1000` and `n=101000`.
+(def- check-wide-zero-alloc ((bin str) (label str)) -> i64 !exec
+  (let* ((r1 (run-raw (list bin "--gc-stats" "--call" "run" "--int-arg" "1000")))
+         (r2 (run-raw (list bin "--gc-stats" "--call" "run" "--int-arg" "101000")))
+         (a1 (if (fx= (nth 0 r1) 0) (parse-gc-field (cat (nth 1 r1) "\n" (nth 2 r1)) "ALLOC_BYTES") -1))
+         (a2 (if (fx= (nth 0 r2) 0) (parse-gc-field (cat (nth 1 r2) "\n" (nth 2 r2)) "ALLOC_BYTES") -1)))
+    (if (or (fx< a1 0) (fx< a2 0) (not (fx= a1 a2)))
+      (error (cat "R5 M1 wide zero-alloc regression (" label "): n=1000 ALLOC=" (str a1) " -> n=101000 ALLOC=" (str a2)))
+      0)))
+
+;; Round-5 Opus R4 M1 regression: 61-accumulator `f64` and `u64` loops (both all-61 exit-boxed and 1-exit-boxed)
+;; must allocate exact `0 B/iter` and match `alien-eval` bit-for-bit.
+(def- run-r5-wide61-units ((td str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((pf (cat td "/r5_f64_61.aln")) (bf (cat td "/r5_f64_61"))
+         (pu (cat td "/r5_u64_61.aln")) (bu (cat td "/r5_u64_61"))
+         (p1 (cat td "/r5_u64_61_1ex.aln")) (b1 (cat td "/r5_u64_61_1ex"))
+         (sf (cat "(def- loop-f ((n i64)" (mk-wide-parts 0 61 0 nil) ") -> (list f64)\n"
+                  "  (if (fx<= n 0) (list" (mk-wide-parts 0 61 3 nil) ") (loop-f (fx- n 1)" (mk-wide-parts 0 61 2 nil) ")))\n"
+                  "(def run ((n i64)) -> i64 (len (loop-f n" (mk-wide-parts 0 61 1 nil) ")))\n"
+                  "(def main () (let ((xs (loop-f 5" (mk-wide-parts 0 61 1 nil) "))) (list (car xs) (nth 60 xs))))\n"))
+         (su (cat "(def- loop-u ((n i64)" (mk-wide-parts 0 61 4 nil) ") -> (list int)\n"
+                  "  (if (fx<= n 0) (list" (mk-wide-parts 0 61 3 nil) ") (loop-u (fx- n 1)" (mk-wide-parts 0 61 6 nil) ")))\n"
+                  "(def run ((n i64)) -> i64 (len (loop-u n" (mk-wide-parts 0 61 5 nil) ")))\n"
+                  "(def main () (let ((xs (loop-u 5" (mk-wide-parts 0 61 5 nil) "))) (list (car xs) (nth 60 xs))))\n"))
+         (s1 (cat "(def- loop-u1 ((n i64)" (mk-wide-parts 0 61 4 nil) ") -> (list int)\n"
+                  "  (if (fx<= n 0) (list a0 " (mk-wide-xor-tail 2 61 "a1") ") (loop-u1 (fx- n 1)" (mk-wide-parts 0 61 6 nil) ")))\n"
+                  "(def run ((n i64)) -> i64 (len (loop-u1 n" (mk-wide-parts 0 61 5 nil) ")))\n"
+                  "(def main () (loop-u1 5" (mk-wide-parts 0 61 5 nil) "))\n")))
+    (write-file pf sf) (write-file pu su) (write-file p1 s1)
+    (run-ok (list "build/alien" "--file" pf "-O2" "--verify-ir" "--bin" bf) "build r5 f64 61")
+    (run-ok (list "build/alien" "--file" pu "-O2" "--verify-ir" "--bin" bu) "build r5 u64 61")
+    (run-ok (list "build/alien" "--file" p1 "-O2" "--verify-ir" "--bin" b1) "build r5 u64 61 1ex")
+    (check-wide-zero-alloc bf "f64 K=61")
+    (check-wide-zero-alloc bu "u64 K=61")
+    (check-wide-zero-alloc b1 "u64 K=61 1-exit")
+    (assert-eq "r5 f64 K=61 parity"
+      (first-line (run-ok (list bf "--call" "main") "run r5 f64 61"))
+      (first-line (run-ok (list "build/alien-eval" "--eval-file" pf "--call" "main") "eval r5 f64 61")))
+    (assert-eq "r5 u64 K=61 parity"
+      (first-line (run-ok (list bu "--call" "main") "run r5 u64 61"))
+      (first-line (run-ok (list "build/alien-eval" "--eval-file" pu "--call" "main") "eval r5 u64 61")))
+    (assert-eq "r5 u64 K=61 1ex parity"
+      (first-line (run-ok (list b1 "--call" "main") "run r5 u64 61 1ex"))
+      (first-line (run-ok (list "build/alien-eval" "--eval-file" p1 "--call" "main") "eval r5 u64 61 1ex")))
+    (print "  [R5 M1] 61-accumulator loops: f64 K=61 (0 B/iter), u64 K=61 (0 B/iter), u64 K=61 1-exit (0 B/iter)")
+    0))
+
+;; Round-6 Sol R5 M1 regression: verified AIR-L backing-field (`+3`), offset (`+11`), and len (`+19`) loads on
+;; full, partial (`[1,4)`, `[0,3)`, `[2,5)`, `[4,6)`, empty `[3,3)`), and nested (`[1,3)` of `[1,5)`) slices must
+;; match production x86-64 codegen of the EXACT SAME strict-unpriv-verified AIR-L bit-for-bit.
+(def- run-r5-slice-view-units ((td str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((p-air (cat td "/r6_sl_backing.airl"))
+         (p-bin (cat td "/r6_sl_backing_x64"))
+         (inspect-tail (cat "      (= (bk val) (l.load (type val) sl (i 3)))\n"
+                            "      (= (of i64) (l.load (type i64) sl (i 11))) (= (of3 i64) (l.shl of (i 3))) (= (ofv val) (l.fix.word of3))\n"
+                            "      (= (ln i64) (l.load (type i64) sl (i 19))) (= (ln3 i64) (l.shl ln (i 3))) (= (lnv val) (l.fix.word ln3))\n"
+                            "      (= (n1 val) (call.rt (sym rt_b_string_length) bk)) (= (n2 val) (call.rt (sym rt_b_len) bk))\n"
+                            "      (= (b0 val) (call.rt (sym rt_b_char_code_at) bk z))\n"
+                            "      (= (up val) (call.rt (sym rt_b_bytes_ascii_upcase) bk)) (= (eq1 val) (call.rt (sym rt_b_equal) bk s))\n"
+                            "      (= (bs val) (call.rt (sym rt_b_slice_to_string) sl))\n"
+                            "      (= (p0 val) (call.rt (sym rt_b_cons) bs nl)) (= (p1 val) (call.rt (sym rt_b_cons) lnv p0))\n"
+                            "      (= (p2 val) (call.rt (sym rt_b_cons) ofv p1)) (= (p3 val) (call.rt (sym rt_b_cons) eq1 p2))\n"
+                            "      (= (p4 val) (call.rt (sym rt_b_cons) up p3)) (= (p5 val) (call.rt (sym rt_b_cons) b0 p4))\n"
+                            "      (= (p6 val) (call.rt (sym rt_b_cons) n2 p5)) (= (p7 val) (call.rt (sym rt_b_cons) n1 p6))\n"
+                            "      (= (p8 val) (call.rt (sym rt_b_cons) bk p7)) (ret p8)))\n"))
+         (air (cat "(air-module r6_sl_backing (attrs target-independent)\n"
+                   "  (func probe ((s val ((kind string))) (i0 val (fix)) (j0 val (fix))) -> (val) (attrs (effects read write alloc move hp trap div noreturn))\n"
+                   "    (block entry ((s val ((kind string))) (i0 val (fix)) (j0 val (fix)))\n"
+                   "      (= (nl val) (h.const nil)) (= (z val) (h.const (i 0)) (facts fix))\n"
+                   "      (= (sl val) (call.rt (sym rt_b_slice) s i0 j0))\n"
+                   inspect-tail
+                   "  (func probe-nested ((s val ((kind string))) (i0 val (fix)) (j0 val (fix)) (i1 val (fix)) (j1 val (fix))) -> (val) (attrs (effects read write alloc move hp trap div noreturn))\n"
+                   "    (block entry ((s val ((kind string))) (i0 val (fix)) (j0 val (fix)) (i1 val (fix)) (j1 val (fix)))\n"
+                   "      (= (nl val) (h.const nil)) (= (z val) (h.const (i 0)) (facts fix))\n"
+                   "      (= (sl0 val) (call.rt (sym rt_b_slice) s i0 j0))\n"
+                   "      (= (sl val) (call.rt (sym rt_b_slice) sl0 i1 j1))\n"
+                   inspect-tail
+                   "  (func probe-vm ((s val ((kind string))) (i0 val (fix)) (j0 val (fix))) -> (val) (attrs (effects read write alloc move hp trap div noreturn))\n"
+                   "    (block entry ((s val ((kind string))) (i0 val (fix)) (j0 val (fix)))\n"
+                   "      (= (nl val) (h.const nil)) (= (z val) (h.const (i 0)) (facts fix)) (= (c1 val) (h.const (i 1)) (facts fix)) (= (c2 val) (h.const (i 2)) (facts fix))\n"
+                   "      (= (sl0 val) (call.rt (sym rt_b_slice) s i0 j0))\n"
+                   "      (= (vm val) (call.rt (sym rt_b_vec_make) c2 sl0)) (= (sl val) (call.rt (sym rt_b_vec_ref) vm c1))\n"
+                   inspect-tail
+                   "  (func probe-nested-vm ((s val ((kind string))) (i0 val (fix)) (j0 val (fix)) (i1 val (fix)) (j1 val (fix))) -> (val) (attrs (effects read write alloc move hp trap div noreturn))\n"
+                   "    (block entry ((s val ((kind string))) (i0 val (fix)) (j0 val (fix)) (i1 val (fix)) (j1 val (fix)))\n"
+                   "      (= (nl val) (h.const nil)) (= (z val) (h.const (i 0)) (facts fix)) (= (c1 val) (h.const (i 1)) (facts fix)) (= (c2 val) (h.const (i 2)) (facts fix))\n"
+                   "      (= (sl0 val) (call.rt (sym rt_b_slice) s i0 j0)) (= (sl1 val) (call.rt (sym rt_b_slice) sl0 i1 j1))\n"
+                   "      (= (vm val) (call.rt (sym rt_b_vec_make) c2 sl1)) (= (sl val) (call.rt (sym rt_b_vec_ref) vm c1))\n"
+                   inspect-tail
+                   ")\n")))
+    (write-file p-air air)
+    (run-ok (list "build/alien-ir-verify" "--strict-unpriv" "--air-file" p-air) "R6 Sol M1 irv")
+    (run-ok (list "build/alien-compiler-selftest" "--call" "xa-air-u64-r6-airl-elf"
+                  "--args" (cat "(\"" p-air "\" \"" p-bin "\")")) "R6 Sol M1 build x64")
+    (run-ok (list "chmod" "+x" p-bin) "R6 Sol M1 chmod")
+    (let ((chk (lambda ((lbl str) (fn str) (args str) (want str)) -> i64
+                 (let ((ev (first-line (run-ok (list "build/alien-air-eval" "--file" p-air "--call" fn "--args" args) (cat "R6 M1 eval " lbl))))
+                       (na (first-line (run-ok (list p-bin "--call" fn "--args" args) (cat "R6 M1 x64 " lbl)))))
+                   (assert-eq (cat "R6 M1 air-eval " lbl) ev want)
+                   (assert-eq (cat "R6 M1 x64 " lbl) na want)
+                   (assert-eq (cat "R6 M1 parity " lbl) ev na)
+                   0))))
+      (chk "[0,6)" "probe" "(\"abcdef\" 0 6)" "(\"abcdef\" 6 6 97 \"ABCDEF\" t 0 6 \"abcdef\")")
+      (chk "[1,4)" "probe" "(\"abcdef\" 1 4)" "(\"abcdef\" 6 6 97 \"ABCDEF\" t 1 3 \"bcd\")")
+      (chk "[0,3)" "probe" "(\"abcdef\" 0 3)" "(\"abcdef\" 6 6 97 \"ABCDEF\" t 0 3 \"abc\")")
+      (chk "[2,5)" "probe" "(\"abcdef\" 2 5)" "(\"abcdef\" 6 6 97 \"ABCDEF\" t 2 3 \"cde\")")
+      (chk "[4,6)" "probe" "(\"abcdef\" 4 6)" "(\"abcdef\" 6 6 97 \"ABCDEF\" t 4 2 \"ef\")")
+      (chk "[3,3)" "probe" "(\"abcdef\" 3 3)" "(\"abcdef\" 6 6 97 \"ABCDEF\" t 3 0 \"\")")
+      (chk "nested [1,3) of [1,5)" "probe-nested" "(\"abcdef\" 1 5 1 3)" "(\"abcdef\" 6 6 97 \"ABCDEF\" t 2 2 \"cd\")")
+      (chk "vec-make [1,4)" "probe-vm" "(\"abcdef\" 1 4)" "(\"abcdef\" 6 6 97 \"ABCDEF\" t 1 3 \"bcd\")")
+      (chk "vec-make nested [1,3) of [1,5)" "probe-nested-vm" "(\"abcdef\" 1 5 1 3)" "(\"abcdef\" 6 6 97 \"ABCDEF\" t 2 2 \"cd\")"))
+    (print "  [R7 Sol M1] verified AIR-L direct & vec-make partial/nested slice backing-field parity (air-eval == native x64, 9/9 cases) PASS")
+    0))
+
+;; Round-4/5 Sol R3 M1 & M3 scaling regressions:
+;; - M1: 1 promoted `u64` candidate boxed across 512 vs 2048 exit blocks (linear <= 6x per 4x S, exact val vs i64 hdr).
+;; - M3: nonzero-offset slice linear scan (`slice-ref` + `slice-u64-at`) in `alien-air-eval` (N=256..16384 parity +
+;;       linear GC ALLOC_BYTES <= 5x per 4x N, peak RSS < 4096 KiB, and linear insns <= 22x per 16x N).
+(def- run-r4-scaling-units ((td str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((perf0 (sh/which "perf"))
+         (perf (if (stringp perf0) perf0 ""))
+         (env0 (sh/which "env"))
+         (env-bin (if (stringp env0) env0 ""))
+         (p-c512-in (cat td "/r4_m1_c512.airh")) (p-c512-out (cat td "/r4_m1_c512.airl"))
+         (p-m512-in (cat td "/r4_m1_m512.airh")) (p-m512-out (cat td "/r4_m1_m512.airl"))
+         (p-m2048-in (cat td "/r4_m1_m2048.airh")) (p-m2048-out (cat td "/r4_m1_m2048.airl"))
+         (p-m3-aln (cat td "/r4_m3_slice.aln")) (p-m3-airl (cat td "/r4_m3_slice.airl"))
+         (m3-src (cat "(def- fnv1a-sl ((sl slice) (i i64) (n i64) (h int)) -> int\n"
+                      "  (if (fx>= i n) h (fnv1a-sl sl (fx+ i 1) n (u64* (u64-xor h (slice-ref sl i)) 1099511628211))))\n"
+                      "(def- sum64-sl ((sl slice) (i i64) (n i64) (h int)) -> int\n"
+                      "  (if (fx> (fx+ i 8) n) h (sum64-sl sl (fx+ i 8) n (u64* (u64-xor h (slice-u64-at sl i)) 1099511628211))))\n"
+                      "(def scan-s ((raw str) (n i64)) -> (list int)\n"
+                      "  (let ((sl (slice raw 7 (fx+ 7 n))))\n"
+                      "    (list (fnv1a-sl sl 0 n 14695981039346656037) (sum64-sl sl 0 n 14695981039346656037))))\n"
+                      "(def scan-s-vm ((raw str) (n i64)) -> (list int)\n"
+                      "  (let* ((outer (slice raw 3 (fx+ 11 n)))\n"
+                      "         (nested (slice outer 4 (fx+ 4 n)))\n"
+                      "         (box (vec-make 2 nested))\n"
+                      "         (sl (vec-ref box 1)))\n"
+                      "    (list (fnv1a-sl sl 0 n 14695981039346656037) (sum64-sl sl 0 n 14695981039346656037))))\n"
+                      "(def main () (list (scan-s \"0123456789abcdef0123456789\" 16) (scan-s-vm \"0123456789abcdef0123456789\" 16)))\n")))
+    (write-file p-c512-in (mk-m1-exit-airh 512 t))
+    (write-file p-m512-in (mk-m1-exit-airh 512 nil))
+    (write-file p-m2048-in (mk-m1-exit-airh 2048 nil))
+    (let ((cmd-c512 (list "build/alien-compiler-selftest" "--call" "xa-air-u64-r2-airh-run"
+                          "--args" (cat "(\"h2l\" \"" p-c512-in "\" \"" p-c512-out "\")")))
+          (cmd-m512 (list "build/alien-compiler-selftest" "--call" "xa-air-u64-r2-airh-run"
+                          "--args" (cat "(\"h2l\" \"" p-m512-in "\" \"" p-m512-out "\")")))
+          (cmd-m2048 (list "build/alien-compiler-selftest" "--call" "xa-air-u64-r2-airh-run"
+                           "--args" (cat "(\"h2l\" \"" p-m2048-in "\" \"" p-m2048-out "\")"))))
+      (run-ok cmd-c512 "R4 M1 ctrl512 h2l")
+      (run-ok cmd-m512 "R4 M1 multi512 h2l")
+      (run-ok cmd-m2048 "R4 M1 multi2048 h2l")
+      (let ((c-txt (read-file p-c512-out))
+            (m-txt (read-file p-m2048-out)))
+        (if (fx< (string-find c-txt "(block hdr ((l_" 0) 0)
+          (error "R4 M1 ctrl512: single-exit u64 param failed to unbox to i64")
+          0)
+        (if (fx< (string-find m-txt "(block hdr ((x val)" 0) 0)
+          (error "R4 M1 multi2048: multi-exit self-clashing param must stay val")
+          0))
+      (let ((i512 (measure-perf-insns perf cmd-m512))
+            (i2048 (measure-perf-insns perf cmd-m2048)))
+        (if (and (fx> i512 0) (fx> i2048 0))
+          (progn
+            (if (fx> i2048 (fx* i512 6))
+              (error (cat "R4 M1 scaling regression: 2048/512 insns exceeded 6x linear bound ("
+                          (str i512) " -> " (str i2048) ")"))
+              0)
+            (print (cat "  [R4 M1] exit-site h2l scaling: S=512 " (str i512) " -> S=2048 " (str i2048) " insns")))
+          0)))
+    (write-file p-m3-aln m3-src)
+    (run-ok (list "build/alien" "--file" p-m3-aln "-O2" "--caps" "none" "--emit-air-l" "--out" p-m3-airl) "R4 M3 emit AIR-L")
+    (let ((airl (read-file p-m3-airl)))
+      (if (or (fx< (string-find airl "(l.load (type val)" 0) 0)
+              (fx< (string-find airl "(l.loadx (type i8)" 0) 0)
+              (fx< (string-find airl "(l.loadx (type i64)" 0) 0))
+        (error "R4 M3: expected inlined slice l.load val + l.loadx i8/i64 in -O2 AIR-L") 0))
+    (let* ((s256 (mk-slice-bytes 0 275 (strbuf-new 275)))
+           (s1024 (mk-slice-bytes 0 1043 (strbuf-new 1043)))
+           (s4096 (mk-slice-bytes 0 4115 (strbuf-new 4115)))
+           (s16384 (mk-slice-bytes 0 16403 (strbuf-new 16403)))
+           (a256 (cat "(\"" s256 "\" 256)"))
+           (a1024 (cat "(\"" s1024 "\" 1024)"))
+           (a4096 (cat "(\"" s4096 "\" 4096)"))
+           (a16384 (cat "(\"" s16384 "\" 16384)"))
+           (cmd256 (list "build/alien-air-eval" "--file" p-m3-airl "--call" "scan-s" "--args" a256))
+           (cmd1024 (list "build/alien-air-eval" "--file" p-m3-airl "--call" "scan-s" "--args" a1024))
+           (cmd4096 (list "build/alien-air-eval" "--file" p-m3-airl "--call" "scan-s" "--args" a4096))
+           (cmd16384 (list "build/alien-air-eval" "--file" p-m3-airl "--call" "scan-s" "--args" a16384)))
+      (assert-eq "R4 M3 slice scan N=256"
+        (first-line (run-ok cmd256 "R4 M3 air-eval 256"))
+        (first-line (run-ok (list "build/alien-eval" "--eval-file" p-m3-aln "--call" "scan-s" "--args" a256) "R4 M3 eval 256")))
+      (assert-eq "R4 M3 slice scan N=1024"
+        (first-line (run-ok cmd1024 "R4 M3 air-eval 1024"))
+        (first-line (run-ok (list "build/alien-eval" "--eval-file" p-m3-aln "--call" "scan-s" "--args" a1024) "R4 M3 eval 1024")))
+      (assert-eq "R4 M3 slice scan N=4096"
+        (first-line (run-ok cmd4096 "R4 M3 air-eval 4096"))
+        (first-line (run-ok (list "build/alien-eval" "--eval-file" p-m3-aln "--call" "scan-s" "--args" a4096) "R4 M3 eval 4096")))
+      (assert-eq "R4 M3 slice scan N=16384"
+        (first-line (run-ok cmd16384 "R4 M3 air-eval 16384"))
+        (first-line (run-ok (list "build/alien-eval" "--eval-file" p-m3-aln "--call" "scan-s" "--args" a16384) "R4 M3 eval 16384")))
+      (let ((ab256 (measure-alloc-bytes env-bin cmd256))
+            (ab4096 (measure-alloc-bytes env-bin cmd4096))
+            (ab16384 (measure-alloc-bytes env-bin cmd16384))
+            (rss16k (measure-rss-kb cmd16384))
+            (e256 (measure-perf-insns perf cmd256))
+            (e4096 (measure-perf-insns perf cmd4096)))
+        (if (and (fx> ab256 0) (fx> ab4096 0) (fx> ab16384 0))
+          (progn
+            (if (or (fx> ab4096 (fx* ab256 18)) (fx> ab16384 (fx* ab4096 5)))
+              (error (cat "R5 M3 GC alloc regression (O(N^2) copy): N=256 " (str ab256)
+                          " -> N=4096 " (str ab4096) " -> N=16384 " (str ab16384) " B"))
+              0)
+            (print (cat "  [R5 M3] air-eval slice scan GC ALLOC_BYTES: N=256 " (str ab256)
+                        " -> N=4096 " (str ab4096) " -> N=16384 " (str ab16384) " B")))
+          0)
+        (if (fx> rss16k 0)
+          (progn
+            (if (fx>= rss16k 4096)
+              (error (cat "R5 M3 RSS regression: N=16384 peak RSS " (str rss16k) " KiB >= 4096 KiB"))
+              0)
+            (print (cat "  [R5 M3] air-eval slice scan peak RSS (N=16384): " (str rss16k) " KiB")))
+          0)
+        (if (and (fx> e256 0) (fx> e4096 0))
+          (progn
+            (if (fx> e4096 (fx* e256 22))
+              (error (cat "R4 M3 scaling regression: 4096/256 insns exceeded 22x linear bound ("
+                          (str e256) " -> " (str e4096) ")"))
+              0)
+            (print (cat "  [R4 M3] air-eval slice scan scaling: N=256 " (str e256) " -> N=4096 " (str e4096) " insns")))
+          0)
+        (let ((vm4k (list "build/alien-air-eval" "--file" p-m3-airl "--call" "scan-s-vm" "--args" a4096))
+              (vm16k (list "build/alien-air-eval" "--file" p-m3-airl "--call" "scan-s-vm" "--args" a16384)))
+          (assert-eq "R7 M1 vec-make nested scan N=4096"
+            (first-line (run-ok vm4k "R7 M1 vm air-eval 4096"))
+            (first-line (run-ok (list "build/alien-eval" "--eval-file" p-m3-aln "--call" "scan-s-vm" "--args" a4096) "R7 M1 vm eval 4096")))
+          (assert-eq "R7 M1 vec-make nested scan N=16384"
+            (first-line (run-ok vm16k "R7 M1 vm air-eval 16384"))
+            (first-line (run-ok (list "build/alien-eval" "--eval-file" p-m3-aln "--call" "scan-s-vm" "--args" a16384) "R7 M1 vm eval 16384")))
+          (let ((vb4k (measure-alloc-bytes env-bin vm4k))
+                (vb16k (measure-alloc-bytes env-bin vm16k))
+                (vrss (measure-rss-kb vm16k)))
+            (if (and (fx> vb4k 0) (fx> vb16k 0))
+              (progn
+                (if (fx> vb16k (fx* vb4k 5))
+                  (error (cat "R7 M1 vec-make scan GC alloc regression: N=4096 " (str vb4k) " -> N=16384 " (str vb16k) " B")) 0)
+                (print (cat "  [R7 M1] vec-make nested scan GC ALLOC_BYTES: N=4096 " (str vb4k) " -> N=16384 " (str vb16k) " B")))
+              0)
+            (if (fx> vrss 0)
+              (progn
+                (if (fx>= vrss 4096)
+                  (error (cat "R7 M1 vec-make scan RSS regression: N=16384 peak RSS " (str vrss) " KiB >= 4096 KiB")) 0)
+                (print (cat "  [R7 M1] vec-make nested scan peak RSS (N=16384): " (str vrss) " KiB")))
+              0)))))
+    0))
+
+;; Round-8 Opus R7 M1 regressions:
+;; (1) `(str (if (fixnump q) q 0))` after `f64->int` must keep `h.refine (fact fix)` and lower to
+;;     `rt_b_number_to_string` (never generic `rt_b_str`, and compact Wasm32 `-Os`/`-O2` sizes) in BOTH
+;;     a `u64`-free module and a mixed module containing a `u64` helper.
+;; (2) `rot32-chain` (a `u64` loop passing through `(if (fixnump u) u 0)` into an `i64` loop parameter)
+;;     must keep `l.rotr32`, zero `rt_b_u64_*` / `rt_w1d_u64_to_val` re-boxing, and `0 B/iter` allocation.
+(def- run-r8-m1-refine-units ((td str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((p-pure (cat td "/r8_fix_str_pure.aln")) (ir-pure (cat td "/r8_fix_str_pure.airl"))
+         (b-pure (cat td "/r8_fix_str_pure")) (wo-pure (cat td "/r8_fix_str_pure_os.wasm"))
+         (w2-pure (cat td "/r8_fix_str_pure_o2.wasm"))
+         (p-mix (cat td "/r8_fix_str_mix.aln")) (ir-mix (cat td "/r8_fix_str_mix.airl"))
+         (b-mix (cat td "/r8_fix_str_mix")) (wo-mix (cat td "/r8_fix_str_mix_os.wasm"))
+         (w2-mix (cat td "/r8_fix_str_mix_o2.wasm"))
+         (p-rot (cat td "/r8_rot32_chain.aln")) (ir-rot (cat td "/r8_rot32_chain.airl"))
+         (b-rot (cat td "/r8_rot32_chain"))
+         (src-pure (cat "(def fmt-q ((x f64)) -> str (let ((q (f64->int x))) (str (if (fixnump q) q 0))))\n"
+                        "(def main () (list (fmt-q 42.9) (fmt-q -7.1) (fmt-q 4.0e18)))\n"))
+         (src-mix (cat "(def- mix-u64 ((h int) (x i64)) -> int (u64* (u64-xor h x) 1099511628211))\n"
+                       "(def fmt-q ((x f64)) -> str (let ((q (f64->int x))) (str (if (fixnump q) q 0))))\n"
+                       "(def main () (list (fmt-q 42.9) (fmt-q -7.1) (fmt-q 4.0e18) (mix-u64 14695981039346656037 7)))\n"))
+         (src-rot (cat "(def- rot32-chain ((i i64) (n i64) (h0 i64)) -> i64\n"
+                       "  (if (fx>= i n) h0\n"
+                       "    (let* ((h (u64 h0))\n"
+                       "           (k0 (u64-and (u64* (u64 (fx+ (fx* i 2654435) 17)) -862048943) 4294967295))\n"
+                       "           (k1 (u64-or (u64-shl k0 15) (u64-shr k0 17)))\n"
+                       "           (k2 (u64-and (u64* k1 461845907) 4294967295))\n"
+                       "           (h1 (u64-xor h k2))\n"
+                       "           (h2 (u64-or (u64-shl h1 13) (u64-shr h1 19)))\n"
+                       "           (h3 (u64-and (u64+ (u64+ h2 (u64-shl h2 2)) -430675100) 4294967295)))\n"
+                       "      (rot32-chain (fx+ i 1) n (let ((u h3)) (if (fixnump u) u 0))))))\n"
+                       "(def run ((n i64)) -> i64 (rot32-chain 0 n 0))\n"
+                       "(def main () (rot32-chain 0 100 0))\n")))
+    (write-file p-pure src-pure) (write-file p-mix src-mix) (write-file p-rot src-rot)
+    (run-ok (list "build/alien" "--file" p-pure "-O2" "--caps" "none" "--emit-air-l" "--out" ir-pure) "R8 M1 pure emit AIR-L")
+    (run-ok (list "build/alien" "--file" p-mix "-O2" "--caps" "none" "--emit-air-l" "--out" ir-mix) "R8 M1 mix emit AIR-L")
+    (run-ok (list "build/alien" "--file" p-rot "-O2" "--caps" "none" "--emit-air-l" "--out" ir-rot) "R8 M1 rot32 emit AIR-L")
+    (let ((fp (read-file ir-pure))
+          (fm (read-file ir-mix))
+          (fr (read-file ir-rot)))
+      (if (or (fx< (string-find fp "rt_b_number_to_string" 0) 0) (fx>= (string-find fp "(sym rt_b_str)" 0) 0))
+        (error "R8 M1 pure fmt-q lost fixnum refinement (expected rt_b_number_to_string, no rt_b_str)") 0)
+      (if (or (fx< (string-find fm "rt_b_number_to_string" 0) 0) (fx>= (string-find fm "(sym rt_b_str)" 0) 0))
+        (error "R8 M1 mixed fmt-q lost fixnum refinement (expected rt_b_number_to_string, no rt_b_str)") 0)
+      (if (or (fx< (string-find fr "l.rotr32" 0) 0)
+              (fx>= (string-find fr "rt_b_u64_" 0) 0)
+              (fx>= (string-find fr "rt_w1d_u64_to_val" 0) 0))
+        (error "R8 M1 rot32-chain lost l.rotr32 or regressed to boxed u64 calls") 0))
+    (run-ok (list "build/alien" "--file" p-pure "-Os" "--target" "wasm32-wasi" "--out-obj" wo-pure) "R8 M1 pure wasm -Os")
+    (run-ok (list "build/alien" "--file" p-pure "-O2" "--target" "wasm32-wasi" "--out-obj" w2-pure) "R8 M1 pure wasm -O2")
+    (run-ok (list "build/alien" "--file" p-mix "-Os" "--target" "wasm32-wasi" "--out-obj" wo-mix) "R8 M1 mix wasm -Os")
+    (run-ok (list "build/alien" "--file" p-mix "-O2" "--target" "wasm32-wasi" "--out-obj" w2-mix) "R8 M1 mix wasm -O2")
+    (let ((sz-po (len (read-file wo-pure))) (sz-p2 (len (read-file w2-pure)))
+          (sz-mo (len (read-file wo-mix))) (sz-m2 (len (read-file w2-mix))))
+      (if (or (fx>= sz-po 20000) (fx>= sz-p2 24000) (fx>= sz-mo 21000) (fx>= sz-m2 25000))
+        (error (cat "R8 M1 Wasm32 size regression: pure -Os/-O2=" (str sz-po) "/" (str sz-p2)
+                    " mix -Os/-O2=" (str sz-mo) "/" (str sz-m2)))
+        (print (cat "  [R8 M1] fixnump-str Wasm32 -Os/-O2: pure " (str sz-po) "/" (str sz-p2)
+                    " B, mixed " (str sz-mo) "/" (str sz-m2) " B (rt_b_number_to_string, no rt_b_str)"))))
+    (run-ok (list "build/alien" "--file" p-pure "-O2" "--verify-ir" "--bin" b-pure) "R8 M1 pure x64")
+    (run-ok (list "build/alien" "--file" p-mix "-O2" "--verify-ir" "--bin" b-mix) "R8 M1 mix x64")
+    (run-ok (list "build/alien" "--file" p-rot "-O2" "--verify-ir" "--bin" b-rot) "R8 M1 rot32 x64")
+    (assert-eq "R8 M1 pure parity"
+      (first-line (run-ok (list b-pure "--call" "main") "run R8 pure"))
+      (first-line (run-ok (list "build/alien-eval" "--eval-file" p-pure "--call" "main") "eval R8 pure")))
+    (assert-eq "R8 M1 mix parity"
+      (first-line (run-ok (list b-mix "--call" "main") "run R8 mix"))
+      (first-line (run-ok (list "build/alien-eval" "--eval-file" p-mix "--call" "main") "eval R8 mix")))
+    (assert-eq "R8 M1 rot32 parity"
+      (first-line (run-ok (list b-rot "--call" "main") "run R8 rot32"))
+      (first-line (run-ok (list "build/alien-eval" "--eval-file" p-rot "--call" "main") "eval R8 rot32")))
+    (check-wide-zero-alloc b-rot "R8 M1 rot32-chain")
+    (print "  [R8 M1] rot32-chain: l.rotr32 preserved, 0 rt_b_u64/re-box calls, 0 B/iter marginal alloc PASS")
+    0))
+
+;; Run all parity, exact-zero-allocation, trap, R1/R2/R4 regression, and verifier checks inside scratch directory `td`.
+(def- run-suite ((td str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((p-pure (cat td "/u64_hash_parity.aln"))
+         (p-wasm-src (cat td "/u64_hash_wasm.aln"))
+         (p-traps (cat td "/u64_hash_traps.aln"))
+         (p-traps-w (cat td "/u64_hash_traps_w.aln"))
+         (p-wasi (cat td "/run_wasi.js"))
+         (p-airl (cat td "/u64_hash_parity.airl"))
+         (bin-o1 (cat td "/u64_hash_o1"))
+         (bin-o2 (cat td "/u64_hash_o2"))
+         (bin-a64 (cat td "/u64_hash_a64"))
+         (bin-wasm (cat td "/u64_hash.wasm"))
+         (bin-tr-o1 (cat td "/u64_hash_traps_o1"))
+         (bin-tr-o2 (cat td "/u64_hash_traps_o2"))
+         (bin-tr-a64 (cat td "/u64_hash_traps_a64"))
+         (bin-tr-w (cat td "/u64_hash_traps.wasm"))
+         (qemu (find-qemu-a64))
+         (node (find-node))
+         (ran-a64 (not (equal qemu "")))
+         (ran-wasm (not (equal node ""))))
+    (write-file p-pure (src-parity nil))
+    (write-file p-wasm-src (src-parity t))
+    (write-file p-traps (src-traps nil))
+    (write-file p-traps-w (src-traps t))
+    (write-file p-wasi (node-wasi-js))
+    ;; 1. Compile x86-64 -O1 & -O2 (--verify-ir), emit AIR-L, check AIR-L pins, and run standalone alien-ir-verify.
+    (run-ok (list "build/alien" "--file" p-pure "-O1" "--caps" "none" "--verify-ir" "--bin" bin-o1) "build x64 -O1")
+    (run-ok (list "build/alien" "--file" p-pure "-O2" "--caps" "none" "--verify-ir" "--bin" bin-o2) "build x64 -O2")
+    (run-ok (list "build/alien" "--file" p-pure "-O2" "--caps" "none" "--emit-air-l" "--out" p-airl) "emit AIR-L")
+    (check-airl-pins p-airl)
+    (run-ok (list "build/alien-ir-verify" "--strict-unpriv" "--file" p-pure) "irv x64 strict-unpriv")
+    ;; 2. Reference output from alien-eval + parity across x86-64 -O1/-O2, GC64K, and alien-air-eval.
+    (let* ((ref (first-line (run-ok (list "build/alien-eval" "--eval-file" p-pure "--call" "main") "alien-eval")))
+           (o1 (first-line (run-ok (list bin-o1 "--call" "main") "run x64 -O1")))
+           (o2 (first-line (run-ok (list bin-o2 "--call" "main") "run x64 -O2")))
+           (gc64 (first-line (run-ok (list bin-o2 "--gc-size" "65536" "--call" "main") "run x64 GC64K")))
+           (aire (first-line (run-ok (list "build/alien-air-eval" "--file" p-airl "--call" "main") "alien-air-eval"))))
+      (assert-eq "x64 -O1 vs alien-eval" o1 ref)
+      (assert-eq "x64 -O2 vs alien-eval" o2 ref)
+      (assert-eq "x64 GC64K vs alien-eval" gc64 ref)
+      (assert-eq "alien-air-eval vs alien-eval" aire ref)
+      (if (fx< (string-find ref "(t t t t t " 0) 0)
+        (error (cat "FNV-1a-64 / container parity assertions failed: " ref))
+        0)
+      ;; 3. Assert EXACT 0 B marginal allocation and 0 GCs across 10 hot hash loops on x86-64 (1,000,000 iters).
+      (check-zero-alloc-all (list bin-o2) "x64 -O2" 0 1000000)
+      ;; 4. AArch64 --verify-ir + strict-unpriv + qemu-aarch64 parity + exact 0 B zero-alloc proof (100,000 iters).
+      (run-ok (list "build/alien" "--file" p-pure "-O2" "--caps" "none" "--target" "aarch64-linux" "--verify-ir" "--bin" bin-a64) "build a64 -O2")
+      (run-ok (list "build/alien-ir-verify" "--strict-unpriv" "--target" "aarch64-linux" "--file" p-pure) "irv a64 strict-unpriv")
+      (if (not ran-a64)
+        (print "[SKIP] unboxed-u64-hash aarch64 exec: qemu-aarch64 not found")
+        (let ((a64-out (first-line (run-ok (list qemu bin-a64 "--call" "main") "run a64"))))
+          (assert-eq "a64 -O2 vs alien-eval" a64-out ref)
+          (check-zero-alloc-all (list qemu bin-a64) "a64 -O2" 0 100000)))
+      ;; 5. Wasm32 -O2 + node parity.
+      (run-ok (list "build/alien" "--file" p-wasm-src "-O2" "--target" "wasm32-wasi" "--out-obj" bin-wasm) "build wasm32 -O2")
+      (if (not ran-wasm)
+        (print "[SKIP] unboxed-u64-hash wasm32 exec: node not found")
+        (let ((w-out (first-line (run-ok (list node p-wasi bin-wasm) "run wasm32"))))
+          (assert-eq "wasm32 -O2 vs alien-eval" w-out ref)))
+      ;; 6. Error & boundary trap parity (11/11 incl. C2 20-param shift loop across x64 -O1/-O2, a64, wasm32, eval).
+      (run-ok (list "build/alien" "--file" p-traps "-O1" "--verify-ir" "--bin" bin-tr-o1) "build traps x64 -O1")
+      (run-ok (list "build/alien" "--file" p-traps "-O2" "--verify-ir" "--bin" bin-tr-o2) "build traps x64 -O2")
+      (run-ok (list "build/alien" "--file" p-traps "-O2" "--target" "aarch64-linux" "--verify-ir" "--bin" bin-tr-a64) "build traps a64 -O2")
+      (run-ok (list "build/alien" "--file" p-traps-w "-O2" "--target" "wasm32-wasi" "--out-obj" bin-tr-w) "build traps wasm32 -O2")
+      (let ((t-ref "(t t t t t t t t t t t)")
+            (t-o1 (first-line (run-ok (list bin-tr-o1 "--call" "main") "run traps x64 -O1")))
+            (t-o2 (first-line (run-ok (list bin-tr-o2 "--call" "main") "run traps x64 -O2")))
+            (t-ev (first-line (run-ok (list "build/alien-eval" "--eval-file" p-traps "--call" "main") "run traps eval"))))
+        (assert-eq "traps x64 -O1" t-o1 t-ref)
+        (assert-eq "traps x64 -O2" t-o2 t-ref)
+        (assert-eq "traps alien-eval" t-ev t-ref)
+        (if ran-a64
+          (assert-eq "traps a64 -O2" (first-line (run-ok (list qemu bin-tr-a64 "--call" "main") "run traps a64")) t-ref)
+          0)
+        (if ran-wasm
+          (assert-eq "traps wasm32 -O2" (first-line (run-ok (list node p-wasi bin-tr-w) "run traps wasm32")) t-ref)
+          0))
+      ;; 7. Round-1 & Round-2 source regression matrix (R1 C1..C4/H1/H2, Opus R2 C1, Neon R2 H1).
+      (run-r1-regress td p-wasi qemu node)
+      (run-r2-regress td p-wasi qemu node)
+      ;; 8. Direct AIR-H unit & R4/R5 regressions (Sol H2..H4, R2 H1/M1, R4 M1/M3 scaling, R5 H1/M1/Sol M1).
+      (run-airh-units td)
+      (run-airh-r2-units td)
+      (run-r4-scaling-units td)
+      (run-r5-determ-units td)
+      (run-r5-wide61-units td)
+      (run-r5-slice-view-units td)
+      (run-r8-m1-refine-units td)
+      (let ((targets (cat "x64" (if ran-a64 "/a64" "") (if ran-wasm "/wasm32" "") "/eval/air-eval"))
+            (alloc-desc (cat "x64 hi=1M (+0B; cases 0..8: 0 GCs, case 9 setup: +0 extra GCs; batch cases scaled 1/64 or 1/8)"
+                             (if ran-a64 ", a64 hi=100k (+0B; cases 0..8: 0 GCs, case 9: +0 extra GCs)" " (a64 exec skipped)"))))
+        (print (cat "[PASS] unboxed_u64_hash_test: bit-exact parity (" targets "), exact +0B marginal loop alloc (" alloc-desc "), strict-unpriv IRV (x64+a64), 11/11 traps, R1+R2+R4+R5+R7+R8 regressions")))
+      0)))
+
+;; CLI entrypoint executed by `alien-run`.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-unboxed-u64-hash" run-suite))
