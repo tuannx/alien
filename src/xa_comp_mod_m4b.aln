@@ -1702,13 +1702,22 @@
 
 ;; True when instruction `(op args)` consumes boxed `f64` operands without observing `eq` identity or escaping them.
 ;; When `allow-unbox-p` is nil, `h.f64.unbox` is treated as escaping so Rule 2(b) leaves box->unbox chains for Rule 1.
-(def- xa-air-m4b-f64-rt-safe-use-p (op args allow-unbox-p)
+(def xa-air-m4b-f64-rt-safe-use-p (op args allow-unbox-p)
   (or (and allow-unbox-p (equal op "h.f64.unbox"))
       (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
            (let ((rtn (str (xa-air-v-op-arg1 (car args)))))
              (and (fx>= (len rtn) 11) (string-eq-at rtn 0 "rt_b_f")
                   (xa-set-has rtn
                     " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f32_round rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_to_int rt_b_f64_vec_set rt_b_f32_vec_set "))))))
+
+;; Extended `-O2`-only safe `f64` consumer predicate (adds FMA, bit-casts, f16 narrow, and FBIP f64/f32 vec-set).
+(def xa-air-m4b-f64-rt-safe-use-o2-p (op args allow-unbox-p)
+  (or (xa-air-m4b-f64-rt-safe-use-p op args allow-unbox-p)
+      (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+           (let ((rtn (str (xa-air-v-op-arg1 (car args)))))
+             (and (fx>= (len rtn) 11) (or (string-eq-at rtn 0 "rt_b_f") (string-eq-at rtn 0 "rt_fbip_f"))
+                  (xa-set-has rtn
+                    " rt_b_f64_fma rt_b_f32_fma rt_b_f64_to_bits rt_b_f64_to_f32_bits rt_b_f32_to_f16_bits rt_fbip_f64_vec_set rt_fbip_f32_vec_set "))))))
 
 ;; Record every variable referenced in operand list `ops` (including inside `blk-ref` and `sw-arm`) into `esc`.
 (def- xa-air-m4b-mark-ops (ops esc)
@@ -1722,23 +1731,24 @@
         (t (xa-air-m4b-mark-ops (cdr ops) esc))))))
 
 ;; Record operands of instructions that may escape or observe identity on a `val` into `esc`.
-(def- xa-air-m4b-f64-esc-insts (insts i n allow-unbox-p esc)
+(def- xa-air-m4b-f64-esc-insts (insts i n allow-unbox-p o2-p esc)
   (if (fx>= i n)
     esc
-    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)))
-      (xa-air-m4b-f64-esc-insts insts (fx+ i 1) n allow-unbox-p
-        (if (xa-air-m4b-f64-rt-safe-use-p op args allow-unbox-p) esc (xa-air-m4b-mark-ops args esc))))))
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins))
+           (safe (if o2-p (xa-air-m4b-f64-rt-safe-use-o2-p op args allow-unbox-p) (xa-air-m4b-f64-rt-safe-use-p op args allow-unbox-p))))
+      (xa-air-m4b-f64-esc-insts insts (fx+ i 1) n allow-unbox-p o2-p
+        (if safe esc (xa-air-m4b-mark-ops args esc))))))
 
 ;; Collect all variables in `blocks` that reach a terminator or any non-f64-consumer instruction.
-(def- xa-air-m4b-f64-esc-blks (blocks b nb allow-unbox-p esc)
+(def xa-air-m4b-f64-esc-blks (blocks b nb allow-unbox-p o2-p esc)
   (if (fx>= b nb)
     esc
     (let* ((blk (vec-ref blocks b))
            (iv (xa-air-blk-insts blk))
            (term (xa-air-blk-term blk))
-           (e1 (xa-air-m4b-f64-esc-insts iv 0 (vec-len iv) allow-unbox-p esc))
+           (e1 (xa-air-m4b-f64-esc-insts iv 0 (vec-len iv) allow-unbox-p o2-p esc))
            (e2 (if (null term) e1 (xa-air-m4b-mark-ops (xa-air-term-args term) e1))))
-      (xa-air-m4b-f64-esc-blks blocks (fx+ b 1) nb allow-unbox-p e2))))
+      (xa-air-m4b-f64-esc-blks blocks (fx+ b 1) nb allow-unbox-p o2-p e2))))
 
 ;; Live use count of `nm` from incremental map `rem` (falling back to initial `uses`).
 (def- xa-air-m4b-live-use (nm uses rem)
@@ -1857,11 +1867,11 @@
                 (nth 0 r) term1 (xa-air-blk-attrs blk)) acc)))))
 
 ;; Eliminate redundant same-block `h.f64.box`/`h.f64.unbox` pairs left by M4b jump merging or -O1 `_rmv` unboxing.
-(def- xa-air-m4b-f64-clean (fn kinds)
+(def xa-air-m4b-f64-clean (fn kinds)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
     (if (not (xa-air-m4b-has-f64-box-p blocks 0 nb)) fn
       (let* ((vt (xa-air-fn-valtbl fn)) (uses (xa-air-opt-count-uses-blks blocks 0 nb (map)))
-             (esc (xa-air-m4b-f64-esc-blks blocks 0 nb nil (map)))
+             (esc (xa-air-m4b-f64-esc-blks blocks 0 nb nil (xa-air-ufp-o2-fn-p fn kinds) (map)))
              (r (xa-air-m4b-f64-clean-blks blocks 0 nb vt kinds uses esc (map) (map) (map) nil nil)))
         (if (not (nth 3 r)) fn
           (let* ((bs1 (nth 0 r)) (cdead (nth 1 r)) (sub (nth 2 r))
@@ -1928,13 +1938,13 @@
       (xa-air-m4b-rmv-collect-cands (cdr fns) (if (xa-air-m4b-rmv-worker-p fn) (put acc (xa-air-fn-name fn) fn) acc)))))
 
 ;; Bitmask of destination indices `j` in `dsts` whose variable appears in `esc` (cannot unbox `'const` slots).
-(def- xa-air-m4b-rmv-dst-esc-mask (dsts j esc mask)
+(def xa-air-m4b-rmv-dst-esc-mask (dsts j esc mask)
   (if (null dsts) mask
     (let ((nm (xa-air-v-dst-name (car dsts))))
       (xa-air-m4b-rmv-dst-esc-mask (cdr dsts) (fx+ j 1) esc (if (has esc nm) (fxor mask (fxshl 1 j)) mask)))))
 
 ;; Scan instructions of one caller block for calls targeting `_rmv` candidates `cands`, lazily computing `esc` on first hit.
-(def- xa-air-m4b-rmv-scan-insts (insts i n blocks nb vt esc cands bad ncm)
+(def- xa-air-m4b-rmv-scan-insts (insts i n blocks nb vt esc cands o2-p bad ncm)
   (if (fx>= i n) (list bad ncm esc)
     (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0)))
            (is-c (and (fx>= (len op) 4) (fx= (byte op 0) 99) (or (equal op "call") (equal op "call.u"))))
@@ -1942,21 +1952,21 @@
            (cname (if (and is-c (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
                     (str (xa-air-v-op-arg1 (car args))) nil))
            (cfn (if (null cname) nil (get cands cname))))
-      (if (null cfn) (xa-air-m4b-rmv-scan-insts insts (fx+ i 1) n blocks nb vt esc cands bad ncm)
-        (let* ((esc1 (if (null esc) (xa-air-m4b-f64-esc-blks blocks 0 nb t (map)) esc))
+      (if (null cfn) (xa-air-m4b-rmv-scan-insts insts (fx+ i 1) n blocks nb vt esc cands o2-p bad ncm)
+        (let* ((esc1 (if (null esc) (xa-air-m4b-f64-esc-blks blocks 0 nb t o2-p (map)) esc))
                (ok (and (equal op "call") (xa-air-ipa-call-ok-p ins vt) (null (xa-air-inst-facts ins))
                         (null (xa-air-v-get-attr (xa-air-inst-attrs ins) "abi"))
                         (xa-air-opt-h-inline-args-match-p (cdr args) (xa-air-fn-params cfn) vt)
                         (xa-air-opt-h-inline-dsts-match-p (xa-air-inst-dsts ins) (xa-air-fn-rets cfn))))
                (nbad (if ok bad (put bad cname t))) (m0 (let ((v (get ncm cname))) (if (null v) 0 v)))
                (m1 (xa-air-m4b-rmv-dst-esc-mask (xa-air-inst-dsts ins) 0 esc1 m0)))
-          (xa-air-m4b-rmv-scan-insts insts (fx+ i 1) n blocks nb vt esc1 cands nbad (put ncm cname m1)))))))
+          (xa-air-m4b-rmv-scan-insts insts (fx+ i 1) n blocks nb vt esc1 cands o2-p nbad (put ncm cname m1)))))))
 
 ;; Scan blocks of one caller for `_rmv` call safety and non-plain `tailcall` / `tailcall.u` into candidates.
-(def- xa-air-m4b-rmv-scan-blks (blocks b nb vt esc cands bad ncm)
+(def- xa-air-m4b-rmv-scan-blks (blocks b nb vt esc cands o2-p bad ncm)
   (if (fx>= b nb) (list bad ncm esc)
     (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
-           (r (xa-air-m4b-rmv-scan-insts iv 0 (vec-len iv) blocks nb vt esc cands bad ncm)) (term (xa-air-blk-term blk))
+           (r (xa-air-m4b-rmv-scan-insts iv 0 (vec-len iv) blocks nb vt esc cands o2-p bad ncm)) (term (xa-air-blk-term blk))
            (top (if (null term) "" (let ((o0 (xa-air-term-op term))) (if (stringp o0) o0 (str o0)))))
            (is-tc (and (fx>= (len top) 8) (fx= (byte top 0) 116) (or (equal top "tailcall") (equal top "tailcall.u"))))
            (targs (if is-tc (xa-air-term-args term) nil))
@@ -1964,15 +1974,15 @@
                  (str (xa-air-v-op-arg1 (car targs))) nil))
            (nbad (if (and tc (has cands tc) (or (equal top "tailcall.u") (not (null (xa-air-term-attrs term)))))
                    (put (nth 0 r) tc t) (nth 0 r))))
-      (xa-air-m4b-rmv-scan-blks blocks (fx+ b 1) nb vt (nth 2 r) cands nbad (nth 1 r)))))
+      (xa-air-m4b-rmv-scan-blks blocks (fx+ b 1) nb vt (nth 2 r) cands o2-p nbad (nth 1 r)))))
 
 ;; Scan all callers in `fns` for unsafe `_rmv` sites, per-slot escape masks, and actual caller set `(bad ncm callers cset)`.
-(def- xa-air-m4b-rmv-scan-callers (fns cands bad ncm callers cset)
+(def- xa-air-m4b-rmv-scan-callers (fns cands dk bad ncm callers cset)
   (if (null fns) (list bad ncm callers cset)
     (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
-           (r (xa-air-m4b-rmv-scan-blks blks 0 nb (xa-air-fn-valtbl fn) nil cands bad ncm))
+           (r (xa-air-m4b-rmv-scan-blks blks 0 nb (xa-air-fn-valtbl fn) nil cands (xa-air-ufp-o2-fn-p fn dk) bad ncm))
            (hit (not (null (nth 2 r)))))
-      (xa-air-m4b-rmv-scan-callers (cdr fns) cands (nth 0 r) (nth 1 r)
+      (xa-air-m4b-rmv-scan-callers (cdr fns) cands dk (nth 0 r) (nth 1 r)
         (if hit (cons fn callers) callers) (if hit (put cset (xa-air-fn-name fn) t) cset)))))
 
 ;; True when operand `op` has exact use count 1 at every hop along single-edge params and checks back to a fresh
@@ -1998,15 +2008,20 @@
                          (equal (str (xa-air-v-op-arg1 (car args))) "rt_b_f64")))))
             (t t)))))))
 
-;; Classify slot `j` across all return `sites`: `'f64` when every site is uniquely-used fresh (or fresh/const with >=1
-;; uniquely-used fresh and `allow-const` true), else `'val`.
-(def xa-air-m4b-rmv-slot-cls-pub (sites j ctx use-cnt allow-const has-fresh)
+;; Classify slot `j` across all return `sites`: `'f64` when every site is uniquely-used fresh, or (at `-O2` when
+;; `allow-const` guarantees zero callers observe `eq`/escape) any proven `f64` (`'fresh`, `'f64`, `bf64` phi, or `'const` with >=1 non-const), else `'val`.
+(def xa-air-m4b-rmv-slot-cls-pub (sites j ctx use-cnt allow-const bf64 o2-p has-fresh)
   (if (null sites) (if has-fresh 'f64 'val)
-    (let* ((op (nth j (nth 1 (car sites)))) (c (xa-air-ipa-f64-class op ctx)))
+    (let* ((op (nth j (nth 1 (car sites)))) (c (xa-air-ipa-f64-class op ctx))
+           (ac (and allow-const o2-p))
+           (bf-p (and ac (eq (xa-air-v-op-tag op) 'var) (has bf64 (xa-air-v-op-arg1 op)))))
       (cond
-        ((and (eq c 'fresh) (xa-air-m4b-rmv-unique-chain-p op (nth 0 ctx) (nth 1 ctx) (nth 2 ctx) use-cnt 16))
-         (xa-air-m4b-rmv-slot-cls-pub (cdr sites) j ctx use-cnt allow-const t))
-        ((and allow-const (eq c 'const)) (xa-air-m4b-rmv-slot-cls-pub (cdr sites) j ctx use-cnt allow-const has-fresh))
+        ((and (eq c 'fresh) (or ac (xa-air-m4b-rmv-unique-chain-p op (nth 0 ctx) (nth 1 ctx) (nth 2 ctx) use-cnt 16)))
+         (xa-air-m4b-rmv-slot-cls-pub (cdr sites) j ctx use-cnt allow-const bf64 o2-p t))
+        ((and ac (or (eq c 'f64) bf-p))
+         (xa-air-m4b-rmv-slot-cls-pub (cdr sites) j ctx use-cnt allow-const bf64 o2-p t))
+        ((and allow-const (eq c 'const))
+         (xa-air-m4b-rmv-slot-cls-pub (cdr sites) j ctx use-cnt allow-const bf64 o2-p has-fresh))
         (t 'val)))))
 
 ;; True when `cls` fits `raw-mv` hardware registers (`ng <= 4`, `nf <= fp-lim`, `ng + nf <= 8`).
@@ -2056,7 +2071,7 @@
       (if (not (cdr r)) (car r) (xa-air-m4b-rmv-demote-pub tkeys tedges (car r) (fx- fuel 1))))))
 
 ;; Rewrite one surviving `_rmv` worker in place to return raw `f64`/`i64` lanes for its unboxed slots.
-(def- xa-air-m4b-rmv-rewrite-callee (fn sp lc names dk)
+(def xa-air-m4b-rmv-rewrite-callee (fn sp lc names dk)
   (let* ((blks (xa-air-fn-blocks fn)) (sm (xa-obj-x64-sym-map (nth 0 lc) (map)))
          (fwm (xa-obj-x64-sym-map (nth 1 lc) (map))) (tys (xa-air-ipa-spec-rets sp))
          (nblks (xa-air-ipa-clone-blks blks 0 (vec-len blks) fn sp lc sm fwm names tys (map) nil))
@@ -2135,30 +2150,57 @@
                 fn)
               acc)))))
 
+;; Filter `_rmv` candidates in `ks` keeping only unrewritten workers that had >= 1 escaping caller slot in `ncm-m`.
+(def- xa-air-m4b-rmv-split-cands (ks cands specs ncm-m acc)
+  (if (null ks) acc
+    (let* ((nm (car ks)) (m (get ncm-m nm)))
+      (xa-air-m4b-rmv-split-cands (cdr ks) cands specs ncm-m
+        (if (and (not (has specs nm)) (numberp m) (fx> m 0)) (put acc nm (get cands nm)) acc)))))
+
+;; Single round of closed-world `_rmv` return-slot unboxing + fixnum param unboxing over `cands`.
+;; Refreshes exact SCC effects once when `-O2` in-place rewrites emit caller `h.f64.box` ops; returns `(list fns-out fm sc cr specs)`.
+(def- xa-air-m4b-rmv-round (fns0 cands data-kinds unbox-fix-p o2-p)
+  (if (fx= (map-len cands) 0) (list fns0 nil nil nil (map))
+    (let* ((fm (xa-air-l-build-fn-map fns0 (map)))
+           (sc (xa-air-w13b-scan-mod fns0 fm (list (map) (map) (map) (map))))
+           (cr (xa-air-m4b-rmv-scan-callers fns0 cands data-kinds (map) (map) nil (map)))
+           (cvm-m (xa-air-rmv-caller-val-masks (nth 2 cr) cands (map)))
+           (lcs (xa-air-m4b-rmv-analyze-mixed (map-keys cands) cands (nth 0 sc) (nth 3 sc) (nth 0 cr)
+                  (nth 1 sc) (nth 1 cr) cvm-m data-kinds (map)))
+           (specs (xa-air-rmv-solve-mixed (map-keys lcs) (map-keys (nth 2 sc)) lcs (nth 2 sc)))
+           (fns1 (if (fx= (map-len specs) 0) fns0
+                   (xa-air-m4b-rmv-rw-fns fns0 specs lcs (xa-air-sroa-seed-alias (map-keys specs) (map)) data-kinds (nth 3 cr) nil)))
+           (fns2 (if unbox-fix-p (xa-air-rmv-unbox-params fns1 lcs) fns1))
+           (fns3 (if (and o2-p (fx> (map-len specs) 0)) (xa-air-l-fix-effects-nosplit fns2 nil) fns2)))
+      (list fns3 fm sc cr specs))))
+
 ;; Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`.
-;; When `allow` is non-nil (per-chunk connected-component parallel `-O1`), only workers in `allow` keep `"closed-world"`
-;; so non-co-located workers (such as `raw-f64-v2` helpers called from other chunks) keep their legacy ABI.
-(def- xa-air-m4b-o1-unbox-rmv-fns-allow (fns data-kinds allow)
-  (let ((fns0 (if (null allow) fns (xa-air-m4b-rmv-keep-cw fns allow nil))))
+;; `o2-opt` is `'o1`/`'os` (known non-`-O2`, ZERO extra scan), `'o2` (known pure `-O2`), or `'auto` (screen once).
+(def xa-air-m4b-o1-unbox-rmv-fns-opt (fns data-kinds allow o2-opt)
+  (let* ((fns0a (if (null allow) fns (xa-air-m4b-rmv-keep-cw fns allow nil)))
+         (o2-mod-p (cond ((or (eq o2-opt 'o1) (eq o2-opt 'os)) nil)
+                         ((eq o2-opt 'o2) (and (null allow) (not (and (mapp data-kinds) (get data-kinds 'wasm-compact)))))
+                         (t (and (null allow) (xa-air-ufp-any-o2-fn-p fns0a data-kinds)))))
+         (fns0 (if (and o2-mod-p (pairp fns0a)) (xa-air-ufp-run-cw fns0a data-kinds nil t) fns0a)))
     (if (not (xa-air-m4b-rmv-any-p fns0)) (if (null allow) (xa-air-w13b-promote-mod fns0 data-kinds) fns0)
       (let* ((cands (xa-air-m4b-rmv-collect-cands fns0 (map)))
-             (fns1
-               (if (fx= (map-len cands) 0) fns0
-                 (let* ((fm (xa-air-l-build-fn-map fns0 (map)))
-                        (sc (xa-air-w13b-scan-mod fns0 fm (list (map) (map) (map) (map))))
-                        (cr (xa-air-m4b-rmv-scan-callers fns0 cands (map) (map) nil (map)))
-                        (cvm-m (xa-air-rmv-caller-val-masks (nth 2 cr) cands (map)))
-                        (lcs (xa-air-m4b-rmv-analyze-mixed (map-keys cands) cands (nth 0 sc) (nth 3 sc) (nth 0 cr)
-                               (nth 1 sc) (nth 1 cr) cvm-m data-kinds (map)))
-                        (specs (xa-air-rmv-solve-mixed (map-keys lcs) (map-keys (nth 2 sc)) lcs (nth 2 sc))))
-                   (xa-air-rmv-unbox-params
-                     (if (fx= (map-len specs) 0) fns0
-                       (xa-air-m4b-rmv-rw-fns fns0 specs lcs (xa-air-sroa-seed-alias (map-keys specs) (map)) data-kinds (nth 3 cr) nil))
-                     lcs)))))
-        (xa-air-w13b-promote-mod fns1 data-kinds)))))
+             (dk-r (if o2-mod-p data-kinds (put (if (mapp data-kinds) data-kinds (map)) 'no-o2-ufp t)))
+             (r1 (xa-air-m4b-rmv-round fns0 cands dk-r t o2-mod-p))
+             (fns1 (nth 0 r1)))
+        (if (not o2-mod-p)
+          (xa-air-w13b-promote-mod fns1 data-kinds)
+          (let* ((fns2 (xa-air-ufp-run-cw fns1 data-kinds t nil))
+                 (cands2 (if (eq fns2 fns1) cands (xa-air-m4b-rmv-collect-cands fns2 (map))))
+                 (r2 (if (eq fns2 fns1) r1 (xa-air-m4b-rmv-round fns2 cands2 data-kinds nil t)))
+                 (fns3 (nth 0 r2)) (cr2 (nth 3 r2)) (specs2 (nth 4 r2))
+                 (scands (if (null cr2) (map) (xa-air-m4b-rmv-split-cands (map-keys cands2) cands2 specs2 (nth 1 cr2) (map))))
+                 (same-f (and (eq fns3 (if (eq fns2 fns1) fns0 fns2)) (fx= (map-len specs2) 0)))
+                 (fns4 (if (fx= (map-len scands) 0) fns3
+                         (xa-air-ufp-split-rmv-fns-ctx fns3 scands data-kinds (if same-f (nth 1 r2) nil) (if same-f (nth 2 r2) nil)))))
+            (xa-air-w13b-promote-mod fns4 data-kinds)))))))
 
 ;; Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod` (`raw-mv` + `(attr abi ...)`).
-(def xa-air-m4b-o1-unbox-rmv-fns (fns data-kinds) (xa-air-m4b-o1-unbox-rmv-fns-allow fns data-kinds nil))
+(def xa-air-m4b-o1-unbox-rmv-fns (fns data-kinds) (xa-air-m4b-o1-unbox-rmv-fns-opt fns data-kinds nil 'auto))
 
 ;;; ----------------------------------------------------------------------------
 ;;; -O1 Tiny Trap-Free Closed-World Leaf Inliner & Parallel Fused Chunk Helpers

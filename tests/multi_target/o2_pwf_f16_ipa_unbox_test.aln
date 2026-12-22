@@ -1,0 +1,524 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/o2_pwf_f16_ipa_unbox_test.aln -- Tri-ISA (x86-64, AArch64, Wasm32), AIR-eval, alien-eval,
+;;; --verify-ir, --opt-notes, zero-alloc, eq-identity soundness, and linear compile-time scaling regressions for:
+;;;   1. Scalar l.f16.widen / l.f16.narrow purity in PWF, LICM, GVN, sbpos, spliced loops, and pure-call opts.
+;;;   2. Native -O2 IPA 256-clone cap (ret_sroa & fixnum) while strictly preserving 64-clone cap on -Os & Wasm32.
+;;;   3. -O2 closed-world _rmv bf64 & non-escaping f64 return/param unboxing, mixed escaping/non-escaping _rmv
+;;;      clone splitting (eq-identity sound), private __ipa_ret_* paired f64 param unboxing, and f64 l.fmin/l.fmax fold.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Join directory `d` and filename `f`.
+(def- jp ((d str) (f str)) -> str (cat d (cat "/" f)))
+
+;; Print PASS/FAIL line and return 0 on pass or 1 on fail.
+(def- ck ((ok bool) (lbl str) (det str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+  (if (or ok (fx= (len det) 0)) nil (print (cat "  detail: " (s/trunc det 400 "..."))))
+  (if ok 0 1))
+
+;; Probe `$HOME/bin/<nm>` and `PATH` for an optional host tool.
+(def- find-tool ((nm str)) -> (? str) (!fs-ro !exec)
+  (let* ((h (sh/getenv "HOME"))
+         (p (if (and (stringp h) (fx> (len h) 0)) (cat h (cat "/bin/" nm)) "")))
+    (if (and (fx> (len p) 0) (sh/safe-exe-p p)) p (sh/which nm))))
+
+;; Extract first line starting with `pfx` from `out`.
+(def- pfx-line-loop ((ls (list str)) (pfx str)) -> str
+  (cond ((null ls) "") ((s/starts-with (s/trim (car ls)) pfx) (s/trim (car ls))) (t (pfx-line-loop (cdr ls) pfx))))
+
+;; Return first `pfx`-prefixed line from stdout `out`.
+(def- pfx-line ((out str) (pfx str)) -> str (pfx-line-loop (s/split-lines out) pfx))
+
+;; Extract lines of AIR-L function matching `hdr` until the next `(func `.
+(def- slice-air-fn ((lines (list str)) (hdr str) (in bool) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((ln (car lines)))
+      (cond
+        ((and in (s/starts-with (s/trim ln) "(func ")) (reverse acc))
+        ((s/contains ln hdr) (slice-air-fn (cdr lines) hdr t (cons ln acc)))
+        (in (slice-air-fn (cdr lines) hdr t (cons ln acc)))
+        (t (slice-air-fn (cdr lines) hdr nil acc))))))
+
+;; Source exercising scalar f16 PWF loops, LICM, GVN, subnormals, -0.0, +/-Inf, and NaN canonicalization.
+(def- f16-pwf-src () -> str
+  (string-join
+    (list
+      "(def unpack-f16-loop ((src u8-vec) (out !f32-vec) (i i64) (n i64) (inv-h i64)) -> !f32-vec"
+      "  (if (fx>= i n) out"
+      "    (let* ((u (u8-vec-u16-at src (fx* i 2)))"
+      "           (x (f16-bits->f32 u))"
+      "           (k (f16-bits->f32 inv-h))"
+      "           (k2 (f16-bits->f32 inv-h))"
+      "           (v (f64+ x (f64- k k2)))"
+      "           ((out1 !f32-vec) (put out i v)))"
+      "      (unpack-f16-loop src out1 (fx+ i 1) n inv-h))))"
+      "(def pack-f16-loop ((src f32-vec) (out !u8-vec) (i i64) (n i64)) -> !u8-vec"
+      "  (if (fx>= i n) out"
+      "    (let* ((x (f32-vec-ref src i))"
+      "           (h (f32->f16-bits x))"
+      "           ((out1 !u8-vec) (put out (fx* i 2) (fxand h 255)))"
+      "           ((out2 !u8-vec) (put out1 (fx+ (fx* i 2) 1) (fxand (fxshr h 8) 255))))"
+      "      (pack-f16-loop src out2 (fx+ i 1) n))))"
+      "(def- put-u16 ((v !u8-vec) (i i64) (h i64)) -> !u8-vec"
+      "  (let (((v1 !u8-vec) (put v (fx* i 2) (fxand h 255))))"
+      "    (put v1 (fx+ (fx* i 2) 1) (fxand (fxshr h 8) 255))))"
+      "(def- seed-f16 ((v !u8-vec)) -> !u8-vec"
+      "  (let* (((v0 !u8-vec) (put-u16 v 0 0))"
+      "         ((v1 !u8-vec) (put-u16 v0 1 32768))"
+      "         ((v2 !u8-vec) (put-u16 v1 2 1))"
+      "         ((v3 !u8-vec) (put-u16 v2 3 15360))"
+      "         ((v4 !u8-vec) (put-u16 v3 4 49152))"
+      "         ((v5 !u8-vec) (put-u16 v4 5 31744))"
+      "         ((v6 !u8-vec) (put-u16 v5 6 64512))"
+      "         ((v7 !u8-vec) (put-u16 v6 7 64513))) v7))"
+      "(def- hash-u16s ((v u8-vec) (i i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (hash-u16s v (fx+ i 1) n (fx+ (fx* acc 131) (u8-vec-u16-at v (fx* i 2))))))"
+      "(def run-f16 () -> i64"
+      "  (let* ((src (seed-f16 (u8-vec-make 16 0)))"
+      "         ((fv0 !f32-vec) (f32-vec-make 8 0.0))"
+      "         (fv (unpack-f16-loop src fv0 0 8 15360))"
+      "         ((uv0 !u8-vec) (u8-vec-make 16 0))"
+      "         (uv (pack-f16-loop fv uv0 0 8)))"
+      "    (fx+ (hash-u16s uv 0 8 0) (if (fx= (u8-vec-u16-at uv 14) 32256) 1000000 0))))"
+      "(def main () -> i64 !io (print (cat \"F16:\" (str (run-f16)))) 0)\n")
+    "\n"))
+
+;; Source exercising self-recursive _rmv (values i64 f64), mixed escaping/non-escaping _rmv clone splitting
+;; with eq-identity verification (incl. Opus M1 allow-const and ufp bad-use witnesses), cross-module paired
+;; f64 param + return unboxing, and l.fmin/l.fmax NaN-payload / -0.0 parity across all 4 select orientations.
+(def- rmv-cross-src () -> str
+  (string-join
+    (list
+      "(module cross_m"
+      "  (export clamp-eval eq-zero-eval fmm-bits-hash)"
+      "  (def- clamp-x ((z f64)) -> f64"
+      "    (cond ((not (f64= z z)) z) ((f64< z -50.0) -50.0) ((f64> z 50.0) 50.0) (t z)))"
+      "  (def- poly-k ((x f64) (i i64) (n i64) (acc f64)) -> f64"
+      "    (if (fx>= i n) acc (poly-k x (fx+ i 1) n (f64+ (f64* acc 0.5) (f64/ x (f64+ 1.0 (f64 i)))))))"
+      "  (def clamp-eval ((z f64)) -> f64"
+      "    (let ((zc (clamp-x z))) (f64+ (poly-k zc 0 4 0.0) 1.0)))"
+      "  (def eq-zero-eval ((z f64)) -> i64 (if (eq z 0.0) 1 0))"
+      "  (def- mix64 ((v int)) -> int"
+      "    (mod (+ (mod v 4294967296) (* (mod (/ v 4294967296) 1073741824) 31)) 1073741824))"
+      "  (def- fmm4 ((x f64) (y f64)) -> int"
+      "    (let* ((a (if (f64< x y) x y))"
+      "           (b (if (f64< x y) y x))"
+      "           (c (if (f64> x y) x y))"
+      "           (d (if (f64> x y) y x)))"
+      "      (mod (+ (+ (mix64 (f64->bits a)) (* (mix64 (f64->bits b)) 3))"
+      "              (+ (* (mix64 (f64->bits c)) 7) (* (mix64 (f64->bits d)) 13))) 1073741824)))"
+      "  (def fmm-bits-hash ((seed i64)) -> int"
+      "    (let* ((n1 (bits->f64 (+ 9221120237041090561 seed)))"
+      "           (n2 (bits->f64 9221120237041090562))"
+      "           (nn (bits->f64 18444492273895866371))"
+      "           (pz 0.0)"
+      "           (nz (bits->f64 9223372036854775808)))"
+      "      (mod (+ (+ (fmm4 n1 n2) (* (fmm4 nn n1) 5))"
+      "              (+ (* (fmm4 nz pz) 11) (+ (* (fmm4 pz nz) 17) (* (fmm4 -2.5 3.5) 23)))) 65536))))"
+      "(import cross_m :as cm)"
+      "(def- best-in-row ((v f64-vec) (i i64) (n i64) (bi i64) (bv f64)) -> (values i64 f64)"
+      "  (if (fx>= i n) (values bi bv)"
+      "    (let ((x (f64-vec-ref v i)))"
+      "      (if (f64> x bv)"
+      "        (best-in-row v (fx+ i 1) n i x)"
+      "        (best-in-row v (fx+ i 1) n bi bv)))))"
+      "(def scan-rows ((v f64-vec) (out !f64-vec) (k i64) (n i64) (m i64)) -> !f64-vec"
+      "  (if (fx>= k n) out"
+      "    (bind ((bi i64) (bv f64)) (best-in-row v 0 m -1 -1.0e30)"
+      "      (scan-rows v (put out k (f64+ bv (f64 bi))) (fx+ k 1) n m))))"
+      "(def- split-mix-step ((x f64) (i i64) (acc f64)) -> (values i64 f64)"
+      "  (cond"
+      "    ((not (f64> x 0.0)) (values 0 0.0))"
+      "    ((fx>= i 4) (values 1 acc))"
+      "    (t (split-mix-step x (fx+ i 1) (f64+ acc (f64/ x (f64+ 1.0 (f64 i))))))))"
+      "(def use-non-esc ((v f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec"
+      "  (if (fx>= i n) out"
+      "    (bind ((s i64) (lm f64)) (split-mix-step (f64-vec-ref v i) 0 1.5)"
+      "      (use-non-esc v (put out i (f64+ lm (f64 s))) (fx+ i 1) n))))"
+      "(def- use-esc-eq ((x f64)) -> i64"
+      "  (bind ((s i64) (lm f64)) (split-mix-step x 0 1.5)"
+      "    (fx+ s (if (eq lm 0.0) 10 0))))"
+      ";; Opus M1 Witness 1: pins allow-const guard in xa-air-m4b-rmv-slot-cls-pub."
+      "(def- eq-pass-rmv ((v f64-vec) (i i64) (n i64) (bi i64) (bv f64)) -> (values i64 f64)"
+      "  (if (fx>= i n) (values bi bv)"
+      "    (let ((x (f64-vec-ref v i)))"
+      "      (if (f64> x bv) (eq-pass-rmv v (fx+ i 1) n i x) (eq-pass-rmv v (fx+ i 1) n bi bv)))))"
+      "(def- check-eq-pass ((v f64-vec) (seed i64)) -> i64"
+      "  (let ((z (f64+ 100.25 (f64 seed))))"
+      "    (bind ((bi i64) (bv f64)) (eq-pass-rmv v 0 0 -1 z)"
+      "      (if (and (fx= bi -1) (eq bv z)) 100 -1))))"
+      ";; Opus M1 Witness 2: pins bad-use marking in xa-air-ufp-graph-iv (ufp param identity)."
+      "(def- eq-param-rmv ((g (vec f64)) (x f64) (n i64)) -> (values i64 f64)"
+      "  (if (fx<= n 0)"
+      "    (if (eq (vec-ref g 0) x) (values 1 (f64- 0.0 (f64+ x 0.0))) (values 0 (f64+ x 22.75)))"
+      "    (eq-param-rmv g x (fx- n 1))))"
+      "(def- check-eq-param ((seed i64)) -> i64"
+      "  (let* ((b (f64+ 7.0 (f64 seed))) (g (vec b)))"
+      "    (bind ((ok i64) (rv f64)) (eq-param-rmv g b 2)"
+      "      (fx+ (fx* ok 1000) (f64->int (f64* rv 10.0))))))"
+      "(def- cross-loop ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64"
+      "  (if (fx>= i n) acc"
+      "    (cross-loop v (fx+ i 1) n (f64+ acc (cm/clamp-eval (f64-vec-ref v i))))))"
+      "(def- fill-row ((v !f64-vec) (i i64) (n i64)) -> !f64-vec"
+      "  (if (fx>= i n) v"
+      "    (fill-row (put v i (f64* (f64 (fx- (fxand (fx* i 13) 31) 12)) 0.5)) (fx+ i 1) n)))"
+      "(def- rep-scan ((v f64-vec) (out !f64-vec) (r i64) (n i64) (m i64)) -> f64"
+      "  (if (fx<= r 0) (f64-vec-ref out 0)"
+      "    (rep-scan v (scan-rows v out 0 n m) (fx- r 1) n m)))"
+      "(def run-rep1 () -> i64"
+      "  (let* ((row (fill-row (f64-vec-make 32 0.0) 0 32)) ((o1 !f64-vec) (f64-vec-make 64 0.0)))"
+      "    (f64->int (f64* (rep-scan row o1 1 64 32) 100.0))))"
+      "(def run-rep20 () -> i64"
+      "  (let* ((row (fill-row (f64-vec-make 32 0.0) 0 32)) ((o1 !f64-vec) (f64-vec-make 64 0.0)))"
+      "    (f64->int (f64* (rep-scan row o1 20 64 32) 100.0))))"
+      "(def run-all () -> int"
+      "  (let* ((row (fill-row (f64-vec-make 32 0.0) 0 32))"
+      "         ((o1 !f64-vec) (f64-vec-make 64 0.0))"
+      "         (r1 (rep-scan row o1 20 64 32))"
+      "         ((o2 !f64-vec) (f64-vec-make 32 0.0))"
+      "         (o2b (use-non-esc row o2 0 32))"
+      "         (r2 (f64-vec-ref o2b 0))"
+      "         (e0 (use-esc-eq -1.0))"
+      "         (e1 (use-esc-eq 2.0))"
+      "         (c0 (cm/eq-zero-eval 0.0))"
+      "         (c1 (cm/eq-zero-eval (f64+ 0.0 0.0)))"
+      "         (r3 (cross-loop row 0 32 0.0))"
+      "         (w1 (check-eq-pass row 0))"
+      "         (w2 (check-eq-param 0))"
+      "         (fh (cm/fmm-bits-hash 0)))"
+      "    (+ (+ (f64->int (f64* r1 100.0)) (f64->int (f64* r2 100.0)))"
+      "       (+ (+ (fx* e0 1000) (fx* e1 10000))"
+      "          (+ (+ (fx* c0 100000) (fx* c1 200000))"
+      "             (+ (f64->int (f64* r3 10.0)) (+ (fx* w1 1000000) (+ (fx* w2 10000) fh))))))))"
+      "(def main () -> i64 !io (print (cat \"RMV:\" (str (run-all)))) 0)\n")
+    "\n"))
+
+;; Generate `n` distinct multi-block non-inlined ret-sroa + fixnum helpers (above AIR-H inline cap, well below 600-inst
+;; ret-sroa cap) so reverting native `-O2` cap from 256 to 64 genuinely FAILS with `ret_sroa_clone_budget (65/64)`.
+(def- gen-ipa-fns ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (let* ((s (str i))
+           (f-ret (cat "(def rs_" s " ((x i64) (y i64)) -> (pair i64 i64)"
+                       " (let* ((a0 (fx+ x " s ")) (a1 (fxxor a0 y)) (a2 (fx+ a1 3)) (a3 (fxxor a2 x))"
+                       "        (a4 (fx+ a3 y)) (a5 (fxxor a4 7)) (a6 (fx+ a5 a0)) (a7 (fxxor a6 a1))"
+                       "        (a8 (fx+ a7 a2)) (a9 (fxxor a8 a3)) (a10 (fx+ a9 a4)) (a11 (fxxor a10 a5))"
+                       "        (a12 (fx+ a11 a6)) (a13 (fxxor a12 a7)) (a14 (fx+ a13 a8)) (a15 (fxxor a14 a9))"
+                       "        (a16 (fx+ a15 a10)) (a17 (fxxor a16 a11)) (a18 (fx+ a17 a12)) (a19 (fxxor a18 a13))"
+                       "        (a20 (fx+ a19 a14)) (a21 (fxxor a20 a15)) (a22 (fx+ a21 a16)) (a23 (fxxor a22 a17))"
+                       "        (a24 (fx+ a23 a18)) (a25 (fxxor a24 a19)) (a26 (fx+ a25 a20)) (a27 (fxxor a26 a21))"
+                       "        (a28 (fx+ a27 a22)) (a29 (fxxor a28 a23)) (a30 (fx+ a29 a24)) (a31 (fxxor a30 a25)))"
+                       "   (if (fx> a31 0)"
+                       "     (let* ((b0 (fx+ a30 a31)) (b1 (fxxor b0 a29)) (b2 (fx+ b1 a28)) (b3 (fxxor b2 a27))"
+                       "            (b4 (fx+ b3 a26)) (b5 (fxxor b4 a25)) (b6 (fx+ b5 a24)) (b7 (fxxor b6 a23))"
+                       "            (b8 (fx+ b7 a22)) (b9 (fxxor b8 a21)) (b10 (fx+ b9 a20)) (b11 (fxxor b10 a19)))"
+                       "       (cons (fx+ b10 b11) (fx- b11 b9)))"
+                       "     (let* ((c0 (fx- a30 a31)) (c1 (fxxor c0 a28)) (c2 (fx+ c1 a27)) (c3 (fxxor c2 a26))"
+                       "            (c4 (fx+ c3 a25)) (c5 (fxxor c4 a24)) (c6 (fx+ c5 a23)) (c7 (fxxor c6 a22))"
+                       "            (c8 (fx+ c7 a21)) (c9 (fxxor c8 a20)) (c10 (fx+ c9 a19)) (c11 (fxxor c10 a18)))"
+                       "       (cons (fx+ c10 c11) (fx- c11 c9))))))"))
+           (f-fx (cat "(def fx_" s " (a b)"
+                      " (let* ((u0 (fx+ a " s ")) (u1 (fxxor u0 b)) (u2 (fx+ u1 5)) (u3 (fxxor u2 a))"
+                      "        (u4 (fx+ u3 b)) (u5 (fxxor u4 9)) (u6 (fx+ u5 u0)) (u7 (fxxor u6 u1))"
+                      "        (u8 (fx+ u7 u2)) (u9 (fxxor u8 u3)) (u10 (fx+ u9 u4)) (u11 (fxxor u10 u5))"
+                      "        (u12 (fx+ u11 u6)) (u13 (fxxor u12 u7)) (u14 (fx+ u13 u8)) (u15 (fxxor u14 u9))"
+                      "        (u16 (fx+ u15 u10)) (u17 (fxxor u16 u11)) (u18 (fx+ u17 u12)) (u19 (fxxor u18 u13))"
+                      "        (u20 (fx+ u19 u14)) (u21 (fxxor u20 u15)) (u22 (fx+ u21 u16)) (u23 (fxxor u22 u17))"
+                      "        (u24 (fx+ u23 u18)) (u25 (fxxor u24 u19)) (u26 (fx+ u25 u20)) (u27 (fxxor u26 u21)))"
+                      "   (if (fx> u27 0)"
+                      "     (let* ((v0 (fx+ u26 u27)) (v1 (fxxor v0 u25)) (v2 (fx+ v1 u24)) (v3 (fxxor v2 u23))"
+                      "            (v4 (fx+ v3 u22)) (v5 (fxxor v4 u21)) (v6 (fx+ v5 u20)) (v7 (fxxor v6 u19)))"
+                      "       (fx+ v6 v7))"
+                      "     (let* ((w0 (fx- u26 u27)) (w1 (fxxor w0 u24)) (w2 (fx+ w1 u23)) (w3 (fxxor w2 u22))"
+                      "            (w4 (fx+ w3 u21)) (w5 (fxxor w4 u20)) (w6 (fx+ w5 u19)) (w7 (fxxor w6 u18)))"
+                      "       (fx+ w6 w7)))))")))
+      (gen-ipa-fns (fx+ i 1) n (cons f-fx (cons f-ret acc))))))
+
+;; Generate chained calls into all `n` distinct ret-sroa and fixnum callees inside a loop caller.
+(def- gen-ipa-calls ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (let ((s (str i)))
+      (gen-ipa-calls (fx+ i 1) n
+        (cons (cat "  (let* ((p (rs_" s " a b)) (q (fx_" s " a b))) (fx+ (fx+ (car p) (cdr p)) q))") acc)))))
+
+;; Build a complete `n`-callee IPA clone-budget test program with a hot loop caller `run-ipa`.
+(def- ipa-budget-src ((n i64)) -> str
+  (string-join
+    (append (gen-ipa-fns 0 n nil)
+      (list
+        "(def- sum-list ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))"
+        "(def run-ipa ((a i64) (b i64) (k i64) (acc i64)) -> i64"
+        "  (if (fx<= k 0) acc"
+        "    (let ((s (sum-list (list"
+        (string-join (gen-ipa-calls 0 n nil) "\n")
+        "    ) 0)))"
+        "      (run-ipa (fx+ a 1) b (fx- k 1) (fx+ acc s)))))"
+        "(def main () -> i64 !io (print (cat \"IPA:\" (str (run-ipa 3 7 2 0)))) 0)\n"))
+    "\n"))
+
+;; Extract integer field `key` (e.g. `"ALLOC_BYTES="`) from `--gc-stats` output `txt`, or `-1`.
+(def- parse-kv-i64 ((txt str) (key str)) -> i64
+  (let ((p (string-find txt key 0)))
+    (if (fx< p 0) -1 (parse-digits txt (fx+ p (len key)) (len txt) 0))))
+
+(def- parse-digits ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((c (char-code-at txt i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-digits txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        acc))))
+
+;; Run tri-ISA (x86-64 -O1/-O2/GC64K/NO_F16C, AArch64 qemu, Wasm32 non-compact AND --wasm-compact node),
+;; AIR-eval, and alien-eval parity on `src`.
+(def- run-tri-parity ((dir str) (tag str) (pfx str) (pure-fn str) (src str) (extra-no-f16c bool) (qemu (? str)) (nd (? str)) (wjs str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((sf (jp dir (cat tag ".aln")))
+         (b1 (jp dir (cat tag "_o1"))) (b2 (jp dir (cat tag "_o2")))
+         (ba (jp dir (cat tag "_a64"))) (bw (jp dir (cat tag ".wasm"))) (bwc (jp dir (cat tag "_wc.wasm")))
+         (airf (jp dir (cat tag ".airl")))
+         (_w (write-file sf src))
+         (c1 (sh/exec-cmd (list "build/alien" "-O1" "--file" sf "--out-elf" b1) ""))
+         (c2 (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" sf "--out-elf" b2) ""))
+         (ca (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--target" "aarch64-linux" "--file" sf "--out-elf" ba) ""))
+         (cw (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--target" "wasm32-wasi" "--wasm-strip" "--file" sf "--out-obj" bw) ""))
+         (cwc (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--target" "wasm32-wasi" "--wasm-strip" "--wasm-compact" "--file" sf "--out-obj" bwc) ""))
+         (ce (sh/exec-cmd (list "build/alien" "-O2" "--emit-air-l" "--file" sf "--out" airf) ""))
+         (fb (ck (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at ca 0) 0) (fx= (at cw 0) 0) (fx= (at cwc 0) 0) (fx= (at ce 0) 0))
+               (cat tag ": tri-ISA -O1/-O2 --verify-ir (incl. non-compact & compact Wasm32) + AIR-L builds")
+               (cat (at c1 2) (cat (at c2 2) (cat (at ca 2) (cat (at cw 2) (cat (at cwc 2) (at ce 2))))))))
+         (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1 "--call" "main") "") (vec 1 "" "")))
+         (want (pfx-line (at r1 1) pfx))
+         (f1 (ck (and (fx= (at r1 0) 0) (s/starts-with want pfx)) (cat tag ": x86-64 -O1 baseline " want) (at r1 2)))
+         (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2 "--call" "main") "") (vec 1 "" "")))
+         (rg (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2 "--gc-size" "65536" "--call" "main") "") (vec 1 "" "")))
+         (f2 (+ (ck (and (fx= (at r2 0) 0) (equal (pfx-line (at r2 1) pfx) want)) (cat tag ": x86-64 -O2 == -O1") (at r2 1))
+                (ck (and (fx= (at rg 0) 0) (equal (pfx-line (at rg 1) pfx) want)) (cat tag ": x86-64 -O2 GC64K == -O1") (at rg 1))))
+         (fnf (if (not extra-no-f16c) 0
+                (let ((rn (sh/exec-cmd (list "env" "ALIEN_FORCE_NO_F16C=1" b2 "--call" "main") "")))
+                  (ck (and (fx= (at rn 0) 0) (equal (pfx-line (at rn 1) pfx) want))
+                    (cat tag ": x86-64 -O2 ALIEN_FORCE_NO_F16C=1 == -O1") (at rn 1)))))
+         (fa (cond
+               ((not (fx= (at ca 0) 0)) 1)
+               ((null qemu) (progn (print (cat "[SKIP] " tag " AArch64: qemu-aarch64 not found")) 0))
+               (t (let ((ra (sh/exec-cmd (list qemu "-cpu" "max" ba "--call" "main") "")))
+                    (ck (and (fx= (at ra 0) 0) (equal (pfx-line (at ra 1) pfx) want))
+                      (cat tag ": AArch64 -O2 (qemu) == x86-64 -O1") (cat (at ra 1) (at ra 2)))))))
+         (fw (cond
+               ((or (not (fx= (at cw 0) 0)) (not (fx= (at cwc 0) 0))) 1)
+               ((null nd) (progn (print (cat "[SKIP] " tag " Wasm32: node not found")) 0))
+               (t (let ((rw (sh/exec-cmd (list nd wjs bw) ""))
+                        (rwc (sh/exec-cmd (list nd wjs bwc) "")))
+                    (+ (ck (and (fx= (at rw 0) 0) (equal (pfx-line (at rw 1) pfx) want))
+                         (cat tag ": Wasm32 -O2 non-compact (node) == x86-64 -O1") (cat (at rw 1) (at rw 2)))
+                       (ck (and (fx= (at rwc 0) 0) (equal (pfx-line (at rwc 1) pfx) want))
+                         (cat tag ": Wasm32 -O2 --wasm-compact (node) == x86-64 -O1") (cat (at rwc 1) (at rwc 2))))))))
+         (rev (sh/exec-cmd (list "build/alien-eval" "--eval-file" sf "--call" "main") ""))
+         (fev (ck (and (fx= (at rev 0) 0) (equal (pfx-line (at rev 1) pfx) want))
+                (cat tag ": alien-eval == x86-64 -O1") (cat (at rev 1) (at rev 2))))
+         (rae (if (fx= (at ce 0) 0) (sh/exec-cmd (list "build/alien-air-eval" "--file" airf "--call" pure-fn) "") (vec 1 "" "")))
+         (want-num (if (s/starts-with want pfx) (sub want (len pfx) (len want)) ""))
+         (fae (ck (and (fx= (at rae 0) 0) (equal (s/trim (at rae 1)) want-num))
+                (cat tag ": alien-air-eval (AIR-L) == x86-64 -O1") (cat (at rae 1) (at rae 2)))))
+    (+ (+ (+ fb f1) (+ f2 fnf)) (+ (+ fa fw) (+ fev fae)))))
+
+;; Return byte size of `p` via `sh/file-size`, or `-1` if missing.
+(def- fsz ((p str)) -> i64 !fs-ro (let ((s (sh/file-size p))) (if (numberp s) s -1)))
+
+;; Run Suite 1: scalar f16 PWF + LICM + GVN --fail-on-opt-fallback, tri-ISA + AIR-eval + alien-eval parity,
+;; and Opus R3 LOW-1 compact Wasm32 size pins (`xa-air-ptw-wc-mask-f16` on `f16_pwf`, `xa-air-ptw-worth-p` on `havlak`).
+(def- run-f16-suite ((dir str) (qemu (? str)) (nd (? str)) (wjs str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((f-tri (run-tri-parity dir "f16_pwf" "F16:" "run-f16" (f16-pwf-src) t qemu nd wjs))
+         (sf (jp dir "f16_pwf.aln"))
+         (ron (sh/exec-cmd (list "build/alien" "-O2" "--check-only" "--fail-on-opt-fallback" "--json"
+                                 "--opt-notes-fn" "unpack-f16-loop,pack-f16-loop" "--file" sf) ""))
+         (fon (ck (and (fx= (at ron 0) 0) (s/contains (at ron 1) "\"bailout_count\":0"))
+                "f16 PWF --fail-on-opt-fallback: unpack-f16-loop & pack-f16-loop -> 0 bailouts"
+                (cat (at ron 1) (at ron 2))))
+         (nc-sz (fsz (jp dir "f16_pwf.wasm")))
+         (wc-sz (fsz (jp dir "f16_pwf_wc.wasm")))
+         (fwc (ck (and (fx> wc-sz 0) (fx<= wc-sz 19800) (fx<= (fx+ wc-sz 800) nc-sz))
+                (cat "Wasm32 compact size pin (f16_pwf, xa-air-ptw-wc-mask-f16): " (str wc-sz) " B <= 19800 B (non-compact " (str nc-sz) " B)")
+                (cat "wc=" (cat (str wc-sz) (cat " nc=" (str nc-sz))))))
+         (hwf (jp dir "havlak_wc.wasm"))
+         (chw (sh/exec-cmd (list "build/alien" "-O2" "--target" "wasm32-wasi" "--wasm-strip" "--wasm-compact"
+                                 "--file" "tests/regress/o/o2_r5_havlak_opt.aln" "--out-obj" hwf) ""))
+         (hwc-sz (if (fx= (at chw 0) 0) (fsz hwf) -1))
+         (fhv (ck (and (fx= (at chw 0) 0) (fx> hwc-sz 0) (fx<= hwc-sz 28240))
+                (cat "Wasm32 compact size pin (o2_r5_havlak_opt, xa-air-ptw-worth-p): " (str hwc-sz) " B <= 28240 B")
+                (cat (cat "sz=" (str hwc-sz)) (at chw 2)))))
+    (+ (+ f-tri fon) (+ fwc fhv))))
+
+;; Generate `n` compact ret-sroa + fixnum helpers for `-Os` 64-clone cap check.
+(def- gen-ipa-os-fns ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (let* ((s (str i))
+           (f-ret (cat "(def rs_" s " ((x i64) (y i64)) -> (pair i64 i64) (cons (fx+ x " s ") (fx+ y " s ")))"))
+           (f-fx (cat "(def fx_" s " (a b) (fx+ (fx+ a b) " s "))")))
+      (gen-ipa-os-fns (fx+ i 1) n (cons f-fx (cons f-ret acc))))))
+
+;; Generate calls into all `n` compact ret-sroa + fixnum callees for `-Os`.
+(def- gen-ipa-os-calls ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (let ((s (str i)))
+      (gen-ipa-os-calls (fx+ i 1) n
+        (cons (cat "  (let* ((p (rs_" s " a b)) (q (fx_" s " a b))) (fx+ (fx+ (car p) (cdr p)) q))") acc)))))
+
+;; Build compact `n`-callee program exercising `-Os` 64-clone cap.
+(def- ipa-os-src ((n i64)) -> str
+  (string-join
+    (append (gen-ipa-os-fns 0 n nil)
+      (list
+        "(def- sum-list ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))"
+        "(def run-ipa ((a i64) (b i64)) -> i64"
+        "  (sum-list (list"
+        (string-join (gen-ipa-os-calls 0 n nil) "\n")
+        "  ) 0))"
+        "(def main () -> i64 !io (print (cat \"IPA:\" (str (run-ipa 3 7)))) 0)\n"))
+    "\n"))
+
+;; Build an `n`-callee `--lib` `export-c` program pinning the `ffi-lib` 64-clone cap on ret-sroa + fixnum (Opus LOW-2).
+(def- ipa-lib-src ((n i64)) -> str
+  (string-join
+    (append (gen-ipa-fns 0 n nil)
+      (list
+        "(def- sum-list ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))"
+        "(def run-ipa ((a i64) (b i64) (k i64) (acc i64)) -> i64"
+        "  (if (fx<= k 0) acc"
+        "    (let ((s (sum-list (list"
+        (string-join (gen-ipa-calls 0 n nil) "\n")
+        "    ) 0)))"
+        "      (run-ipa (fx+ a 1) b (fx- k 1) (fx+ acc s)))))"
+        "(def ipa-lib-entry ((a i64) (b i64)) -> i64 (run-ipa a b 2 0))"
+        "(export-c \"ipa_lib_entry\" ipa-lib-entry ((a i64) (b i64)) -> i64)\n"))
+    "\n"))
+
+;; Run Suite 2: native -O2 256-clone IPA cap (80 & 160 callees), -Os / Wasm32 / --lib ffi-lib 64-clone cap preservation.
+(def- run-ipa-cap-suite ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((s80 (jp dir "ipa80.aln")) (s160 (jp dir "ipa160.aln"))
+         (s80-os (jp dir "ipa80_os.aln")) (s80-lib (jp dir "ipa80_lib.aln"))
+         (b80-1 (jp dir "ipa80_o1")) (b80-2 (jp dir "ipa80_o2"))
+         (_w (progn (write-file s80 (ipa-budget-src 80)) (write-file s160 (ipa-budget-src 160))
+                    (write-file s80-os (ipa-os-src 80)) (write-file s80-lib (ipa-lib-src 80))))
+         (on80 (sh/exec-timed (list "build/alien" "-O2" "--check-only" "--fail-on-opt-fallback" "--json"
+                                    "--opt-notes-fn" "run-ipa" "--file" s80) ""))
+         (ms80 (at on80 3))
+         (on160 (sh/exec-timed (list "build/alien" "-O2" "--check-only" "--fail-on-opt-fallback" "--json"
+                                     "--opt-notes-fn" "run-ipa" "--file" s160) ""))
+         (ms160 (at on160 3))
+         (on-os (sh/exec-cmd (list "build/alien" "-Os" "--check-only" "--opt-notes" "--json"
+                                   "--opt-notes-fn" "run-ipa" "--file" s80-os) ""))
+         (on-w (sh/exec-cmd (list "build/alien" "-O2" "--target" "wasm32" "--opt-notes" "--json"
+                                  "--opt-notes-fn" "run-ipa" "--file" s80 "--out-obj" (jp dir "ipa80.wasm")) ""))
+         (on-lib (sh/exec-cmd (list "build/alien" "-O2" "--lib" "--opt-notes" "--json"
+                                    "--opt-notes-fn" "run-ipa" "--file" s80-lib "--out-obj" (jp dir "ipa80_lib.o")) ""))
+         (c1 (sh/exec-cmd (list "build/alien" "-O1" "--file" s80 "--out-elf" b80-1) ""))
+         (c2 (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" s80 "--out-elf" b80-2) ""))
+         (ce160 (sh/exec-cmd (list "build/alien" "-O2" "--emit-air-l" "--file" s160 "--out" (jp dir "ipa160.airl")) ""))
+         (air160 (if (fx= (at ce160 0) 0) (read-file (jp dir "ipa160.airl")) ""))
+         (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b80-1 "--call" "main") "") (vec 1 "" "")))
+         (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b80-2 "--call" "main") "") (vec 1 "" "")))
+         (f1 (ck (and (fx= (at on80 0) 0) (s/contains (at on80 1) "\"bailout_count\":0"))
+               (cat "IPA -O2 80-callee ret_sroa + fixnum: 0 fallbacks (" (str ms80) " ms)") (cat (at on80 1) (at on80 2))))
+         (f2 (ck (and (fx= (at on160 0) 0) (s/contains (at on160 1) "\"bailout_count\":0")
+                      (s/contains air160 "(func __ipa_ret_159 "))
+               (cat "IPA -O2 160-callee non-vacuous ret_sroa (>=160 clones) + fixnum: 0 fallbacks (" (str ms80) " -> " (str ms160) " ms)")
+               (cat (at on160 1) (at on160 2))))
+         (f3 (ck (and (fx= (at on-os 0) 0) (s/contains (at on-os 1) "ret_sroa_clone_budget") (s/contains (at on-os 1) "/64,"))
+               "IPA -Os preserves strict 64-clone cap (clones=65/64)" (cat (at on-os 1) (at on-os 2))))
+         (f4 (ck (and (fx= (at on-w 0) 0) (s/contains (at on-w 1) "ret_sroa_clone_budget") (s/contains (at on-w 1) "/64,"))
+               "IPA Wasm32 preserves strict 64-clone cap (clones=65/64)" (cat (at on-w 1) (at on-w 2))))
+         (f5 (ck (and (fx= (at on-lib 0) 0) (s/contains (at on-lib 1) "ret_sroa_clone_budget")
+                      (s/contains (at on-lib 1) "/64,") (s/contains (at on-lib 1) "fixnum_clone_budget")
+                      (s/contains (at on-lib 1) "cap=64"))
+               "IPA --lib (ffi-lib) preserves strict 64-clone cap on ret_sroa & fixnum" (cat (at on-lib 1) (at on-lib 2))))
+         (f6 (ck (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at r1 0) 0) (fx= (at r2 0) 0)
+                      (equal (pfx-line (at r1 1) "IPA:") (pfx-line (at r2 1) "IPA:")))
+               "IPA 80-callee -O2 --verify-ir == -O1 value parity" (cat (at r1 1) (at r2 1)))))
+    (+ (+ (+ f1 f2) (+ f3 f4)) (+ f5 f6))))
+
+;; Run deterministic `--gc-stats` ALLOC_BYTES Big-O scaling pin (`4x` input must allocate `<= 6x` bytes, zero wall-clock flake).
+(def- check-alloc-linear ((st-exe str) (mode str) (n1 i64) (n4 i64)) -> i64 (!io !exec)
+  (let* ((r1 (sh/exec-cmd (list st-exe "--gc-stats" "--call" "xa-o2-r2-pass-selftest-cli" "--" mode (str n1)) ""))
+         (r4 (sh/exec-cmd (list st-exe "--gc-stats" "--call" "xa-o2-r2-pass-selftest-cli" "--" mode (str n4)) ""))
+         (a1 (parse-kv-i64 (cat (at r1 1) (at r1 2)) "ALLOC_BYTES="))
+         (a4 (parse-kv-i64 (cat (at r4 1) (at r4 2)) "ALLOC_BYTES=")))
+    (ck (and (fx= (at r1 0) 0) (fx= (at r4 0) 0) (fx> a1 0) (fx> a4 0) (fx<= a4 (fx* a1 6)))
+      (cat "Big-O deterministic ALLOC_BYTES " mode " (" (str n1) "->" (str n4) "): " (str a1) " -> " (str a4) " B")
+      (cat (at r1 2) (at r4 2)))))
+
+;; Run Suite 3: _rmv self-recursive + mixed eq-sound splitting + Opus M1 eq witnesses + fmin/fmax NaN/-0.0 +
+;; loop ALLOC_BYTES delta=0 + cross-module f64 param unboxing + gbdt PWF + pass-level selftest (IRV/bf64/Big-O).
+(def- run-rmv-cross-suite ((dir str) (qemu (? str)) (nd (? str)) (wjs str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((f-tri (run-tri-parity dir "rmv_cross" "RMV:" "run-all" (rmv-cross-src) nil qemu nd wjs))
+         (sf (jp dir "rmv_cross.aln"))
+         (b2 (jp dir "rmv_cross_o2"))
+         (air-txt (read-file (jp dir "rmv_cross.airl")))
+         (ls (s/split-lines air-txt))
+         (br-fn (slice-air-fn ls "(func __air_lam_best-in-row_rmv " nil nil))
+         (br-txt (string-join br-fn "\n"))
+         (sm-cl (slice-air-fn ls "(func __air_lam_split-mix-step__uf64_rmv " nil nil))
+         (sm-txt (string-join sm-cl "\n"))
+         (ce-fn (slice-air-fn ls "(func __air_lam_cross_m/clamp-eval_f64 " nil nil))
+         (ce-hdr (if (pairp ce-fn) (car ce-fn) ""))
+         (fmm-fn (slice-air-fn ls "(func cross_m/fmm-bits-hash " nil nil))
+         (fmm-txt (string-join fmm-fn "\n"))
+         (ron (sh/exec-cmd (list "build/alien" "-O2" "--check-only" "--fail-on-opt-fallback" "--json"
+                                 "--opt-notes-fn" "scan-rows,use-non-esc" "--file" sf) ""))
+         (rgc1 (sh/exec-cmd (list b2 "--gc-stats" "--call" "run-rep1") ""))
+         (rgc20 (sh/exec-cmd (list b2 "--gc-stats" "--call" "run-rep20") ""))
+         (ab1 (parse-kv-i64 (cat (at rgc1 1) (at rgc1 2)) "ALLOC_BYTES="))
+         (ab20 (parse-kv-i64 (cat (at rgc20 1) (at rgc20 2)) "ALLOC_BYTES="))
+         (rgb (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--check-only" "--fail-on-opt-fallback" "--json"
+                                 "--opt-notes-fn" "ml.gbdt/scan-bins-for-leaf-log" "--file" "lib/ml/gbdt.aln") ""))
+         (cwd0 (sh/cwd))
+         (st-exe (if (stringp cwd0) (jp cwd0 "build/alien-compiler-selftest") ""))
+         (rst (if (and (fx> (len st-exe) 0) (sh/safe-exe-p st-exe))
+                (sh/exec-cmd (list st-exe "--call" "xa-o2-r2-pass-selftest-cli" "--" "all") "")
+                (vec 1 "" (cat "missing selftest executable: " st-exe))))
+         (f1 (ck (and (pairp br-fn) (s/contains (car br-fn) "-> (i64 f64)") (not (s/contains br-txt "(l.alloc ")))
+               "AIR-L: self-recursive __air_lam_best-in-row_rmv unboxes to -> (i64 f64) with 0 l.alloc"
+               (if (pairp br-fn) (car br-fn) "missing")))
+         (f2 (ck (and (pairp sm-cl) (s/contains (car sm-cl) "-> (i64 f64)") (not (s/contains sm-txt "(l.alloc ")))
+               "AIR-L: mixed split-mix-step spawns non-escaping __uf64_rmv -> (i64 f64) with 0 l.alloc while keeping eq-sound original"
+               (if (pairp sm-cl) (car sm-cl) "missing")))
+         (f3 (ck (and (pairp ce-fn) (s/contains ce-hdr "f64)") (s/contains ce-hdr "-> (f64)")
+                      (s/contains (string-join ce-fn "\n") "(l.fmin ")
+                      (s/contains fmm-txt "(l.fmin ") (s/contains fmm-txt "(l.fmax "))
+               "AIR-L: clamp-eval_f64 & fmm-bits-hash emit l.fmin + l.fmax with NaN-payload/-0.0 parity"
+               ce-hdr))
+         (f4 (ck (and (fx= (at ron 0) 0) (s/contains (at ron 1) "\"bailout_count\":0"))
+               "_rmv PWF --fail-on-opt-fallback: scan-rows & use-non-esc -> 0 bailouts" (cat (at ron 1) (at ron 2))))
+         (f5 (ck (and (fx= (at rgc1 0) 0) (fx= (at rgc20 0) 0) (fx>= ab1 0) (fx= ab20 ab1))
+               (cat "_rmv zero-alloc loop delta: ALLOC_BYTES(rep=20)=" (str ab20) " == ALLOC_BYTES(rep=1)=" (str ab1))
+               (cat (at rgc1 2) (at rgc20 2))))
+         (f6 (ck (and (fx= (at rgb 0) 0) (s/contains (at rgb 1) "\"bailout_count\":0"))
+               "lib/ml/gbdt.aln --fail-on-opt-fallback: ml.gbdt/scan-bins-for-leaf-log -> 0 bailouts" (cat (at rgb 1) (at rgb 2))))
+         (f7 (ck (and (fx= (at rst 0) 0) (s/contains (at rst 1) "O2_R2_SELFTEST_OK:"))
+               "pass-level selftest (live, fail-closed): tight-effect IRV + bf64 GFP + fmm + prof-iso (M1) + ptw gates + O(N) Big-O"
+               (cat (at rst 1) (at rst 2))))
+         (fa1 (check-alloc-linear st-exe "bench-bf64-rot" 64 256))
+         (fa2 (check-alloc-linear st-exe "bench-ufp-chain" 128 512))
+         (fa3 (check-alloc-linear st-exe "bench-ufp-calls" 256 1024))
+         (fa4 (check-alloc-linear st-exe "bench-rmv-ret" 256 1024))
+         (fa5 (check-alloc-linear st-exe "bench-ipa-rej" 512 2048))
+         (fa6 (check-alloc-linear st-exe "bench-ipa-hub" 256 1024)))
+    (+ (+ (+ (+ f-tri f1) (+ f2 f3)) (+ (+ f4 f5) (+ f6 f7))) (+ (+ fa1 fa2) (+ (+ fa3 fa4) (+ fa5 fa6))))))
+
+;; Entry point: runs all 3 -O2 optimizer wave suites cleanly inside a temp directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (own-dir (null args))
+         (dir (if own-dir (sh/mktemp-dir "o2-pwf-f16-ipa") (car args)))
+         (_mk (sh/mkdir-p dir))
+         (qemu (find-tool "qemu-aarch64"))
+         (nd (find-tool "node"))
+         (wjs (jp dir "run_wasi.mjs"))
+         (_wj (write-file wjs "import fs from 'fs'; import { WASI } from 'wasi'; const w=new WASI({version:'preview1',args:['p']}); const m=await WebAssembly.compile(fs.readFileSync(process.argv[2])); const i=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport}); process.exitCode=w.start(i);\n"))
+         (f1 (run-f16-suite dir qemu nd wjs))
+         (f2 (run-ipa-cap-suite dir))
+         (f3 (run-rmv-cross-suite dir qemu nd wjs))
+         (tot (+ (+ f1 f2) f3))
+         (_rm (if own-dir (sh/rm-rf dir) nil)))
+    (print (if (fx= tot 0) "o2_pwf_f16_ipa_unbox_test: PASS" (cat "o2_pwf_f16_ipa_unbox_test: FAIL=" (str tot))))
+    (if (fx= tot 0) 0 1)))
