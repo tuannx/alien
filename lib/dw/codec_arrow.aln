@@ -62,10 +62,12 @@
     (if (fx>= i n) dst (i32-vec->i64-vec v (fx+ i 1) n (i64-vec-set dst i (i32-vec-ref v i)))))
 
   ;; Widen f32-vec into f64-vec for arrow_ipc_write/float-array-vec (TFloat 1).
+  ;; @opt-hot
   (def- f32-vec->f64-vec ((v f32-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (f32-vec->f64-vec v (fx+ i 1) n (f64-vec-set dst i (f32-vec-ref v i)))))
 
   ;; Convert u8-vec boolean column into (list bool).
+  ;; @opt-hot
   (def- u8-vec->bool-list ((v u8-vec) (i i64) (n i64) (acc (list bool))) -> (list bool)
     (if (fx>= i n) (reverse acc) (u8-vec->bool-list v (fx+ i 1) n (cons (not (fx= (u8-vec-ref v i) 0)) acc))))
 
@@ -201,35 +203,6 @@
   ;;    Slices arbitrary batch sizes onto ALNDW1 <= 2,048-row chunks & <= 65,536-row stripes!
   ;; ---------------------------------------------------------------------------
 
-  ;; Map Arrow DType to AlienDW DwType (strictly rejecting non-microsecond Timestamp units!).
-  (def- arrow-dtype->dw-type ((dt am/DType)) -> (res/Result s/DwType s/DwErr)
-    (match dt
-      ((am/TInt bits signed)
-       (cond
-         ((and signed (fx= bits 64)) (res/Ok (s/DwI64)))
-         ((and signed (fx= bits 32)) (res/Ok (s/DwI32)))
-         ((and signed (or (fx= bits 8) (fx= bits 16))) (res/Ok (s/DwI32)))
-         ((and (not signed) (or (fx= bits 8) (fx= bits 16) (fx= bits 32))) (res/Ok (s/DwI64)))
-         (t (res/Err (s/DwErrUnsupported "unsigned 64-bit Arrow int not supported in 61-bit fixnum DwI64")))))
-      ((am/TDate unit)
-       (if (fx= unit 0)
-         (res/Ok (s/DwDate32))
-         (res/Err (s/DwErrUnsupported "Arrow Date64 (unit != 0) unsupported without rescaling"))))
-      ((am/TTimestamp unit _)
-       (if (fx= unit 2)
-         (res/Ok (s/DwTsUs))
-         (res/Err (s/DwErrUnsupported "Arrow Timestamp unit != microsecond (2) unsupported without rescaling"))))
-      ((am/TFloat prec)
-       (cond ((fx= prec 2) (res/Ok (s/DwF64)))
-             ((fx= prec 1) (res/Ok (s/DwF32)))
-             (t (res/Err (s/DwErrUnsupported "f16 Arrow float not supported")))))
-      (am/TBool (res/Ok (s/DwBool)))
-      (am/TUtf8 (res/Ok (s/DwStrView)))
-      (am/TLargeUtf8 (res/Ok (s/DwStrView)))
-      (am/TBinary (res/Ok (s/DwBytes)))
-      (am/TLargeBinary (res/Ok (s/DwBytes)))
-      (_ (res/Err (s/DwErrUnsupported "unsupported Arrow DType for AlienDW import")))))
-
   ;; Convert Arrow Schema into validated DwSchema (rejecting unresolved dictionary-encoded fields fail-closed!).
   (def- arrow-schema->dw-schema ((tname str) (flds (vec am/Field)) (i i64) (n i64) (acc (pvec s/DwColDef)))
                                 -> (res/Result s/DwSchema s/DwErr)
@@ -238,44 +211,99 @@
       (let ((f (at flds i)))
         (if (not (null (am/field-dict f)))
           (res/Err (s/DwErrUnsupported "dictionary-encoded Arrow fields not yet supported in flat bulk import"))
-          (match (arrow-dtype->dw-type (am/field-type f))
-            ((res/Err e) (res/Err e))
-            ((res/Ok ty)
-             (arrow-schema->dw-schema tname flds (fx+ i 1) n
-                                      (pvec-push acc (s/make-dwcoldef (am/field-name f) ty (am/field-nullable f))))))))))
+          (let ((r (match (am/field-type f)
+                     ((am/TInt bits signed)
+                      (cond
+                        ((and signed (fx= bits 64)) (res/Ok (s/DwI64)))
+                        ((and signed (or (fx= bits 32) (fx= bits 8) (fx= bits 16))) (res/Ok (s/DwI32)))
+                        ((and (not signed) (or (fx= bits 8) (fx= bits 16) (fx= bits 32))) (res/Ok (s/DwI64)))
+                        (t (res/Err "unsigned 64-bit Arrow int not supported in 61-bit fixnum DwI64"))))
+                     ((am/TDate unit)
+                      (if (fx= unit 0) (res/Ok (s/DwDate32))
+                        (res/Err "Arrow Date64 (unit != 0) unsupported without rescaling")))
+                     ((am/TTimestamp unit _)
+                      (if (fx= unit 2) (res/Ok (s/DwTsUs))
+                        (res/Err "Arrow Timestamp unit != microsecond (2) unsupported without rescaling")))
+                     ((am/TFloat prec)
+                      (cond ((fx= prec 2) (res/Ok (s/DwF64)))
+                            ((fx= prec 1) (res/Ok (s/DwF32)))
+                            (t (res/Err "f16 Arrow float not supported"))))
+                     (am/TBool (res/Ok (s/DwBool)))
+                     (am/TUtf8 (res/Ok (s/DwStrView)))
+                     (am/TLargeUtf8 (res/Ok (s/DwStrView)))
+                     (am/TBinary (res/Ok (s/DwBytes)))
+                     (am/TLargeBinary (res/Ok (s/DwBytes)))
+                     (_ (res/Err "unsupported Arrow DType for AlienDW import")))))
+            (match r
+              ((res/Err msg) (res/Err (s/DwErrUnsupported msg)))
+              ((res/Ok ty)
+               (arrow-schema->dw-schema tname flds (fx+ i 1) n
+                                        (pvec-push acc (s/make-dwcoldef (am/field-name f) ty (am/field-nullable f)))))))))))
 
-  ;; Build AlienDW 56-bit validity bitmap for Arrow Array slice [off..off+n) when array-nulls > 0.
-  (def- arrow-valid-slice-loop ((arr am/Array) (off i64) (i i64) (n i64) (bm !i64-vec)) -> i64-vec
-    (cond
-      ((fx>= i n) bm)
-      ((aipc/valid? arr (fx+ off i))
-       (let ((w (fx/ i 56)) (b (fxmod i 56)))
-         (arrow-valid-slice-loop arr off (fx+ i 1) n (i64-vec-set bm w (fxor (i64-vec-ref bm w) (fxshl 1 b))))))
-      (t (arrow-valid-slice-loop arr off (fx+ i 1) n bm))))
+  ;; Effective number of rows in [off..off+n) whose bit index fits within Arrow Buf b (0 when invalid).
+  (def- buf-bit-eff-n ((b am/Buf) (off i64) (n i64)) -> i64
+    (let* ((o (am/buf-off b)) (bl (am/buf-len b)) (sl (len (am/buf-src b)))
+           (lim (if (and (fx>= o 0) (fx>= bl 0) (fx<= o sl))
+                  (let ((rem (fx- sl o))) (if (fx< bl rem) bl rem))
+                  0)))
+      (cond
+        ((or (fx<= n 0) (fx< off 0) (fx<= lim (fxshr off 3))) 0)
+        ((fx> lim 144115188075855871) n)
+        (t (let ((avail (fx- (fxshl lim 3) off))) (if (fx< avail n) avail n))))))
+
+  ;; Pack rem (<= 56) LSB-first bits from s starting at bit index k into a 56-bit AlienDW validity word.
+  ;; @opt-hot
+  (def- pack-valid-word ((s str) (k i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
+      acc
+      (let* ((r (fx- rem 1))
+             (kj (fx+ k r))
+             (bit (fxand (fxshr (byte s (fxshr kj 3)) (fxand kj 7)) 1)))
+        (pack-valid-word s k r (fxor (fxshl acc 1) bit)))))
+
+  ;; Build packed 56-bit word vector for Arrow bit-buffer slice [bit-off..bit-off+rem).
+  ;; Uses 1-instruction 7-byte bytes-u56-at loads for byte-aligned full 56-bit words and pack-valid-word for tails.
+  ;; @opt-hot
+  (def- arrow-valid-slice-loop ((s str) (bit-off i64) (w i64) (rem i64) (bm !i64-vec)) -> i64-vec
+    (if (fx<= rem 0)
+      bm
+      (let* ((cnt (if (fx< rem 56) rem 56))
+             (word (if (and (fx= cnt 56) (fx= (fxand bit-off 7) 0))
+                     (bytes-u56-at s (fxshr bit-off 3))
+                     (pack-valid-word s bit-off cnt 0))))
+        (arrow-valid-slice-loop s (fx+ bit-off cnt) (fx+ w 1) (fx- rem cnt)
+                                (i64-vec-set bm w word)))))
 
   ;; Return nil when array has 0 nulls, else packed 56-bit validity bitmap for slice [off..off+n).
   (def- arrow-valid-bm-slice ((arr am/Array) (off i64) (n i64)) -> (? i64-vec)
     (if (fx= (aipc/null-count arr) 0)
       nil
-      (arrow-valid-slice-loop arr off 0 n (i64-vec-make (fx/ (fx+ n 55) 56) 0))))
+      (let ((words (fx/ (fx+ n 55) 56)))
+        (if (and (null (am/array-dict arr)) (match (am/array-type arr) ((am/TNull) t) (_ nil)))
+          (i64-vec-make words 0)
+          (let* ((vb (am/array-validity arr))
+                 (en (buf-bit-eff-n vb off n)))
+            (arrow-valid-slice-loop (am/buf-src vb) (fx+ (fxshl (am/buf-off vb) 3) off) 0 en (i64-vec-make words 0)))))))
 
-  ;; Verify every non-null i64 in v[i..n) is within Alien 61-bit signed fixnum domain.
-  (def- check-i64-fix-loop ((v i64-vec) (bm (? i64-vec)) (i i64) (n i64)) -> bool
+  ;; Verify every i64 in v[i..n) is within Alien 61-bit signed fixnum domain.
+  ;; @opt-hot
+  (def- check-i64-fix-loop ((v i64-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((and (c/dw-valid-get bm i) (not (fixnump (i64-vec-ref v i)))) nil)
-      (t (check-i64-fix-loop v bm (fx+ i 1) n))))
+      ((not (fixnump (i64-vec-ref v i))) nil)
+      (t (check-i64-fix-loop v (fx+ i 1) n))))
 
-  ;; Copy validated i64-vec into a clean i64-vec with every NULL slot zeroed so no BigInt can survive in ChunkI64.
-  (def- sanitize-i64-nulls-lp ((src i64-vec) (bm i64-vec) (i i64) (n i64) (dst !i64-vec)) -> i64-vec
-    (if (fx>= i n)
-      dst
-      (let ((val (if (c/dw-valid-get bm i) (i64-vec-ref src i) 0)))
-        (sanitize-i64-nulls-lp src bm (fx+ i 1) n (i64-vec-set dst i val)))))
-
-  ;; Sanitize NULL slots of an imported i64-vec when a validity bitmap is present.
-  (def- sanitize-i64-nulls ((iv i64-vec) (bm (? i64-vec)) (n i64)) -> i64-vec
-    (if (null bm) iv (sanitize-i64-nulls-lp iv bm 0 n (i64-vec-make n 0))))
+  ;; Validate every non-null i64 in src[i..n) is a 61-bit fixnum while copying into dst with NULL slots zeroed.
+  ;; @opt-hot
+  (def- sanitize-i64-nulls-lp ((src i64-vec) (bm i64-vec) (i i64) (n i64) (dst !i64-vec)) -> (? i64-vec)
+    (cond
+      ((fx>= i n) dst)
+      ((c/dw-valid-get bm i)
+       (let ((v (i64-vec-ref src i)))
+         (if (fixnump v)
+           (sanitize-i64-nulls-lp src bm (fx+ i 1) n (i64-vec-set dst i v))
+           nil)))
+      (t (sanitize-i64-nulls-lp src bm (fx+ i 1) n dst))))
 
   ;; Subtraction- and shift-safe check that Arrow Buf `b1` covers byte slice [off*W .. (off+n)*W) inside `buf-src`.
   (def- arrow-buf-ok-p ((b1 am/Buf) (off i64) (n i64) (shift i64)) -> bool
@@ -286,37 +314,46 @@
            (fx>= off 0) (fx>= n 0) (fx<= off (fxshr blen shift))
            (fx<= n (fxshr (fx- blen (fxshl off shift)) shift)))))
 
-  ;; Fill u8-vec from Arrow boolean array slice [off..off+n).
-  (def- arrow-bools-slice ((arr am/Array) (off i64) (i i64) (n i64) (dst !u8-vec)) -> u8-vec
-    (if (fx>= i n)
-      dst
-      (let ((k (fx+ off i)))
-        (arrow-bools-slice arr off (fx+ i 1) n
-                           (u8-vec-set dst i (if (and (aipc/valid? arr k) (aipc/bool-at arr k)) 1 0))))))
+  ;; Expand packed 56-bit boolean word vector bv (optionally ANDed with validity bm) into pre-zeroed u8-vec dst.
+  ;; @opt-hot
+  (def- arrow-bools-unpack ((bv i64-vec) (bm (? i64-vec)) (w i64) (mw i64) (j i64) (dst !u8-vec)) -> u8-vec
+    (cond
+      ((not (fx= mw 0))
+       (arrow-bools-unpack bv bm w (fxshr mw 1) (fx+ j 1)
+                           (if (fx= (fxand mw 1) 0) dst (u8-vec-set dst j 1))))
+      ((fx< w 0) dst)
+      (t
+       (let* ((raw (i64-vec-ref bv w))
+              (nw (if (null bm) raw (fxand raw (i64-vec-ref bm w)))))
+         (arrow-bools-unpack bv bm (fx- w 1) nw (fx* w 56) dst)))))
 
   ;; Fill i32-vec from narrow Arrow int (8/16-bit) slice [off..off+n).
-  (def- arrow-ints-slice ((arr am/Array) (off i64) (i i64) (n i64) (dst !i32-vec)) -> i32-vec
+  (def- arrow-ints-slice ((arr am/Array) (bm (? i64-vec)) (off i64) (i i64) (n i64) (dst !i32-vec)) -> i32-vec
     (if (fx>= i n)
       dst
-      (let* ((k (fx+ off i))
-             (v (if (aipc/valid? arr k) (aipc/int-at arr k) 0)))
-        (arrow-ints-slice arr off (fx+ i 1) n (i32-vec-set dst i (if (fixnump v) v 0))))))
+      (let ((v (if (c/dw-valid-get bm i) (aipc/int-at arr (fx+ off i)) 0)))
+        (arrow-ints-slice arr bm off (fx+ i 1) n (i32-vec-set dst i (if (fixnump v) v 0))))))
 
   ;; Fill i64-vec from unsigned narrow Arrow int (8/16/32-bit) slice [off..off+n).
-  (def- arrow-uints-slice ((arr am/Array) (off i64) (i i64) (n i64) (dst !i64-vec)) -> i64-vec
+  (def- arrow-uints-slice ((arr am/Array) (bm (? i64-vec)) (w i64) (off i64) (i i64) (n i64) (dst !i64-vec)) -> i64-vec
     (if (fx>= i n)
       dst
-      (let* ((k (fx+ off i))
-             (v (if (aipc/valid? arr k) (aipc/uint-at arr k) 0)))
-        (arrow-uints-slice arr off (fx+ i 1) n (i64-vec-set dst i (if (fixnump v) v 0))))))
+      (let* ((v (if (c/dw-valid-get bm i) (aipc/int-at arr (fx+ off i)) 0))
+             (u
+               (cond
+                 ((not (fixnump v)) 0)
+                 ((fx>= v 0) v)
+                 (t
+                  (case w ((1) (fx+ v 256)) ((2) (fx+ v 65536)) ((4) (fx+ v 4294967296)) (else 0))))))
+        (arrow-uints-slice arr bm w off (fx+ i 1) n (i64-vec-set dst i u)))))
 
-  ;; Pack Arrow UTF-8/Binary array slice [base..base+n) into AlienDW (offsets, bytes, prefix7), enforcing cell and byte caps.
-  (def- arrow-strs-slice ((arr am/Array) (base i64) (i i64) (n i64) (boff i64) (cap i64) (offs !i64-vec)
-                          (p7 !i64-vec) (want-p7 bool) (parts (list str))) -> (res/Result (tuple i64-vec str i64-vec) s/DwErr)
+  ;; Pack Arrow UTF-8/Binary array slice [base..base+n) directly into ChunkStrView or ChunkBytes, enforcing cell and byte caps.
+  (def- arrow-strs-slice ((arr am/Array) (bm (? i64-vec)) (base i64) (i i64) (n i64) (boff i64) (cap i64)
+                          (offs !i64-vec) (p7 !i64-vec) (want-p7 bool) (parts (list str))) -> (res/Result c/DwColChunk s/DwErr)
     (if (fx>= i n)
-      (res/Ok (vec (i64-vec-set offs n boff) (bytes-concat (reverse parts)) p7))
-      (let* ((k (fx+ base i))
-             (st (if (aipc/valid? arr k) (aipc/bytes-at arr k) ""))
+      (let ((o2 (i64-vec-set offs n boff)) (bs (bytes-concat (reverse parts))))
+        (res/Ok (if want-p7 (c/ChunkStrView o2 bs p7 bm) (c/ChunkBytes o2 bs bm))))
+      (let* ((st (if (c/dw-valid-get bm i) (aipc/bytes-at arr (fx+ base i)) ""))
              (sl (len st)))
         (cond
           ((fx> sl (s/DW-MAX-CELL-BYTES))
@@ -324,92 +361,91 @@
           ((fx> sl (fx- cap boff))
            (res/Err (s/DwErrMemLimit "arrow materialized string/bytes column exceeds memory cap")))
           (t
-           (arrow-strs-slice arr base (fx+ i 1) n (fx+ boff sl) cap (i64-vec-set offs i boff)
+           (arrow-strs-slice arr bm base (fx+ i 1) n (fx+ boff sl) cap (i64-vec-set offs i boff)
                              (if want-p7 (i64-vec-set p7 i (s/dw-str-prefix7 st)) p7) want-p7 (cons st parts)))))))
 
-  ;; Materialized payload byte count of a string/bytes column chunk (0 for fixed-width columns).
-  (def- arrow-col-var-bytes ((cc c/DwColChunk)) -> i64
-    (match cc ((c/ChunkStrView _ bs _ _) (len bs)) ((c/ChunkBytes _ bs _) (len bs)) (_ 0)))
+  ;; Bulk-copy and fixnum-validate an Arrow 64-bit integer/timestamp buffer slice into ChunkI64.
+  (def- arrow-i64-bulk ((b1 am/Buf) (bm (? i64-vec)) (off i64) (n i64) (ts? bool)) -> (res/Result c/DwColChunk s/DwErr)
+    (if (not (arrow-buf-ok-p b1 off n 3))
+      (res/Err (s/DwErrCorrupt (if ts? "arrow timestamp buffer out of bounds" "arrow i64 buffer out of bounds")))
+      (let* ((iv (bytes-to-i64-vec (am/buf-src b1) (fx+ (am/buf-off b1) (fxshl off 3)) n))
+             (sv (if (null bm)
+                   (if (check-i64-fix-loop iv 0 n) iv nil)
+                   (sanitize-i64-nulls-lp iv bm 0 n (i64-vec-make n 0)))))
+        (if (null sv)
+          (res/Err (s/DwErrOverflow (if ts? "arrow timestamp exceeds 61-bit fixnum domain"
+                                      "arrow i64 value exceeds 61-bit fixnum domain")))
+          (res/Ok (c/ChunkI64 sv bm))))))
+
+  ;; Bulk-copy an Arrow 32-bit integer/date32 buffer slice into ChunkI32.
+  (def- arrow-i32-bulk ((b1 am/Buf) (bm (? i64-vec)) (off i64) (n i64) (date? bool)) -> (res/Result c/DwColChunk s/DwErr)
+    (if (not (arrow-buf-ok-p b1 off n 2))
+      (res/Err (s/DwErrCorrupt (if date? "arrow date32 buffer out of bounds" "arrow i32 buffer out of bounds")))
+      (res/Ok (c/ChunkI32 (bytes-to-i32-vec (am/buf-src b1) (fx+ (am/buf-off b1) (fxshl off 2)) n) bm))))
 
   ;; Convert Arrow Array slice [off..off+n) into validated DwColChunk (bounds-checked bulk memcpy & string byte cap).
   (def dw-arrow-array-slice->colchunk ((ty s/DwType) (arr am/Array) (off i64) (n i64) (str-cap i64))
                                       -> (res/Result c/DwColChunk s/DwErr)
     (if (or (fx< off 0) (fx< n 0) (fx> off (am/array-length arr)) (fx> n (fx- (am/array-length arr) off)))
       (res/Err (s/DwErrCorrupt "arrow array slice exceeds array length"))
-      (let ((bm (arrow-valid-bm-slice arr off n))
-            (b1 (am/array-b1 arr))
-            (cap (if (fx< str-cap (s/DW-MAX-COL-UNCOMP)) str-cap (s/DW-MAX-COL-UNCOMP))))
+      (let* ((bm (arrow-valid-bm-slice arr off n))
+             (b1 (am/array-b1 arr))
+             (bsrc (am/buf-src b1))
+             (boff (am/buf-off b1))
+             (cap (if (fx< str-cap (s/DW-MAX-COL-UNCOMP)) str-cap (s/DW-MAX-COL-UNCOMP))))
         (match ty
           (s/DwI64
            (match (am/array-type arr)
-             ((am/TInt 64 t)
-              (if (not (arrow-buf-ok-p b1 off n 3))
-                (res/Err (s/DwErrCorrupt "arrow i64 buffer out of bounds"))
-                (let ((iv (bytes-to-i64-vec (am/buf-src b1) (fx+ (am/buf-off b1) (fxshl off 3)) n)))
-                  (if (check-i64-fix-loop iv bm 0 n)
-                    (res/Ok (c/ChunkI64 (sanitize-i64-nulls iv bm n) bm))
-                    (res/Err (s/DwErrOverflow "arrow i64 value exceeds 61-bit fixnum domain"))))))
-             (_ (res/Ok (c/ChunkI64 (arrow-uints-slice arr off 0 n (i64-vec-make n 0)) bm)))))
-          (s/DwTsUs
-           (if (not (arrow-buf-ok-p b1 off n 3))
-             (res/Err (s/DwErrCorrupt "arrow timestamp buffer out of bounds"))
-             (let ((iv (bytes-to-i64-vec (am/buf-src b1) (fx+ (am/buf-off b1) (fxshl off 3)) n)))
-               (if (check-i64-fix-loop iv bm 0 n)
-                 (res/Ok (c/ChunkI64 (sanitize-i64-nulls iv bm n) bm))
-                 (res/Err (s/DwErrOverflow "arrow timestamp exceeds 61-bit fixnum domain"))))))
+             ((am/TInt 64 t) (arrow-i64-bulk b1 bm off n nil))
+             (_ (res/Ok (c/ChunkI64 (arrow-uints-slice arr bm (am/fixed-width (am/array-type arr)) off 0 n (i64-vec-make n 0)) bm)))))
+          (s/DwTsUs (arrow-i64-bulk b1 bm off n t))
           (s/DwDate32
            (match (am/array-type arr)
-             ((am/TDate 0)
-              (if (not (arrow-buf-ok-p b1 off n 2))
-                (res/Err (s/DwErrCorrupt "arrow date32 buffer out of bounds"))
-                (res/Ok (c/ChunkI32 (bytes-to-i32-vec (am/buf-src b1) (fx+ (am/buf-off b1) (fxshl off 2)) n) bm))))
+             ((am/TDate 0) (arrow-i32-bulk b1 bm off n t))
              (_ (res/Err (s/DwErrTypeError "arrow date32 column requires Arrow TDate(0) array")))))
           (s/DwI32
            (match (am/array-type arr)
-             ((am/TInt 32 t)
-              (if (not (arrow-buf-ok-p b1 off n 2))
-                (res/Err (s/DwErrCorrupt "arrow i32 buffer out of bounds"))
-                (res/Ok (c/ChunkI32 (bytes-to-i32-vec (am/buf-src b1) (fx+ (am/buf-off b1) (fxshl off 2)) n) bm))))
-             (_ (res/Ok (c/ChunkI32 (arrow-ints-slice arr off 0 n (i32-vec-make n 0)) bm)))))
+             ((am/TInt 32 t) (arrow-i32-bulk b1 bm off n nil))
+             (_ (res/Ok (c/ChunkI32 (arrow-ints-slice arr bm off 0 n (i32-vec-make n 0)) bm)))))
           (s/DwF64
            (if (not (arrow-buf-ok-p b1 off n 3))
              (res/Err (s/DwErrCorrupt "arrow f64 buffer out of bounds"))
-             (res/Ok (c/ChunkF64 (bytes-to-f64-vec (am/buf-src b1) (fx+ (am/buf-off b1) (fxshl off 3)) n) bm))))
+             (res/Ok (c/ChunkF64 (bytes-to-f64-vec bsrc (fx+ boff (fxshl off 3)) n) bm))))
           (s/DwF32
            (if (not (arrow-buf-ok-p b1 off n 2))
              (res/Err (s/DwErrCorrupt "arrow f32 buffer out of bounds"))
-             (res/Ok (c/ChunkF32 (bytes-to-f32-vec (am/buf-src b1) (fx+ (am/buf-off b1) (fxshl off 2)) n) bm))))
-          (s/DwBool (res/Ok (c/ChunkBool (arrow-bools-slice arr off 0 n (u8-vec-make n 0)) bm)))
-          (s/DwStrView
-           (match (arrow-strs-slice arr off 0 n 0 cap (i64-vec-make (fx+ n 1) 0) (i64-vec-make n 0) t nil)
-             ((res/Err e) (res/Err e))
-             ((res/Ok t3) (res/Ok (c/ChunkStrView (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2) bm)))))
-          (s/DwBytes
-           (match (arrow-strs-slice arr off 0 n 0 cap (i64-vec-make (fx+ n 1) 0) (i64-vec-make 0 0) nil nil)
-             ((res/Err e) (res/Err e))
-             ((res/Ok t3) (res/Ok (c/ChunkBytes (vec-ref t3 0) (vec-ref t3 1) bm)))))
+             (res/Ok (c/ChunkF32 (bytes-to-f32-vec bsrc (fx+ boff (fxshl off 2)) n) bm))))
+          (s/DwBool
+           (res/Ok (c/ChunkBool
+                     (if (and (null (am/array-dict arr)) (match (am/array-type arr) ((am/TBool) t) (_ nil)))
+                       (let* ((en (buf-bit-eff-n b1 off n))
+                              (words (fx/ (fx+ en 55) 56))
+                              (bv (arrow-valid-slice-loop bsrc (fx+ (fxshl boff 3) off)
+                                                          0 en (i64-vec-make words 0))))
+                         (arrow-bools-unpack bv bm (fx- words 1) 0 0 (u8-vec-make n 0)))
+                       (u8-vec-make n 0))
+                     bm)))
+          (s/DwStrView (arrow-strs-slice arr bm off 0 n 0 cap (i64-vec-make (fx+ n 1) 0) (i64-vec-make n 0) t nil))
+          (s/DwBytes (arrow-strs-slice arr bm off 0 n 0 cap (i64-vec-make (fx+ n 1) 0) (i64-vec-make 0 0) nil nil))
           (_ (res/Err (s/DwErrUnsupported "unsupported DwType in Arrow import")))))))
 
-  ;; Build one canonical <= 2,048-row DwChunk from Arrow batch columns slice [off..off+k), tracking remaining stripe bytes.
-  (def- arrow-slice->chunk ((sc s/DwSchema) (cols (vec am/Array)) (off i64) (k i64) (ci i64) (nc i64)
-                            (rem-bytes i64) (acc (pvec c/DwColChunk))) -> (res/Result (pair c/DwChunk i64) s/DwErr)
-    (if (fx>= ci nc)
-      (res/Ok (cons (c/make-dwchunk k acc) rem-bytes))
-      (let ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci))))
-        (match (dw-arrow-array-slice->colchunk ty (at cols ci) off k rem-bytes)
-          ((res/Err e) (res/Err e))
-          ((res/Ok cc)
-           (arrow-slice->chunk sc cols off k (fx+ ci 1) nc (fx- rem-bytes (arrow-col-var-bytes cc)) (pvec-push acc cc)))))))
-
   ;; Slice a <= 65,536-row stripe range [off..end) into canonical <= 2,048-row DwChunks within the 32 MiB stripe cap.
-  (def- arrow-range->chunks ((sc s/DwSchema) (cols (vec am/Array)) (off i64) (end i64) (nc i64)
-                             (rem-bytes i64) (acc (pvec c/DwChunk))) -> (res/Result (pvec c/DwChunk) s/DwErr)
+  (def- arrow-range->chunks ((sc s/DwSchema) (cols (vec am/Array)) (off i64) (end i64) (ci i64) (nc i64)
+                             (rem-bytes i64) (cacc (pvec c/DwColChunk)) (acc (pvec c/DwChunk)))
+                            -> (res/Result (pvec c/DwChunk) s/DwErr)
     (if (fx>= off end)
       (res/Ok acc)
       (let ((k (if (fx< (fx+ off 2048) end) 2048 (fx- end off))))
-        (match (arrow-slice->chunk sc cols off k 0 nc rem-bytes (pvec-empty))
-          ((res/Err e) (res/Err e))
-          ((res/Ok pr) (arrow-range->chunks sc cols (fx+ off k) end nc (cdr pr) (pvec-push acc (car pr))))))))
+        (if (fx>= ci nc)
+          (arrow-range->chunks sc cols (fx+ off k) end 0 nc rem-bytes (pvec-empty)
+                               (pvec-push acc (c/make-dwchunk k cacc)))
+          (let ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci))))
+            (match (dw-arrow-array-slice->colchunk ty (at cols ci) off k rem-bytes)
+              ((res/Err e) (res/Err e))
+              ((res/Ok cc)
+               (let ((vb (match cc ((c/ChunkStrView _ bs _ _) (len bs)) ((c/ChunkBytes _ bs _) (len bs)) (_ 0))))
+                 (arrow-range->chunks sc cols off end (fx+ ci 1) nc (fx- rem-bytes vb)
+                                      (pvec-push cacc cc) acc)))))))))
 
   ;; Slice an arbitrary-size Arrow batch [off..tot) into canonical <= 65,536-row DwStripes of <= 2,048-row chunks!
   (def- arrow-batch->stripes-loop ((sbbf-t i64-vec) (sc s/DwSchema) (cols (vec am/Array))
@@ -418,7 +454,7 @@
     (if (fx>= off tot)
       (res/Ok acc)
       (let ((end (if (fx< (fx+ off 65536) tot) (fx+ off 65536) tot)))
-        (match (arrow-range->chunks sc cols off end nc (s/DW-MAX-STRIPE-UNCOMP) (pvec-empty))
+        (match (arrow-range->chunks sc cols off end 0 nc (s/DW-MAX-STRIPE-UNCOMP) (pvec-empty) (pvec-empty))
           ((res/Err e) (res/Err e))
           ((res/Ok chs)
            (let ((st (c/dw-stripe-from-chunks sbbf-t sc chs 0)))
@@ -444,14 +480,13 @@
 
   ;; Zero-copy Arrow IPC File/Stream open & row-count inspection (rejecting negative batch counts or 61-bit overflow).
   (def dw-arrow-ipc-row-count ((bs str)) -> (res/Result i64 s/DwErr)
-    (let ((tr (if (aipc/file? bs) (aipc/read-ipc bs) (aipc/read-stream bs))))
-      (match tr
-        ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "arrow open failed: " msg))))
-        ((res/Ok atbl)
-         (let ((tot (sum-batch-rows (aipc/table-batches atbl) 0)))
-           (if (fx< tot 0)
-             (res/Err (s/DwErrOverflow "arrow batch row count negative or exceeds 61-bit fixnum domain"))
-             (res/Ok tot)))))))
+    (match (if (aipc/file? bs) (aipc/read-ipc bs) (aipc/read-stream bs))
+      ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "arrow open failed: " msg))))
+      ((res/Ok atbl)
+       (let ((tot (sum-batch-rows (aipc/table-batches atbl) 0)))
+         (if (fx< tot 0)
+           (res/Err (s/DwErrOverflow "arrow batch row count negative or exceeds 61-bit fixnum domain"))
+           (res/Ok tot))))))
 
   ;; Sum batch row counts across Arrow RecordBatches; returns -1 on negative length or 61-bit overflow.
   (def- sum-batch-rows ((bs (list am/Batch)) (acc i64)) -> i64
@@ -461,14 +496,13 @@
 
   ;; Import Apache Arrow IPC File (Feather v2) OR Streaming bytes into a validated canonical DwTable!
   (def dw-arrow-ipc->table ((sbbf-t i64-vec) (table-name str) (bs str)) -> (res/Result c/DwTable s/DwErr)
-    (let ((tr (if (aipc/file? bs) (aipc/read-ipc bs) (aipc/read-stream bs))))
-      (match tr
-        ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "arrow decode failed: " msg))))
-        ((res/Ok atbl)
-         (let ((flds (am/schema-fields (aipc/table-schema atbl))))
-           (match (arrow-schema->dw-schema table-name flds 0 (len flds) (pvec-empty))
-             ((res/Err e) (res/Err e))
-             ((res/Ok sc)
-              (match (arrow-batches->stripes sbbf-t sc (aipc/table-batches atbl) (pvec-empty))
-                ((res/Err e) (res/Err e))
-                ((res/Ok sts) (res/Ok (c/dw-table-from-stripes sc sts))))))))))))
+    (match (if (aipc/file? bs) (aipc/read-ipc bs) (aipc/read-stream bs))
+      ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "arrow decode failed: " msg))))
+      ((res/Ok atbl)
+       (let ((flds (am/schema-fields (aipc/table-schema atbl))))
+         (match (arrow-schema->dw-schema table-name flds 0 (len flds) (pvec-empty))
+           ((res/Err e) (res/Err e))
+           ((res/Ok sc)
+            (match (arrow-batches->stripes sbbf-t sc (aipc/table-batches atbl) (pvec-empty))
+              ((res/Err e) (res/Err e))
+              ((res/Ok sts) (res/Ok (c/dw-table-from-stripes sc sts)))))))))))
