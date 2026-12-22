@@ -1358,3 +1358,145 @@
            (xa-air-r5ca-idx-cset blks b nb iv (fx+ i 1) ni (if (null v) cs (put cs v t)))))
         ((fx>= b nb) cs)
         (t (let ((is (vec-ref (vec-ref blks b) 4))) (xa-air-r5ca-idx-cset blks (fx+ b 1) nb is 0 (vec-len is) cs)))))
+
+;; Strip `(range ...)` facts only when `ty` is raw `i64`.
+(def- xa-air-opt-i64-strip-rng (ty fs)
+  (if (xa-air-v-type-is-p ty "i64") (xa-air-opt-ll-strip-rng-fs fs nil) fs))
+
+;; Symmetric fit60 bounds survive a negating backedge without wrapping.
+(def- xa-air-opt-sf-rf60-p (rg)
+  (and (pairp rg) (>= (car rg) -288230376151711743) (<= (cdr rg) 288230376151711743)))
+
+;; Prove fit60 for a boxed word using its defining instruction, not its name.
+(def- xa-air-opt-sf-vfix60-def-p (ins blocks valtbl)
+  (and ins (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.fix.word")
+       (let ((as (xa-air-inst-args ins)))
+         (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'var)
+              (xa-air-opt-sf-w60-p (xa-air-v-op-arg1 (car as)) blocks valtbl 8)))))
+
+;; Every non-self incoming value must be range-proven or boxed from a narrow word.
+(def- xa-air-opt-sf-vfix60-eds-ok (eds q blocks valtbl)
+  (if (null eds) t
+    (let ((a (cdr (car eds))))
+      (and (eq (xa-air-v-op-tag a) 'var)
+           (let* ((v (xa-air-v-op-arg1 a)) (e (xa-air-v-val-entry v valtbl)))
+             (and v (or (equal v q) (xa-air-opt-sf-rf60-p (xa-air-opt-kb-param-rng (nth 2 e)))
+                        (xa-air-opt-sf-vfix60-def-p
+                          (xa-air-opt-licm-def-inst v valtbl blocks) blocks valtbl))
+                  (xa-air-opt-sf-vfix60-eds-ok (cdr eds) q blocks valtbl)))))))
+
+;; Index parameter names and replace each transposed edge list with its proof once.
+(def- xa-air-opt-sf-vfix60-index (ps (j i64) (pv !vec) (slots !map) blocks valtbl)
+  (if (null ps) (cons slots pv)
+    (let* ((q (xa-air-v-param-name (car ps))) (eds (vec-ref pv j))
+           (ok (and (pairp eds) (xa-air-opt-sf-vfix60-eds-ok eds q blocks valtbl))))
+      (xa-air-opt-sf-vfix60-index (cdr ps) (fx+ j 1) (vec-set pv j ok)
+        (put slots q j) blocks valtbl))))
+
+;; Transpose only on first demand. An empty index caches an ineligible block.
+(def- xa-air-opt-sf-vfix60-cache (blk blocks valtbl inst-tgts inc-m)
+  (let* ((bn (str (xa-air-blk-name blk))) (es (get inc-m bn)))
+    (if (or (null es) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
+            (has inst-tgts bn))
+      (cons (map) nil)
+      (let ((ps (xa-air-blk-params blk)))
+        (xa-air-opt-sf-vfix60-index ps 0 (xa-air-uiv2-join-inc-v es (xa-list-len ps))
+          (map) blocks valtbl)))))
+
+;; Validate the table site by name in the cached slot map; entry params do not qualify.
+(def- xa-air-opt-sf-vfix60-join (q e blocks valtbl inst-tgts inc-m jc)
+  (let ((b (nth 3 e)) (i (nth 4 e)))
+    (if (and (numberp b) (>= b 1) (< b (vec-len blocks)) (numberp i) (< i 0))
+      (let* ((hit (get jc b))
+             (data (if hit hit (xa-air-opt-sf-vfix60-cache
+                                 (vec-ref blocks b) blocks valtbl inst-tgts inc-m)))
+             (slot (get (car data) q)))
+        (cons (and (numberp slot) (vec-ref (cdr data) slot))
+          (if hit jc (put jc b data))))
+      (cons nil jc))))
+
+;; Return fit60 and the updated join cache (valid only for the original blocks).
+(def- xa-air-opt-sf-vfix60-p (q blocks valtbl inst-tgts inc-m jc)
+  (let ((e (xa-air-v-val-entry q valtbl)))
+    (if (xa-air-opt-sf-rf60-p (xa-air-opt-kb-param-rng (nth 2 e))) (cons t jc)
+      (let ((ins (xa-air-opt-licm-def-inst q valtbl blocks)))
+        (if ins (cons (xa-air-opt-sf-vfix60-def-p ins blocks valtbl) jc)
+          (xa-air-opt-sf-vfix60-join q e blocks valtbl inst-tgts inc-m jc))))))
+
+;; Seed fit61/fit60 in O(P + E*P), plus one proof transpose per demanded val join.
+(def- xa-air-opt-sf-seed-bps-v
+  (bps (j i64) (np i64) es edv blocks valtbl inst-tgts inc-m f61 f60 jc)
+  (if (null bps) (cons (cons f61 f60) jc)
+    (let* ((p (car bps)) (pn (xa-air-v-param-name p)))
+      (if (not (equal (str (xa-air-v-param-type p)) "i64"))
+        (xa-air-opt-sf-seed-bps-v (cdr bps) (fx+ j 1) np es edv
+          blocks valtbl inst-tgts inc-m f61 f60 jc)
+        (let ((rg (xa-air-opt-kb-param-rng (xa-air-v-param-facts p))))
+          (if (xa-air-opt-sf-rf60-p rg)
+            (xa-air-opt-sf-seed-bps-v (cdr bps) (fx+ j 1) np es edv
+              blocks valtbl inst-tgts inc-m
+              (put f61 pn t) (if (has f60 pn) f60 (put f60 pn t)) jc)
+            (let* ((edv1 (if (null edv) (xa-air-uiv2-join-inc-v es np) edv))
+                   (eds (vec-ref edv1 j))
+                   (r60 (xa-air-opt-sf-bp-fit-p eds pn blocks valtbl inst-tgts inc-m jc 1))
+                   (r61 (if (or (car r60)
+                                (and (pairp rg) (>= (car rg) -1152921504606846976)
+                                     (<= (cdr rg) 1152921504606846975)))
+                          (cons t (cdr r60))
+                          (xa-air-opt-sf-bp-fit-p
+                            eds pn blocks valtbl inst-tgts inc-m (cdr r60) 0))))
+              (xa-air-opt-sf-seed-bps-v (cdr bps) (fx+ j 1) np es edv1
+                blocks valtbl inst-tgts inc-m
+                (if (car r61) (put f61 pn t) f61)
+                (if (and (car r60) (not (has f60 pn))) (put f60 pn t) f60)
+                (cdr r61)))))))))
+
+;; Start this block's slot walk with its raw edges and the pass-wide join cache.
+(def- xa-air-opt-sf-seed-bps (bn bps (j i64) blocks valtbl inst-tgts inc-m f61 f60 jc)
+  (xa-air-opt-sf-seed-bps-v bps j (fx+ j (xa-list-len bps)) (get inc-m bn) nil
+    blocks valtbl inst-tgts inc-m f61 f60 jc))
+
+;; Resolve one block param `p` (lockstep `edges`) to an invariant dominating `'var` or
+;; agreeing `'imm-i` (raw `i64`, ignoring `(range ...)` facts), or nil if non-trivial.
+(def xa-word-l-sc-resolve-param
+  (pname pty pfacts vfacts edges bp-set b-rpo rpo-num valtbl oblks in-m mut-m subst)
+  (let ((pf (xa-air-opt-i64-strip-rng pty pfacts))
+        (vf (xa-air-opt-i64-strip-rng pty vfacts)))
+    (if (or (xa-air-opt-l-sc-protected-fact-p pf) (xa-air-opt-l-sc-protected-fact-p vf))
+      (cons nil mut-m)
+      (let ((rep (xa-air-opt-l-sc-check-param-hd edges pname nil))
+            (i64-no-f (and (xa-air-v-type-is-p pty "i64") (null pf) (null vf))))
+        (cond
+          ((and (not (null rep)) (not (has bp-set rep)))
+           (let* ((r (xa-air-opt-subst-resolve (xa-air-vop rep) subst 0))
+                  (rn (if (and (pairp r) (eq (car r) 'var)) (cadr r) nil))
+                  (ve (if (and (not (null rn)) (not (has bp-set rn))) (get valtbl rn) nil))
+                  (dr (if (null ve) nil (xa-air-opt-rn-get rpo-num (nth 3 ve)))))
+             (cond
+               ((and (not (null ve)) (not (null dr)) (fx< dr b-rpo)
+                     (xa-air-type-eq-p pty (nth 1 ve))
+                     (xa-air-opt-l-sc-facts-compat-p pf (nth 2 ve))
+                     (xa-air-opt-l-sc-facts-compat-p vf (nth 2 ve))
+                     (not (xa-air-opt-tags-has-p (nth 2 ve) "unique"))
+                     (not (xa-air-opt-tags-has-p (nth 2 ve) "young"))
+                     (not (xa-word-l-sc-hcheck-loss-p pf vf ve)))
+                (let ((ir (xa-air-opt-l-sc-imm-ok-lazy
+                            pname rn ve valtbl oblks in-m mut-m)))
+                  (cons (if (car ir) r nil) (cdr ir))))
+               ((and i64-no-f (pairp r) (eq (car r) 'imm-i)) (cons r mut-m))
+               (t (cons nil mut-m)))))
+          (i64-no-f (cons (xa-word-l-sc-check-imm-hd edges pname nil) mut-m))
+          (t (cons nil mut-m)))))))
+
+;; Replaces selected `val (fix)` header params in `ps` with range-annotated `i64` params.
+(def- xa-air-uiv2-rw-ps (ps (j i64) sel-pos acc)
+  (if (null ps) (reverse acc)
+    (let* ((p (car ps)) (sp (get sel-pos j))
+           (np (if (null sp) p
+                 (let* ((rg (xa-air-opt-kb-param-rng (xa-air-v-param-facts p)))
+                        (ok (and (pairp rg) (>= (car rg) -1152921504606846976)
+                                 (<= (cdr rg) 1152921504606846975)))
+                        (rf (if ok (list "range" (car rg) (cdr rg))
+                              (list "range" -1152921504606846976 1152921504606846975))))
+                   (list (cdr sp) "i64" (list rf))))))
+      (xa-air-uiv2-rw-ps (cdr ps) (fx+ j 1) sel-pos (cons np acc)))))
