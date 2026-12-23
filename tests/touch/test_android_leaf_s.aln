@@ -104,7 +104,7 @@
          (i (string-find c "static jlong leaf_ambp_hdr(" 0))
          (j (if (< i 0) -1 (string-find c "\n}\n" i)))
          (body (if (< j 0) "" (sub c i j)))
-         (d (string-find c "if (op == 8) return leaf_ambp_hdr(" 0))
+         (d (string-find c "jlong h = leaf_ambp_hdr(env, a, aoff, alen, b, bl, s0, s1, s2);" 0))
          (pin (string-find c "if (!leaf_pin(env, a, aoff, alen, ea, &pa))" 0))
          (al (string-find c "(b && c && (*env)->IsSameObject(env, b, c))" 0)))
     (if (and (null (missing-needles body (list "jbyte hdr[AM_AMBP_HDR_SIZE]" "GetByteArrayRegion"
@@ -129,6 +129,100 @@
              (not (s/contains body "GetPrimitiveArrayCritical")) (not (s/contains body "leaf_pin")))
       (progn (print "[OK] test_android_leaf_s (AMEV: cap + destination checks before transfer, 0 critical regions)") 0)
       (progn (print-err "[FAIL] test_android_leaf_s: AMEV must bounds-check before Get/SetByteArrayRegion") -1))))
+
+;; Generated C text of the function starting at sig, up to its closing "\n}\n" ("" when absent).
+(def- c-fn-body ((src str) (sig str)) -> str
+  (let ((i (string-find src sig 0)))
+    (if (< i 0)
+      ""
+      (let ((j (string-find src "\n}\n" i)))
+        (if (< j 0) "" (sub src i j))))))
+
+;; (calls . unchecked) over the JNI array / string region copy lines of ls; a copy is unchecked when the next line
+;; is not an ExceptionCheck.
+(def- region-stats ((ls (list str)) (calls i64) (bad i64)) -> (pair i64 i64)
+  (if (null ls)
+    (cons calls bad)
+    (let* ((ln (car ls))
+           (hit (or (s/contains ln "ArrayRegion(env") (s/contains ln "StringRegion(env")))
+           (ok (and (not (null (cdr ls))) (s/contains (car (cdr ls)) "ExceptionCheck(env)"))))
+      (region-stats (cdr ls) (if hit (+ calls 1) calls) (if (and hit (not ok)) (+ bad 1) bad)))))
+
+;; First nativeLeaf* entry point of ns whose generated body does not end with an unconditional trailing
+;; `return (*env)->ExceptionCheck(env) ? ...` ("" when every one does).
+(def- no-trailing-check ((c str) (ns (list str))) -> str
+  (if (null ns)
+    ""
+    (let* ((ls (s/split-lines (c-fn-body c (cat ", " (car ns) ")("))))
+           (last (if (null ls) "" (s/trim (car (reverse ls))))))
+      (if (s/starts-with last "return (*env)->ExceptionCheck(env) ?") (no-trailing-check c (cdr ns)) (car ns)))))
+
+;; First JNI hardening violation of generated wrapper text c ("" when none): 5 region copies each followed by an
+;; ExceptionCheck, a trailing ExceptionCheck ending every nativeLeaf* entry point, jint-contract results range-checked
+;; before any write-back, and all 3 IsSameObject alias pairs rejected before the first pin.
+(def- jni-hardening-diag ((c str)) -> str
+  (let* ((rs (region-stats (s/split-lines c) 0 0))
+         (body (c-fn-body c "AM_LEAF_FN(jlong, nativeLeafCall)("))
+         (hdr (c-fn-body c "static jlong leaf_ambp_hdr("))
+         (rng (string-find body "if (leaf_kinds[op][3] && (r < INT32_MIN || r > INT32_MAX)) r = -1;" 0))
+         (unpin (string-find body "leaf_unpin(env, &pc, r >= 0 ? 0 : JNI_ABORT);" 0))
+         (hr (string-find hdr "if (r < INT32_MIN || r > INT32_MAX) return -1;" 0))
+         (hs (string-find hdr "SetLongArrayRegion(" 0))
+         (pin (string-find body "if (!leaf_pin(env, a, aoff, alen, ea, &pa))" 0))
+         (alias (missing-needles body (list "(a && b && (*env)->IsSameObject(env, a, b))"
+                                            "(a && c && (*env)->IsSameObject(env, a, c))"
+                                            "(b && c && (*env)->IsSameObject(env, b, c))")))
+         (miss (no-trailing-check c (list "nativeLeafScalar" "nativeLeafAmev" "nativeLeafCall" "nativeLeafUri"))))
+    (cond
+      ((or (not (= (car rs) 5)) (not (= (cdr rs) 0)))
+       (cat "unchecked array/string region copy (" (str (cdr rs)) " of " (str (car rs)) ")"))
+      ((not (equal miss "")) (cat miss ": no trailing ExceptionCheck"))
+      ((or (< rng 0) (< unpin rng)) "nativeLeafCall: no jint range check before write-back")
+      ((or (< hr 0) (< hs hr)) "leaf_ambp_hdr: no jint range check before write-back")
+      ((or (not (null alias)) (< pin 0)) "nativeLeafCall: missing IsSameObject alias check")
+      (t ""))))
+
+;; Every JNI mutant [label needle replacement diag] must match exactly once in c and be killed by jni-hardening-diag
+;; with exactly diag; returns the number of surviving or drifted mutants.
+(def- jni-mutants ((c str) (ms (list (vec str))) (bad i64)) -> i64 !io
+  (if (null ms)
+    bad
+    (let* ((m (car ms))
+           (i (string-find c (at m 1) 0))
+           (once (and (>= i 0) (< (string-find c (at m 1) (+ i 1)) 0)))
+           (d (if once (jni-hardening-diag (cat (sub c 0 i) (at m 2) (sub c (+ i (len (at m 1))) (len c)))) "")))
+      (if (and once (equal d (at m 3)))
+        (progn (print (cat "[OK] test_android_leaf_s JNI mutant killed: " (at m 0) " (" d ")"))
+               (jni-mutants c (cdr ms) bad))
+        (progn (print-err (cat "[FAIL] test_android_leaf_s JNI mutant survived: " (at m 0) " -> '" d "'"))
+               (jni-mutants c (cdr ms) (+ bad 1)))))))
+
+;; JNI hardening gate over the generated wrappers jc plus 6 exact-diagnostic mutants; returns 0 ok, -1 failure.
+(def- check-jni-hardening ((jc str)) -> i64 (!io !fs-ro)
+  (let* ((c (read-file jc))
+         (d (jni-hardening-diag c))
+         (ms (list (vec "nativeLeafCall trailing check" "  return (*env)->ExceptionCheck(env) ? -1 : (jlong)r;\n"
+                        "  return (jlong)r;\n" "nativeLeafCall: no trailing ExceptionCheck")
+                   (vec "nativeLeafScalar trailing check" "  return (*env)->ExceptionCheck(env) ? -1 : r;\n"
+                        "  return r;\n" "nativeLeafScalar: no trailing ExceptionCheck")
+                   (vec "op 8 SetLongArrayRegion check"
+                        (cat "SetLongArrayRegion(env, (jlongArray)b, 0, 4, tape);\n"
+                             "    if ((*env)->ExceptionCheck(env)) return -1;\n")
+                        "SetLongArrayRegion(env, (jlongArray)b, 0, 4, tape);\n"
+                        "unchecked array/string region copy (1 of 5)")
+                   (vec "nativeLeafCall jint range"
+                        "  if (leaf_kinds[op][3] && (r < INT32_MIN || r > INT32_MAX)) r = -1;\n"
+                        "" "nativeLeafCall: no jint range check before write-back")
+                   (vec "op 8 jint range" "  if (r < INT32_MIN || r > INT32_MAX) return -1;\n" ""
+                        "leaf_ambp_hdr: no jint range check before write-back")
+                   (vec "a / c alias pair" "(a && c && (*env)->IsSameObject(env, a, c))" "0"
+                        "nativeLeafCall: missing IsSameObject alias check"))))
+    (if (not (equal d ""))
+      (progn (print-err (cat "[FAIL] test_android_leaf_s JNI hardening: " d)) -1)
+      (progn
+        (print (cat "[OK] test_android_leaf_s (JNI hardening: 5/5 region copies exception-checked, 4/4 trailing"
+                    " ExceptionCheck, jint range before write-back, 3 IsSameObject alias pairs)"))
+        (if (= (jni-mutants c ms 0) 0) 0 -1)))))
 
 ;; Compile the generated JNI wrapper C with -Wall -Wextra -Werror against real jni.h (when a JDK is found) and the
 ;; off-NDK shim; returns 0 ok, 1 when no C compiler is available, -1 on failure.
@@ -999,6 +1093,170 @@
     "  return 0;\n"
     "}\n"))
 
+;; Unit C part 10: C port of the pre-port AlienTouchHost.send* admission gates and AMEV argument packing, plus the
+;; boundary-biased random host event generator shared by the op 17 differential fuzz.
+(def- unit-c-part10 () -> str
+  (cat
+    "/* C port of the pre-port AlienTouchHost.send* admission checks and AMEV argument packing (Java int casts). */\n"
+    "static int ref_bound(const int64_t *e, int need) {\n"
+    "  return e[2] > 0 && e[3] == e[2] && e[6] >= 0 && e[5] != 0 && (!need || (e[6] & 256)) && e[7] != 0\n"
+    "         && e[7] == e[5];\n"
+    "}\n"
+    "static int64_t ref_ev(const int64_t *e, int64_t *o) {\n"
+    "  int64_t k = e[0], ce = e[2], og = e[3], h = e[5], st = e[6], ts = 0, a0 = 0;\n"
+    "  const int64_t *x = e + 9;\n"
+    "  int nk = st < 0 ? -1 : (int)(st & 255), w3 = e[1] == 1, scr = nk == 8 || nk == 9;\n"
+    "  int32_t a1 = 0, a2 = 0, a4 = 0;\n"
+    "  switch (k) {\n"
+    "  case 2: case 3:\n"
+    "    if (!ref_bound(e, k == 3 || w3)) return -102;\n"
+    "    break;\n"
+    "  case 4:\n"
+    "    if (!ref_bound(e, 0) || nk != 6) return -102;\n"
+    "    if (x[0] >= 0xFFFFFF00LL) return 1;\n"
+    "    if (e[14] & 2) return -1;\n"
+    "    a1 = (int32_t)x[0];\n"
+    "    break;\n"
+    "  case 5:\n"
+    "    if (!ref_bound(e, w3) || nk != 10) return -102;\n"
+    "    a1 = (int32_t)x[0];\n"
+    "    break;\n"
+    "  case 6:\n"
+    "    if (og != ce || !scr || x[3] != e[8] || (h != 0 && e[7] != h)\n"
+    "        || (x[4] != 0 && e[15] != 0 && x[4] != e[15])) return 2;\n"
+    "    a0 = x[0]; a1 = (int32_t)x[1]; a2 = (int32_t)x[2]; a4 = (int32_t)x[3];\n"
+    "    break;\n"
+    "  case 7:\n"
+    "    if (ce <= 0 || og != ce) return -102;\n"
+    "    a1 = (int32_t)x[0];\n"
+    "    break;\n"
+    "  case 10:\n"
+    "    if (ce <= 0 || og != ce || nk != 6 || (e[7] == 0 && h == 0)) return -102;\n"
+    "    break;\n"
+    "  case 9:\n"
+    "    if (e[14] & 2) return -1;\n"
+    "    a1 = (int32_t)x[0]; a2 = (int32_t)x[1];\n"
+    "    break;\n"
+    "  case 11:\n"
+    "    if (!S(10, x[0], x[1], x[2], x[3])) return -1;\n"
+    "    if (!ref_bound(e, 1)) return -102;\n"
+    "    a0 = x[0]; a1 = (int32_t)x[2]; a2 = (int32_t)x[1]; a4 = (int32_t)x[3];\n"
+    "    break;\n"
+    "  case 12:\n"
+    "    if (x[0] < 1024 || x[0] > 536870911) return -1;\n"
+    "    if (!ref_bound(e, 1) || (st & 512) || !scr) return -102;\n"
+    "    if (e[14] & 1) return -21;\n"
+    "    a0 = x[0];\n"
+    "    break;\n"
+    "  case 14:\n"
+    "    if (ce <= 0) return -1;\n"
+    "    break;\n"
+    "  case 15: case 16: case 17: case 18:\n"
+    "    if (og != ce) return -102;\n"
+    "    if (k == 18 && (e[14] & 2)) return -1;\n"
+    "    a0 = x[0];\n"
+    "    a1 = k == 16 ? ((x[4] == 0 || x[4] == 3) ? 0 : (int32_t)(((uint32_t)(x[2] & 0xFFFF) << 16)\n"
+    "                                                         | (uint32_t)(x[3] & 0xFFFF)))\n"
+    "       : k == 17 ? 0 : (int32_t)x[1];\n"
+    "    a2 = (int32_t)(k == 15 || k == 18 ? x[2] : x[1]);\n"
+    "    a4 = (int32_t)(k == 15 ? x[3] : k == 16 ? x[4] : 0);\n"
+    "    break;\n"
+    "  case 19:\n"
+    "    if (x[0] < 0 || x[0] > 4 || ce <= 0) return -1;\n"
+    "    ts = x[1]; a0 = x[0];\n"
+    "    break;\n"
+    "  default:\n"
+    "    return -1;\n"
+    "  }\n"
+    "  o[0] = e[4]; o[1] = h; o[2] = ts; o[3] = a0; o[4] = a1; o[5] = a2; o[6] = (int32_t)og; o[7] = a4; o[8] = 0;\n"
+    "  return 0;\n"
+    "}\n"
+    "static const int64_t ev_kinds[16] = {2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19};\n"
+    "static const int64_t ev_edge[12] = {0, 1, -1, 3, 1023, 1024, 536870911, 536870912, 0xFFFFFEFELL,\n"
+    "                                    0xFFFFFF00LL, INT64_MIN, INT64_MAX};\n"
+    "static int64_t ev_pick(void) { return (nx() & 1) ? ev_edge[nx() % 12] : (int64_t)(nx() % 9) - 2; }\n"
+    "/* One random host event biased toward the admission boundaries (live / stale epochs, bindings, kinds). */\n"
+    "static void ev_rand(int64_t *e) {\n"
+    "  int64_t ce = (nx() & 3) ? 1 + (int64_t)(nx() % 3) : ev_pick();\n"
+    "  e[0] = (nx() % 16) ? ev_kinds[nx() % 16] : ev_pick();\n"
+    "  e[1] = (int64_t)(nx() % 4);\n"
+    "  e[2] = ce;\n"
+    "  e[3] = (nx() % 5) ? ce : ev_pick();\n"
+    "  e[4] = (int64_t)(nx() % 50);\n"
+    "  e[5] = (nx() % 5) ? 1 + (int64_t)(nx() % 3) : ev_pick();\n"
+    "  e[6] = (nx() % 7) ? ((int64_t)(nx() % 13) | (int64_t)(nx() & 3) << 8) : -1 - (int64_t)(nx() % 2);\n"
+    "  e[7] = (nx() % 4) ? e[5] : ev_pick();\n"
+    "  e[8] = (int64_t)(nx() % 3);\n"
+    "  for (int i = 9; i < 14; ++i) e[i] = (nx() & 1) ? ev_pick() : (int64_t)nx();\n"
+    "  if (nx() & 1) e[12] = e[8];\n"
+    "  e[14] = (int64_t)(nx() % 4);\n"
+    "  e[15] = (nx() & 1) ? e[13] : ev_pick();\n"
+    "  if (e[0] == 11 && (nx() & 1)) {\n"
+    "    int64_t m = 768 + (int64_t)(nx() % 2000), s = (nx() % 400) - 200;\n"
+    "    int vert = (int)(nx() & 1), neg = (int)(nx() & 1);\n"
+    "    e[9] = vert ? s : (neg ? -m : m); e[10] = vert ? (neg ? -m : m) : s;\n"
+    "    e[11] = (nx() % 8) ? S(9, e[9], e[10], 0, 0) : (int64_t)(nx() % 6);\n"
+    "    e[12] = (nx() % 8) ? 1 + (int64_t)(nx() % 500) : ev_pick();\n"
+    "  }\n"
+    "  if (e[0] == 12 && (nx() & 1)) {\n"
+    "    e[9] = 1024 + (int64_t)(nx() % 100000);\n"
+    "    e[6] = (8 + (int64_t)(nx() % 2)) | 256 | ((nx() % 4) ? 0 : 512);\n"
+    "  }\n"
+    "}\n"))
+
+;; Unit C part 11: host event leaf vectors (tap / pan / text rollover), fail-closed rejects with out untouched, the
+;; e / out alias order and a 1,000,000-event differential against the pre-port reference (`unit ev` runs only it).
+(def- unit-c-part11 () -> str
+  (cat
+    "#define EV(p, n, q, m) am_and_s_ev((const uint8_t *)(p), (n), (uint8_t *)(q), (m))\n"
+    "static int test_ev(void) {\n"
+    "  int64_t e[16], o[9], r[9], g[18];\n"
+    "  memset(e, 0, sizeof e);\n"
+    "  e[0] = 2; e[1] = 1; e[2] = 5; e[3] = 5; e[4] = 9; e[5] = 7; e[6] = 5 | 256; e[7] = 7;\n"
+    "  CHK(EV(e, 128, o, 72) == 0 && o[0] == 9 && o[1] == 7 && o[6] == 5, 460);\n"
+    "  e[6] = 5;\n"
+    "  CHK(EV(e, 128, o, 72) == -102, 460);\n"
+    "  e[1] = 0;\n"
+    "  CHK(EV(e, 128, o, 72) == 0, 460);\n"
+    "  /* PAN: (int) origin epoch, vx << 16 | vy velocity packing (Java int wrap), phase in arg4. */\n"
+    "  e[0] = 16; e[9] = -3; e[10] = 4; e[11] = -1; e[12] = 2; e[13] = 1; e[3] = 0x1FFFFFFFFLL; e[2] = e[3];\n"
+    "  int64_t pr = EV(e, 128, o, 72);\n"
+    "  CHK(pr == 0 && o[3] == -3 && o[4] == (int32_t)0xFFFF0002u && o[5] == 4 && o[6] == -1 && o[7] == 1, 466);\n"
+    "  /* TEXT_CHANGE: rev rollover at 0xFFFFFF00 (reset turn), then the AMEV cap, then the (int) rev. */\n"
+    "  e[0] = 4; e[3] = 5; e[2] = 5; e[6] = 6; e[9] = 0xFFFFFF00LL;\n"
+    "  CHK(EV(e, 128, o, 72) == 1, 467);\n"
+    "  e[9] = 0xFFFFFEFELL; e[14] = 2;\n"
+    "  CHK(EV(e, 128, o, 72) == -1, 467);\n"
+    "  e[14] = 0;\n"
+    "  CHK(EV(e, 128, o, 72) == 0 && o[4] == (int32_t)0xFFFFFEFEu, 467);\n"
+    "  /* Bad operands (NULL / negative / short / long regions, unknown kinds) fail closed with out untouched. */\n"
+    "  memset(o, 0x5A, sizeof o);\n"
+    "  CHK(EV(NULL, 128, o, 72) == -1 && EV(e, 128, NULL, 72) == -1 && EV(e, 120, o, 72) == -1, 461);\n"
+    "  CHK(EV(e, 136, o, 72) == -1 && EV(e, 128, o, 64) == -1 && EV(e, -128, o, 72) == -1, 461);\n"
+    "  CHK(EV(e, INT64_MIN, o, 72) == -1 && EV(e, 128, o, INT64_MIN) == -1 && EV(e, 128, o, 80) == -1, 461);\n"
+    "  CHK(am_and_s_ev_gate(NULL, 128) == -1 && am_and_s_ev_args((const uint8_t *)e, 128, NULL, 72) == -1, 461);\n"
+    "  CHK(am_and_s_ev_bound(NULL, 128, 0) == 0 && am_and_s_ev_bound((const uint8_t *)e, 64, 0) == 0, 461);\n"
+    "  CHK(same_fill(o, sizeof o, 0x5A), 461);\n"
+    "  CHK(C(17, e, 128, o, 72, NULL, 0, 0, 0, 0, 0) == 0 && C(17, e, 128, NULL, 72, NULL, 0, 0, 0, 0, 0) == -1, "
+    "461);\n"
+    "  memset(o, 0x5A, sizeof o);\n"
+    "  e[0] = 8;\n"
+    "  CHK(EV(e, 128, o, 72) == -1 && same_fill(o, sizeof o, 0x5A), 461);\n"
+    "  /* e aliasing out (no JNI caller can pass it): every input word is read before any write. */\n"
+    "  memcpy(g, e, sizeof e);\n"
+    "  g[0] = 15; g[9] = 11; g[10] = 12; g[11] = 13; g[12] = 14;\n"
+    "  CHK(EV(g, 128, g, 72) == 0 && g[0] == 9 && g[3] == 11 && g[4] == 12 && g[5] == 13 && g[7] == 14, 462);\n"
+    "  for (int it = 0; it < 1000000; ++it) {\n"
+    "    ev_rand(e);\n"
+    "    memset(o, 0x5A, sizeof o);\n"
+    "    int64_t want = ref_ev(e, r);\n"
+    "    CHK(EV(e, 128, o, 72) == want, 463);\n"
+    "    CHK(want == 0 ? memcmp(o, r, sizeof o) == 0 : same_fill(o, sizeof o, 0x5A), 464);\n"
+    "    CHK(am_and_s_ev_gate((const uint8_t *)e, 128) == want, 465);\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"))
+
 ;; Unit C source part 3: native-service flat JSON, https_url and Wave 3 URI grammars, fuzz loop and main.
 (def- unit-c-part3 () -> str
   (cat
@@ -1124,8 +1382,15 @@
     "    CHK(C(3, buf, n & ~(int64_t)31, o, 48, NULL, 0, 1, 2, 3, (int64_t)(nx() % 3)) >= 0, 105);\n"
     "    CHK(C(0, buf, n, NULL, 0, NULL, 0, 0, 0, 0, 0) >= 0, 106);\n"
     "  }\n"
-    "  return 0;\n}\n"
-    "int main(void) {\n"
+    "  return 0;\n}\n"))
+
+;; Unit C main: every unit / fuzz / differential suite in order, or only the host event suite (`unit ev`, used by the
+;; leaf mutation gate) when given an argument.
+(def- unit-c-main () -> str
+  (cat
+    "int main(int argc, char **argv) {\n"
+    "  (void)argv;\n"
+    "  if (argc > 1) return test_ev();\n"
     "  int r = test_scalar(); if (r) return r;\n"
     "  r = test_utf8_amev(); if (r) return r;\n"
     "  r = test_amef_ambp(); if (r) return r;\n"
@@ -1144,10 +1409,11 @@
     "  r = fuzz_dl(); if (r) return r;\n"
     "  r = test_host4(); if (r) return r;\n"
     "  r = test_tbl(); if (r) return r;\n"
+    "  r = test_ev(); if (r) return r;\n"
     "  printf(\"[OK] test_android_leaf_s (unit vectors + NULL/negative-length C-ABI rejects + 20,000-case wire "
     "fuzz + 200,000-op image ledger fuzz + 400,000-op insets / deep-link model fuzz + 1,000,000-case IEEE Q4 "
     "rounding diff + 200,000-case chunked UTF-16 count diff + Wave 3 prop / viewport / receipt policy diffs + "
-    "20,000-table LongTable rehash layout diff)\\n\");\n"
+    "20,000-table LongTable rehash layout diff + 1,000,000-event host admission diff)\\n\");\n"
     "  return 0;\n}\n"))
 
 ;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
@@ -1192,7 +1458,8 @@
              (obj (sh/path-join wd (cat "am_android_leaf_s_" htgt ".o")))
              (src (sh/path-join wd "am_android_leaf_unit.c"))
              (_ (write-file src (cat (unit-c-part1) (unit-c-part2) (unit-c-part4) (unit-c-part5) (unit-c-part6)
-                                    (unit-c-part7) (unit-c-part8) (unit-c-part9) (unit-c-part3))))
+                                    (unit-c-part7) (unit-c-part8) (unit-c-part9) (unit-c-part10) (unit-c-part11)
+                                    (unit-c-part3) (unit-c-main))))
              (bin (sh/path-join wd "unit_o2"))
              (r0 (check-shared cc re wd obj inc))
              (r1 (if (= r0 0) (build-run cc "O2 unit + fuzz" src obj inc bin nil) -1))
@@ -1211,6 +1478,60 @@
                           (progn (print "[OK] test_android_leaf_s (Valgrind Memcheck: 0 errors, 0 leaks)") 0)
                           (progn (print-err (cat "[FAIL] Valgrind:\n" (at ev 1) (at ev 2))) -1)))))))
         (if (or (< r1 0) (< r2 0) (< r3 0)) -1 (+ r2 r3))))))
+
+;; 1-based line of the first occurrence of needle in text (0 when absent).
+(def- line-of ((text str) (needle str)) -> i64
+  (let ((i (string-find text needle 0)))
+    (if (< i 0) 0 (len (s/split-lines (cat (sub text 0 i) "x"))))))
+
+;; Every leaf mutant [label needle replacement code chk] must match exactly once in leaf source lsrc; the mutant is
+;; compiled, linked into the unit C usrc and run as `unit ev`, which must exit with code & 255 and print exactly
+;; "UNIT FAIL <code> line <n>" (n = the line of the killing CHK chk); returns the surviving / drifted count.
+(def- leaf-mutants ((alien str) (cc str) (htgt str) (wd str) (lsrc str) (usrc str) (ms (list (vec str))) (bad i64))
+                   -> i64 (!io !fs !fs-ro !exec)
+  (if (null ms)
+    bad
+    (let* ((m (car ms))
+           (i (string-find lsrc (at m 1) 0))
+           (once (and (>= i 0) (< (string-find lsrc (at m 1) (+ i 1)) 0)))
+           (ma (sh/path-join wd "mutant.aln"))
+           (mo (sh/path-join wd "mutant.o"))
+           (mb (sh/path-join wd "unit_mutant"))
+           (_ (write-file ma (if once (cat (sub lsrc 0 i) (at m 2) (sub lsrc (+ i (len (at m 1))) (len lsrc))) lsrc)))
+           (c1 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file" ma "--out-obj" mo) ""))
+           (c2 (if (= (at c1 0) 0)
+                 (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" (cat "-I" wd)
+                                    (sh/path-join wd "am_android_leaf_unit.c") mo "-o" mb) "")
+                 c1))
+           (code (int (at m 3)))
+           (want (cat "UNIT FAIL " (at m 3) " line " (str (line-of usrc (at m 4))) "\n"))
+           (r (if (= (at c2 0) 0) (sh/exec-cmd (list mb "ev") "") (list -1 "" (at c2 2)))))
+      (if (and once (= (at r 0) (mod code 256)) (equal (at r 1) "") (equal (at r 2) want))
+        (progn (print (cat "[OK] test_android_leaf_s leaf mutant killed: " (at m 0) " (exit " (str (at r 0)) ", "
+                           (s/trim want) ")"))
+               (leaf-mutants alien cc htgt wd lsrc usrc (cdr ms) bad))
+        (progn (print-err (cat "[FAIL] test_android_leaf_s leaf mutant survived: " (at m 0) " exit " (str (at r 0))
+                               " (want exit " (str (mod code 256)) ", " (s/trim want) ")\n" (at r 1) (at r 2)))
+               (leaf-mutants alien cc htgt wd lsrc usrc (cdr ms) (+ bad 1)))))))
+
+;; Host event leaf mutation gate: 4 am_and_s_ev mutants, each killed by the op 17 unit with an exact exit status and
+;; exact diagnostic line; returns 0 ok, 1 skip (no C compiler), -1 failure.
+(def- check-leaf-mutants ((root str) (wd str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (or (find-tool "clang") (find-tool "gcc"))))
+    (if (null cc)
+      (progn (print "[SKIP] test_android_leaf_s (leaf mutants): no C compiler found") 1)
+      (let* ((lsrc (read-file (sh/path-join root "ext/touch/android/am_android_leaf_s.aln")))
+             (usrc (read-file (sh/path-join wd "am_android_leaf_unit.c")))
+             (ms (list (vec "TAP ignores the Wave 3 enabled gate" "(if (= k 3) 1 w3)" "(if (= k 3) 1 0)" "460"
+                            "CHK(EV(e, 128, o, 72) == -102, 460);")
+                       (vec "PAN velocity vx mask" "(shl (bit-and x2 65535) 16)" "(shl (bit-and x2 32767) 16)" "466"
+                            ", 466);")
+                       (vec "REFRESH outstanding BUSY dropped" "(return (if (!= (bit-and bits 1) 0) -21 0))"
+                            "(return 0)" "463" "CHK(EV(e, 128, o, 72) == want, 463);")
+                       (vec "TEXT_CHANGE rollover off by one" "(>= x0 0xffffff00)" "(> x0 0xffffff00)" "467"
+                            "CHK(EV(e, 128, o, 72) == 1, 467);")))
+             (bad (leaf-mutants (sh/path-join root "build/alien") cc htgt wd lsrc usrc ms 0)))
+        (if (= bad 0) 0 -1)))))
 
 ;; Text of the top-level `(def- name ...)` form in src up to the next top-level def ("" when absent).
 (def- def-body ((src str) (name str)) -> str
@@ -1688,6 +2009,155 @@
     "    chk(s.capacity() >= 4096 && s.size() > 2000 && !AlienJniBridge.isLoaded(), \"grew with no DSO bound\");\n"
     "  }\n"))
 
+;; Java source of the fresh-JVM probe, part 7: live op 17 host event admission parity with a Java port of the
+;; pre-port AlienTouchHost.send* gates over 200,000 random events, plus kind / size / alias / region rejects.
+(def- jvm-probe-7 () -> str
+  (cat
+    "  /* The pre-port AlienTouchHost.send* admission checks and AMEV argument packing over the am_and_s_ev words. */\n"
+    "  private static boolean refBound(long[] e, boolean need) {\n"
+    "    return e[2] > 0L && e[3] == e[2] && e[6] >= 0L && e[5] != 0L && (!need || (e[6] & 256L) != 0L)\n"
+    "        && e[7] != 0L && e[7] == e[5];\n"
+    "  }\n"
+    "  private static long refEv(long[] e, long[] o) {\n"
+    "    long ce = e[2], og = e[3], h = e[5], st = e[6], ts = 0L, a0 = 0L, x0 = e[9], x1 = e[10], x2 = e[11];\n"
+    "    long x3 = e[12], x4 = e[13];\n"
+    "    int nk = (st < 0L) ? -1 : (int) (st & 255L), a1 = 0, a2 = 0, a4 = 0, k = (int) e[0];\n"
+    "    boolean w3 = e[1] == AmProtocol.PROFILE_WAVE3_V1, scr = nk == 8 || nk == 9, over = (e[14] & 2L) != 0L;\n"
+    "    if (k != e[0]) return -1L;\n"
+    "    switch (k) {\n"
+    "      case AmProtocol.EV_TAP: case AmProtocol.EV_LONG_PRESS:\n"
+    "        if (!refBound(e, k == AmProtocol.EV_LONG_PRESS || w3)) return AmProtocol.AM_ERR_STALE_EVENT;\n"
+    "        break;\n"
+    "      case AmProtocol.EV_TEXT_CHANGE:\n"
+    "        if (!refBound(e, false) || nk != AmProtocol.VIEW_TEXT_FIELD) return AmProtocol.AM_ERR_STALE_EVENT;\n"
+    "        if (x0 >= AmProtocol.AM_ROLLOVER_LIMIT) return 1L;\n"
+    "        if (over) return AmProtocol.AM_ERR_INVALID;\n"
+    "        a1 = (int) x0;\n"
+    "        break;\n"
+    "      case AmProtocol.EV_TOGGLE:\n"
+    "        if (!refBound(e, w3) || nk != AmProtocol.VIEW_TOGGLE) return AmProtocol.AM_ERR_STALE_EVENT;\n"
+    "        a1 = (int) x0;\n"
+    "        break;\n"
+    "      case AmProtocol.EV_SCROLL:\n"
+    "        if (og != ce || !scr || x3 != e[8] || (h != 0L && e[7] != h) || (x4 != 0L && e[15] != 0L && x4 != e[15])) "
+    "{\n"
+    "          return 2L;\n"
+    "        }\n"
+    "        a0 = x0; a1 = (int) x1; a2 = (int) x2; a4 = (int) x3;\n"
+    "        break;\n"
+    "      case AmProtocol.EV_DISMISS_MODAL:\n"
+    "        if (ce <= 0L || og != ce) return AmProtocol.AM_ERR_STALE_EVENT;\n"
+    "        a1 = (int) x0;\n"
+    "        break;\n"
+    "      case AmProtocol.EV_TEXT_SUBMIT:\n"
+    "        if (ce <= 0L || og != ce || nk != AmProtocol.VIEW_TEXT_FIELD || (e[7] == 0L && h == 0L)) {\n"
+    "          return AmProtocol.AM_ERR_STALE_EVENT;\n"
+    "        }\n"
+    "        break;\n"
+    "      case AmProtocol.EV_EFFECT_RESULT:\n"
+    "        if (over) return AmProtocol.AM_ERR_INVALID;\n"
+    "        a1 = (int) x0; a2 = (int) x1;\n"
+    "        break;\n"
+    "      case AmProtocol.EV_SWIPE:\n"
+    "        if (AlienJniBridge.leaf(AlienJniBridge.LEAF_SWIPE_OK, x0, x1, x2, x3, 0L, 0L, 0L) == 0L) return -1L;\n"
+    "        if (!refBound(e, true)) return AmProtocol.AM_ERR_STALE_EVENT;\n"
+    "        a0 = x0; a1 = (int) x2; a2 = (int) x1; a4 = (int) x3;\n"
+    "        break;\n"
+    "      case AmProtocol.EV_REFRESH:\n"
+    "        if (!AlienGestureClassifier.isRefreshRecordValid(x0)) return AmProtocol.AM_ERR_INVALID;\n"
+    "        if (!refBound(e, true) || (st & 512L) != 0L || !scr) return AmProtocol.AM_ERR_STALE_EVENT;\n"
+    "        if ((e[14] & 1L) != 0L) return AmProtocol.AM_ERR_BUSY;\n"
+    "        a0 = x0;\n"
+    "        break;\n"
+    "      case AmProtocol.EV_DEEP_LINK:\n"
+    "        if (ce <= 0L) return AmProtocol.AM_ERR_INVALID;\n"
+    "        break;\n"
+    "      case AmProtocol.EV_PINCH: case AmProtocol.EV_PAN: case AmProtocol.EV_DOUBLE_TAP: case "
+    "AmProtocol.EV_NATIVE_EVENT:\n"
+    "        if (og != ce) return AmProtocol.AM_ERR_STALE_EVENT;\n"
+    "        if (k == AmProtocol.EV_NATIVE_EVENT && over) return AmProtocol.AM_ERR_INVALID;\n"
+    "        a0 = x0;\n"
+    "        a1 = (k == AmProtocol.EV_PAN) ? ((x4 == AmProtocol.GEST_PHASE_BEGIN || x4 == AmProtocol.GEST_PHASE_CANCEL)"
+    " ? 0\n"
+    "            : ((((short) x2) & 0xFFFF) << 16) | (((short) x3) & 0xFFFF)) : (k == AmProtocol.EV_DOUBLE_TAP) ? 0 : "
+    "(int) x1;\n"
+    "        a2 = (int) ((k == AmProtocol.EV_PINCH || k == AmProtocol.EV_NATIVE_EVENT) ? x2 : x1);\n"
+    "        a4 = (int) ((k == AmProtocol.EV_PINCH) ? x3 : (k == AmProtocol.EV_PAN) ? x4 : 0L);\n"
+    "        break;\n"
+    "      case AmProtocol.EV_LIFECYCLE:\n"
+    "        if (x0 < AmProtocol.LIFECYCLE_FOREGROUND || x0 > AmProtocol.LIFECYCLE_THEME_DARK || ce <= 0L) return "
+    "-1L;\n"
+    "        ts = x1; a0 = x0;\n"
+    "        break;\n"
+    "      default:\n"
+    "        return -1L;\n"
+    "    }\n"
+    "    long[] w = {e[4], h, ts, a0, a1, a2, (int) og, a4, 0L};\n"
+    "    System.arraycopy(w, 0, o, 0, 9);\n"
+    "    return 0L;\n"
+    "  }\n"
+    "  private static final long[] EDGE = {0L, 1L, -1L, 3L, 1023L, 1024L, 536870911L, 536870912L, 0xFFFFFEFEL,\n"
+    "      0xFFFFFF00L, Long.MIN_VALUE, Long.MAX_VALUE};\n"
+    "  private static final int[] KINDS = {2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19};\n"
+    "  private static long pick(java.util.Random r) { return r.nextBoolean() ? EDGE[r.nextInt(12)] : r.nextInt(9) - 2; "
+    "}\n"
+    "  /* One random host event biased toward the admission boundaries (as the C fuzz). */\n"
+    "  private static void evRand(java.util.Random r, long[] e) {\n"
+    "    long ce = (r.nextInt(4) != 0) ? 1 + r.nextInt(3) : pick(r);\n"
+    "    e[0] = (r.nextInt(16) != 0) ? KINDS[r.nextInt(16)] : pick(r);\n"
+    "    e[1] = r.nextInt(4); e[2] = ce; e[3] = (r.nextInt(5) != 0) ? ce : pick(r); e[4] = r.nextInt(50);\n"
+    "    e[5] = (r.nextInt(5) != 0) ? 1 + r.nextInt(3) : pick(r);\n"
+    "    e[6] = (r.nextInt(7) != 0) ? (r.nextInt(13) | ((long) r.nextInt(4) << 8)) : -1 - r.nextInt(2);\n"
+    "    e[7] = (r.nextInt(4) != 0) ? e[5] : pick(r); e[8] = r.nextInt(3);\n"
+    "    for (int i = 9; i < 14; i++) e[i] = r.nextBoolean() ? pick(r) : r.nextLong();\n"
+    "    if (r.nextBoolean()) e[12] = e[8];\n"
+    "    e[14] = r.nextInt(4); e[15] = r.nextBoolean() ? e[13] : pick(r);\n"
+    "    if (e[0] == AmProtocol.EV_SWIPE && r.nextBoolean()) {\n"
+    "      long m = 768 + r.nextInt(2000), s = r.nextInt(400) - 200;\n"
+    "      boolean vert = r.nextBoolean(), neg = r.nextBoolean();\n"
+    "      e[9] = vert ? s : (neg ? -m : m); e[10] = vert ? (neg ? -m : m) : s;\n"
+    "      e[11] = (r.nextInt(8) != 0) ? AlienGestureClassifier.dominantDirection(e[9], e[10]) : r.nextInt(6);\n"
+    "      e[12] = (r.nextInt(8) != 0) ? 1 + r.nextInt(500) : pick(r);\n"
+    "    }\n"
+    "    if (e[0] == AmProtocol.EV_REFRESH && r.nextBoolean()) {\n"
+    "      e[9] = 1024 + r.nextInt(100000);\n"
+    "      e[6] = (8 + r.nextInt(2)) | 256 | ((r.nextInt(4) != 0) ? 0 : 512);\n"
+    "    }\n"
+    "  }\n"
+    "  /* Live op 17 (am_and_s_ev) parity with the pre-port Java gates over 200,000 random events (out untouched on\n"
+    "   * every non-zero verdict), plus array-kind / size / alias / region rejects. */\n"
+    "  private static void checkEvents() throws Exception {\n"
+    "    java.util.Random rnd = new java.util.Random(17);\n"
+    "    long[] e = new long[16], o = new long[9], r = new long[9], s = new long[9];\n"
+    "    java.util.Arrays.fill(s, 0x5A5A5A5A5A5A5A5AL);\n"
+    "    for (int it = 0; it < 200000; it++) {\n"
+    "      evRand(rnd, e);\n"
+    "      System.arraycopy(s, 0, o, 0, 9);\n"
+    "      long want = refEv(e, r), got = call(AlienJniBridge.LEAF_EV, e, 0, 16, o, null, 0);\n"
+    "      chk(got == want && java.util.Arrays.equals(o, (want == 0L) ? r : s), \"event parity \" + it + \" kind \" + "
+    "e[0]);\n"
+    "    }\n"
+    "    long[] live = {2, 0, 5, 5, 9, 7, 5, 7, 0, 0, 0, 0, 0, 0, 0, 0}, wide = new long[20];\n"
+    "    System.arraycopy(live, 0, wide, 2, 16);\n"
+    "    chk(call(AlienJniBridge.LEAF_EV, live, 0, 16, o, null, 0) == 0L && o[0] == 9 && o[1] == 7 && o[6] == 5\n"
+    "        && call(AlienJniBridge.LEAF_EV, wide, 2, 16, r, null, 0) == 0L && java.util.Arrays.equals(o, r), "
+    "\"region\");\n"
+    "    System.arraycopy(s, 0, o, 0, 9);\n"
+    "    chk(call(AlienJniBridge.LEAF_EV, live, 0, 15, o, null, 0) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_EV, wide, 0, 17, o, null, 0) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_EV, live, 0, 16, new long[8], null, 0) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_EV, live, 0, 16, new long[10], null, 0) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_EV, live, 0, 16, null, null, 0) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_EV, new byte[128], 0, 128, o, null, 0) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_EV, live, 0, 16, new byte[72], null, 0) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_EV, live, 0, 16, o, new long[9], 0) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_EV, live, 1, 16, o, null, 0) == -1L\n"
+    "        && java.util.Arrays.equals(o, s), \"event rejects leave out untouched\");\n"
+    "    long[] self = live.clone();\n"
+    "    chk(call(AlienJniBridge.LEAF_EV, self, 0, 9, self, null, 0) == -1L && java.util.Arrays.equals(self, live),\n"
+    "        \"aliased event / out rejected before any pin\");\n"
+    "  }\n"))
+
 ;; Java source of the fresh-JVM probe, part 2: mismatched array classes and AMBP pre-allocation rejects.
 (def- jvm-probe-2 () -> str
   (cat
@@ -1711,7 +2181,7 @@
     "    chk(call(AlienJniBridge.LEAF_AMBP, new byte[20], 0, 20, new byte[4096], null, 0) == -1L, \"byte[] tape\");\n"
     "    chk(call(AlienJniBridge.LEAF_AMMQ, new byte[24], 0, 24, new byte[64], new int[16], 0) == -1L, \"int[] "
     "recs\");\n"
-    "    chk(call(17, abc, 0, 3, null, null, 0) == -1L && call(-1, abc, 0, 3, null, null, 0) == -1L, \"op range\");\n"
+    "    chk(call(18, abc, 0, 3, null, null, 0) == -1L && call(-1, abc, 0, 3, null, null, 0) == -1L, \"op range\");\n"
     "    char[] u16 = {'a', '\\u00e9', '\\uD83D', '\\uDC7D'};\n"
     "    chk(call(AlienJniBridge.LEAF_U16, u16, 0, 4, null, null, 99) == 7L\n"
     "        && call(AlienJniBridge.LEAF_U16, u16, 1, 2, null, null, 99) == (2L | 1L << 62), \"char[] utf16 count\");\n"
@@ -1772,6 +2242,7 @@
     "    checkAmev();\n"
     "    checkUtf16(t);\n"
     "    checkTables();\n"
+    "    checkEvents();\n"
     "    for (int w = 0; w < 2; w++) {\n"
     "      chk(rejectsSmall(r, over, t) || w == 0, \"> 4 MiB AMBP rejected before tape allocation\");\n"
     "      chk(rejectsSmall(r, bad, t) || w == 0, \"bad-magic AMBP rejected before tape allocation\");\n"
@@ -1849,7 +2320,7 @@
              (_ (sh/mkdir-p pdir))
              (_ (write-file (sh/path-join pdir "LeafJvmProbe.java")
                             (cat (jvm-probe-1) (jvm-probe-3) (jvm-probe-4) (jvm-probe-5) (jvm-probe-6)
-                                 (jvm-probe-2))))
+                                 (jvm-probe-7) (jvm-probe-2))))
              (srcs (prefix-paths jdir
                         (list "AlienAccessibility.java" "AlienDeepLinkQueue.java" "AlienGestureClassifier.java"
                               "AlienImageLruCache.java" "AlienImageUriValidator.java" "AlienInsetsTracker.java"
@@ -1874,7 +2345,8 @@
              (print (cat "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni: 4 lazy-bind entry points + AAR"
                          " libalientouch-only lazy load, O(1) caps, array kinds, AMBP pre-allocation + op 8 header"
                          " rejects, body/path caps, streamed mode-3 paths, broken-trace and AMEV bounds, UTF-8 bound"
-                         " parity, LongTable rehash layout parity + aliased-array rejects, no-DSO pure-Java LongTable growth)"))
+                         " parity, LongTable rehash layout parity + aliased-array rejects, no-DSO pure-Java LongTable"
+                         " growth, 200,000-event host admission parity + op 17 rejects)"))
              (run-jvm-san root wd jc obj cc jh java cls))))))))
 
 ;; ASan/UBSan DSO under a preloaded dynamic ASan runtime (clang -shared-libsan or gcc libasan.so); 0 / 1 / -1.
@@ -1973,22 +2445,25 @@
                         ((not (= (at e0 0) 0)) (progn (print-err (cat "[FAIL] --emit-header:\n" (at e0 2))) -1))
                         ((not (= (at g0 0) 0)) (progn (print-err (cat "[FAIL] wrapper emit:\n" (at g0 2))) -1))
                         (t (let ((p (check-header-parity jc hdr)))
-                             (if (or (< p 0) (< (check-op8-region jc) 0) (< (check-amev-region jc) 0))
+                             (if (or (< p 0) (< (check-op8-region jc) 0) (< (check-amev-region jc) 0)
+                                     (< (check-jni-hardening jc) 0))
                                -1
                                (check-wrapper-compiles root wd jc))))))
                   (s1 (if (>= s0 0) (run-targets alien src wd re want specs) -1))
                   (s2 (if (>= s1 0) (audit-a64 wd) -1))
                   (s3 (if (>= s2 0) (run-host-checks root wd re htgt) -1))
-                  (s4 (if (>= s3 0) (run-cli-checks root wd re) -1))
+                  (s3m (if (>= s3 0) (check-leaf-mutants root wd htgt) -1))
+                  (s4 (if (>= s3m 0) (run-cli-checks root wd re) -1))
                   (s5 (if (>= s4 0)
                         (run-jvm-checks root wd jc (sh/path-join wd (cat "am_android_leaf_s_" htgt ".o")))
                         -1))
                   (s6 (if (>= s5 0) (check-cmake-prebuilt root wd) -1))
                   (what (cat "4 ELF64 targets, " (str want) " hidden leaves, wrapper/header parity, ASan/UBSan +"
-                             " Valgrind + fuzz, fresh-JVM probes, prebuilt CMake, touch_cli wiring")))
+                             " Valgrind + fuzz, leaf + JNI mutants, fresh-JVM probes, prebuilt CMake, touch_cli"
+                             " wiring")))
              (cond
                ((< s6 0) (progn (print-err "[FAIL] test_android_leaf_s") 1))
-               ((> (+ s0 (+ s2 (+ s3 (+ s4 (+ s5 s6))))) 0)
+               ((> (+ s0 (+ s2 (+ s3 (+ s3m (+ s4 (+ s5 s6)))))) 0)
                 (progn
                   (print (cat "PASSED-WITH-SKIPS test_android_leaf_s (" what "; see [SKIP] lines above)"))
                   (print "TOUCH_ANDROID_LEAF_S_OK")

@@ -1,7 +1,7 @@
 ;;; AlienTouch Android host Typed Alien-S zero-GC leaf module (`ext/touch/android/am_android_leaf_s.aln`).
 ;;; Owns the pure wire codecs, Q4/LazyList geometry, prop admission, AMBP Pass-1 wire decode, gesture
-;;; classification, UTF-16 byte counting, Wave 3 prop / viewport / receipt policies and the LongTable rehash kernel
-;;; formerly duplicated in the Android Java host. Compiled via
+;;; classification, UTF-16 byte counting, Wave 3 prop / viewport / receipt policies, the LongTable rehash kernel and
+;;; the host event admission / AMEV argument routing formerly duplicated in the Android Java host. Compiled via
 ;;; `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` for x86-64/AArch64 Linux & Android ELF64 and
 ;;; reached only through the thin JNI wrappers in `am_android_leaf_jni.c`, which is generated (never checked in) by
 ;;; `ext/touch/android/gen_android_leaf_jni.aln`.
@@ -1672,6 +1672,86 @@
       (set! i (+ i 1)))
     (return live)))
 
+;; Host event input (AlienTouchHost.admit): 16 LE i64 words [kind, profile, committed view epoch, origin epoch,
+;; node, handler, node state (-1 absent, else kind | enabled << 8 | refreshing << 9), bound handler of kind, node
+;; scroll gen, x0..x4, host bits (1 refresh outstanding, 2 text over the AMEV cap), scroll-track bind incarnation].
+;; 1 iff the node is live and bound: committed epoch > 0 == origin, handler != 0 == bound, enabled when need_en.
+(def am_and_s_ev_bound ((e (slice u8)) (need_en i64)) -> i64
+  (if (or (= (call-leaf am_and_s_ok e) 0) (!= (len e) 128)) (return 0))
+  (let ((ce i64 (load-u64 e 16)) (st i64 (load-u64 e 48)) (h i64 (load-u64 e 40)))
+    (if (or (<= ce 0) (!= (load-u64 e 24) ce) (< st 0) (= h 0) (!= (load-u64 e 56) h)) (return 0))
+    (return (if (or (= need_en 0) (!= (bit-and st 256) 0)) 1 0))))
+
+;; Admission verdict of host event e in the pre-port AlienTouchHost.send* check order: 0 admit, -102 STALE_EVENT,
+;; -1 INVALID (unknown kind, bad record, text over cap), -21 BUSY (refresh outstanding), 1 text rev rollover
+;; (x0 = next rev >= 0xFFFFFF00: request a reset turn), 2 stale scroll sample (drop and count). Kind 10 (host-only
+;; TEXT_SUBMIT, bound word = its TEXT_CHANGE handler) is a gate only and never reaches the wire. Reads e only.
+(def am_and_s_ev_gate ((e (slice u8))) -> i64
+  (if (or (= (call-leaf am_and_s_ok e) 0) (!= (len e) 128)) (return -1))
+  (let* ((k i64 (load-u64 e 0)) (ce i64 (load-u64 e 16)) (fresh i64 (if (= (load-u64 e 24) ce) 1 0))
+         (st i64 (load-u64 e 48)) (nk i64 (if (< st 0) -1 (bit-and st 255))) (x0 i64 (load-u64 e 72))
+         (scr i64 (if (or (= nk 8) (= nk 9)) 1 0)) (bits i64 (load-u64 e 112)) (h i64 (load-u64 e 40))
+         (w3 i64 (if (= (load-u64 e 8) 1) 1 0)) (x4 i64 (load-u64 e 104)) (trk i64 (load-u64 e 120)))
+    (if (or (= k 2) (= k 3)) (return (if (= (call-leaf am_and_s_ev_bound e (if (= k 3) 1 w3)) 1) 0 -102)))
+    (if (or (= k 4) (= k 5))
+      (progn
+        (if (or (= (call-leaf am_and_s_ev_bound e (if (= k 5) w3 0)) 0) (!= nk (if (= k 4) 6 10))) (return -102))
+        (if (and (= k 4) (>= x0 0xffffff00)) (return 1))
+        (return (if (and (= k 4) (!= (bit-and bits 2) 0)) -1 0))))
+    (if (= k 6)
+      (return (if (or (= fresh 0) (= scr 0) (!= (load-u64 e 96) (load-u64 e 64))
+                      (and (!= h 0) (!= (load-u64 e 56) h)) (and (!= x4 0) (!= trk 0) (!= x4 trk))) 2 0)))
+    (if (= k 7) (return (if (or (<= ce 0) (= fresh 0)) -102 0)))
+    (if (= k 9) (return (if (!= (bit-and bits 2) 0) -1 0)))
+    (if (= k 10) (return (if (or (<= ce 0) (= fresh 0) (!= nk 6) (and (= (load-u64 e 56) 0) (= h 0))) -102 0)))
+    (if (= k 11)
+      (progn
+        (if (= (call-leaf am_and_s_swipe_ok x0 (load-u64 e 80) (load-u64 e 88) (load-u64 e 96)) 0) (return -1))
+        (return (if (= (call-leaf am_and_s_ev_bound e 1) 1) 0 -102))))
+    (if (= k 12)
+      (progn
+        (if (or (< x0 1024) (> x0 536870911)) (return -1))
+        (if (or (= (call-leaf am_and_s_ev_bound e 1) 0) (!= (bit-and st 512) 0) (= scr 0)) (return -102))
+        (return (if (!= (bit-and bits 1) 0) -21 0))))
+    (if (= k 14) (return (if (<= ce 0) -1 0)))
+    (if (and (>= k 15) (<= k 17)) (return (if (= fresh 0) -102 0)))
+    (if (= k 18) (return (cond ((= fresh 0) -102) ((!= (bit-and bits 2) 0) -1) (t 0))))
+    (if (= k 19) (return (if (or (< x0 0) (> x0 4) (<= ce 0)) -1 0)))
+    (return -1)))
+
+;; AMEV argument routing of an admitted host event e: out = [target, handler, timestamp, arg0, arg1..arg4 (each
+;; wrapped to a Java int), aux 0] with arg3 = (int) origin epoch and the pan velocity packed (vx << 16 | vy, 0 on
+;; BEGIN / CANCEL). Every input word is read before out is written (e may alias out); returns 0, -1 on bad operands.
+(def am_and_s_ev_args ((e (slice u8)) (out (slice u8 mut))) -> i64
+  (if (or (= (call-leaf am_and_s_ok e) 0) (= (call-leaf am_and_s_ok out) 0) (!= (len e) 128) (!= (len out) 72))
+    (return -1))
+  (let* ((k i64 (load-u64 e 0)) (x0 i64 (load-u64 e 72)) (x1 i64 (load-u64 e 80)) (x2 i64 (load-u64 e 88))
+         (x3 i64 (load-u64 e 96)) (x4 i64 (load-u64 e 104)) (ep i64 (load-u64 e 24)) (tgt i64 (load-u64 e 32))
+         (h i64 (load-u64 e 40)) (ts i64 0) (a0 i64 0) (a1 i64 0) (a2 i64 0) (a4 i64 0))
+    (cond
+      ((or (= k 4) (= k 5) (= k 7) (= k 9)) (progn (set! a1 x0) (set! a2 (if (= k 9) x1 0))))
+      ((or (= k 6) (= k 15) (= k 18)) (progn (set! a0 x0) (set! a1 x1) (set! a2 x2) (set! a4 (if (= k 18) 0 x3))))
+      ((= k 11) (progn (set! a0 x0) (set! a1 x2) (set! a2 x1) (set! a4 x3)))
+      ((or (= k 12) (= k 17)) (progn (set! a0 x0) (set! a2 (if (= k 17) x1 0))))
+      ((= k 16)
+       (progn
+         (set! a0 x0) (set! a2 x1) (set! a4 x4)
+         (set! a1 (if (or (= x4 0) (= x4 3)) 0 (bit-or (shl (bit-and x2 65535) 16) (bit-and x3 65535))))))
+      ((= k 19) (progn (set! ts x1) (set! a0 x0))))
+    (put-u64! out 0 tgt) (put-u64! out 8 h) (put-u64! out 16 ts) (put-u64! out 24 a0)
+    (put-u64! out 32 (sar (shl a1 32) 32)) (put-u64! out 40 (sar (shl a2 32) 32))
+    (put-u64! out 48 (sar (shl ep 32) 32)) (put-u64! out 56 (sar (shl a4 32) 32)) (put-u64! out 64 0)
+    (return 0)))
+
+;; Host event leaf (AlienTouchHost.admit): the am_and_s_ev_gate verdict, and on 0 the am_and_s_ev_args routing into
+;; out (72 bytes, 9 words). Every non-zero result leaves out untouched (JNI_ABORT then drops nothing).
+(def am_and_s_ev ((e (slice u8)) (out (slice u8 mut))) -> i64
+  (if (or (= (call-leaf am_and_s_ok e) 0) (= (call-leaf am_and_s_ok out) 0) (!= (len e) 128) (!= (len out) 72))
+    (return -1))
+  (let ((v i64 (call-leaf am_and_s_ev_gate e)))
+    (if (!= v 0) (return v))
+    (return (call-leaf am_and_s_ev_args e out))))
+
 ;; Array-leaf dispatcher behind the single `nativeLeafCall` JNI entry point: a = read-only input region,
 ;; b / c = output arrays, s0..s5 = scalars (op codes and operand roles in AlienJniBridge.LEAF_*).
 (def am_and_s_call ((op i64) (a (slice u8)) (b (slice u8 mut)) (c (slice u8 mut))
@@ -1695,4 +1775,5 @@
   (if (= op 14) (return (call-leaf am_and_s_dl b s0 s1)))
   (if (= op 15) (return (call-leaf am_and_s_u16 a s0 s1)))
   (if (= op 16) (return (call-leaf am_and_s_tbl a b c)))
+  (if (= op 17) (return (call-leaf am_and_s_ev a b)))
   (return -1))
