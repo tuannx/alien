@@ -1,0 +1,1219 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing + 500,000-iteration decorrelated property
+;;; fuzzer for `lib/tiff_checked.aln` (TIFF 6.0 & EXIF IFD Cycle-Free Anti-CVE
+;;; Checked Codec and Canonical Baseline TIFF 6.0 LE Single-Strip Encoder).
+;;;
+;;; 1. Runs 500,000 deterministic decorrelated property fuzz iterations
+;;;    using xorshift32 + 32-bit splitmix avalanche mixing (`rng-mix`) with a fresh
+;;;    independent PRNG draw per field (zero shared draws), branch-local draws,
+;;;    `rng-advance` past byte-fill loops, `0xAA`-filled encoder canary fuzzing at
+;;;    non-zero `wp` and non-zero `pay_off`, short `< 10`-slot `meta` clearing,
+;;;    `MAX_FIXNUM` cap fuzzing, and 26 distinct non-coupled scenario buckets.
+;;; 2. Reads bench/verify/tiff_checked/tiff_roots.txt, precompiles AlienPrelude,
+;;;    AlienTypedPrelude, and TiffCheckedExtracted once, positive-control checks
+;;;    unmutated TiffCheckedProof.lean on Lean 4.36.0, indexes all top-level public
+;;;    `theorem` declarations in one single-pass O(lines) scan stopping at
+;;;    `#print axioms `, validates the 100-mutant catalog in O(M) via `(map str bool)`
+;;;    (duplicate-ID, duplicate-edit, missing-target, 26/26 theorem coverage), injects
+;;;    100 real-production semantic faults into temp copies of lib/tiff_checked.aln,
+;;;    re-extracts TiffCheckedExtracted via build/alien + build/alien-lean --typed,
+;;;    enforces fail-closed `result-count == mutant-count`, and asserts Lean rejects
+;;;    the SPECIFIC pinned PUBLIC `theorem` declaration across all 26/26 theorems.
+;;;
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+(import tiff_checked :as tc)
+
+;; ============================================================================
+;; 1. Shared Utilities, O(lines) Public-Theorem Indexer & Diagnostic Matcher
+;; ============================================================================
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/tiff_checked/tiff_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "private noncomputable def ")
+      (s/starts-with t0 "end ")))
+
+;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
+(def- scan-ident-end ((st str) (i i64)) -> i64
+  (if (fx>= i (len st))
+    i
+    (let ((c (byte st i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end st (fx+ i 1))))))
+
+;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans, stopping at `#print axioms `.
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "#print axioms ") acc1)
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
+
+;; Parse decimal integer prefix starting at position i of st; returns -1 if none.
+(def- parse-uint ((st str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len st))
+    (if seen acc -1)
+    (let ((c (byte st i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint st (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when a single Lean diagnostic line is a genuine proof error in proof-file.
+(def- genuine-error-line? ((ln str) (pfx str)) -> bool
+  (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+       (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
+       (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
+       (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0)))
+
+;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (genuine-error-line? ln pfx)
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; True when proof-file has at least one genuine proof error (excluding linter/heartbeat/recursion).
+(def- diag-has-genuine-error? ((lines (list str)) (pfx str)) -> bool
+  (cond
+    ((null lines) nil)
+    ((genuine-error-line? (car lines) pfx) t)
+    (t (diag-has-genuine-error? (cdr lines) pfx))))
+
+;; True when Lean `#print axioms` marks TiffCheckedProof.<target-thm> as depending on `sorryAx`.
+(def- diag-target-has-sorry? ((diag str) (target-thm str)) -> bool
+  (let* ((needle (cat "'TiffCheckedProof." target-thm "' depends on axioms: ["))
+         (i (string-find diag needle 0)))
+    (if (fx< i 0)
+      nil
+      (let ((j (string-find diag "]" i)))
+        (if (fx< j 0)
+          nil
+          (fx>= (string-find (sub diag i j) "sorryAx" 0) 0))))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; ============================================================================
+;; 2. Decorrelated PRNG (xorshift32 + SplitMix Avalanche) & TIFF Buffer Helpers
+;; ============================================================================
+
+;; Overflow-free 32-bit xorshift PRNG step inside 61-bit Alien fixnums.
+(def- rng-next ((s i64)) -> i64
+  (let* ((x0 (let ((m (fxand s 4294967295))) (if (fx= m 0) 2463534242 m)))
+         (x1 (fxand (fxxor x0 (fxshl x0 13)) 4294967295))
+         (x2 (fxxor x1 (fxshr x1 17)))
+         (x3 (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
+    (if (fx= x3 0) 2463534242 x3)))
+
+;; Overflow-free 32-bit SplitMix avalanche mixer (multipliers < 2^28 => product < 2^60).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((z0 (fxand (fx+ x 2654435769) 4294967295))
+         (z1 (fxand (fx* (fxxor z0 (fxshr z0 16)) 134775813) 4294967295))
+         (z2 (fxand (fx* (fxxor z1 (fxshr z1 13)) 114007149) 4294967295)))
+    (fxxor z2 (fxshr z2 16))))
+
+;; Draw one decorrelated mixed value in [0, 2^32) and advance state.
+(def- rng-draw ((s i64)) -> (values i64 i64)
+  (let ((s1 (rng-next s)))
+    (values (rng-mix s1) s1)))
+
+;; Advance PRNG state by k xorshift32 steps (exact final state past fill-rand-u8).
+(def- rng-advance ((s i64) (k i64)) -> i64
+  (if (fx<= k 0) s (rng-advance (rng-next s) (fx- k 1))))
+
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-next s)))
+      (fill-rand-u8 (u8-vec-set b o (fxand (rng-mix s1) 255)) (fx+ o 1) (fx- k 1) s1))))
+
+(def- w16 ((b !u8-vec) (o i64) (v i64) (be bool)) -> !u8-vec
+  (if be
+    (u8-vec-set (u8-vec-set b o (fxand (fxshr v 8) 255)) (fx+ o 1) (fxand v 255))
+    (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255))))
+
+(def- w32 ((b !u8-vec) (o i64) (v i64) (be bool)) -> !u8-vec
+  (if be
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set (u8-vec-set b o (fxand (fxshr v 24) 255)) (fx+ o 1) (fxand (fxshr v 16) 255))
+        (fx+ o 2) (fxand (fxshr v 8) 255))
+      (fx+ o 3) (fxand v 255))
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255))
+        (fx+ o 2) (fxand (fxshr v 16) 255))
+      (fx+ o 3) (fxand (fxshr v 24) 255))))
+
+(def- write-tiff-hdr ((b !u8-vec) (o i64) (be bool) (ifd0 i64)) -> !u8-vec
+  (let* ((m (if be 77 73))
+         ((b0 !u8-vec) (u8-vec-set (u8-vec-set b o m) (fx+ o 1) m))
+         ((b1 !u8-vec) (w16 b0 (fx+ o 2) 42 be)))
+    (w32 b1 (fx+ o 4) ifd0 be)))
+
+(def- write-entry ((b !u8-vec) (o i64) (be bool) (tag i64) (ty i64) (cnt i64) (val i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (w16 (w16 b o tag be) (fx+ o 2) ty be))
+         ((b1 !u8-vec) (w32 b0 (fx+ o 4) cnt be)))
+    (if (and (fx= ty 3) (fx= cnt 1))
+      (w16 (w16 b1 (fx+ o 8) val be) (fx+ o 10) 0 be)
+      (w32 b1 (fx+ o 8) val be))))
+
+(def- write-one-ifd ((b !u8-vec) (o i64) (be bool) (tag i64) (ty i64) (cnt i64) (val i64) (nxt i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (w16 b o 1 be))
+         ((b1 !u8-vec) (write-entry b0 (fx+ o 2) be tag ty cnt val)))
+    (w32 b1 (fx+ o 14) nxt be)))
+
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+(def- slice-u8-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (k i64)) -> bool
+  (cond
+    ((fx<= k 0) t)
+    ((not (fx= (u8-vec-ref a ao) (u8-vec-ref b bo))) nil)
+    (t (slice-u8-eq? a (fx+ ao 1) b (fx+ bo 1) (fx- k 1)))))
+
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+(def- popcount-n ((m i64) (bit i64) (lim i64) (acc i64)) -> i64
+  (if (fx>= bit lim)
+    acc
+    (popcount-n m (fx+ bit 1) lim (if (fx= (fxand (fxshr m bit) 1) 1) (fx+ acc 1) acc))))
+
+(def- set-bucket ((cov i64) (b i64)) -> i64
+  (fxor cov (fxshl 1 b)))
+
+;; ============================================================================
+;; 3. 500,000-Iteration Decorrelated Property Fuzzer (5 x 100k, 26 Buckets)
+;; ============================================================================
+
+;; Suite 1: flags/err-msg (b0), short meta (b1), bad args (b2), MAX_FIXNUM caps (b3),
+;;          trunc/bad magic (b4), valid LE (b5), valid BE (b6).
+(def- fuzz-prim-magic-loop ((rem i64) (s i64) (cov i64) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (bind ((rk i64) (s1 i64)) (rng-draw s)
+      (let ((kind (fxmod rk 7)))
+        (cond
+          ((fx= kind 0)
+           (bind ((rf i64) (s2 i64)) (rng-draw s1)
+             (bind ((re i64) (s3 i64)) (rng-draw s2)
+               (let* ((fl (fx- (fxmod rf 40) 4))
+                      (ec (fx- 0 (fx+ 1 (fxmod re 12))))
+                      (ok (and (equal (tc/tiff-flags-valid? fl) (and (fx>= fl 0) (fx<= fl 31)))
+                               (fx> (len (tc/tiff-err-msg ec)) 0)
+                               (not (equal (tc/tiff-err-msg ec) (tc/tiff-err-msg 0))))))
+                 (if ok (fuzz-prim-magic-loop (fx- rem 1) s3 (set-bucket cov 0) work meta) (values 1 s3 cov))))))
+          ((fx= kind 1)
+           (bind ((rlen i64) (s2 i64)) (rng-draw s1)
+             (bind ((rval i64) (s3 i64)) (rng-draw s2)
+               (let* ((n (fxmod rlen 10))
+                      (dv (fx+ 10 (fxmod rval 500)))
+                      ((sm !i64-vec) (tc/tiff-validate-into work 0 26 0 4 16 1024 1024 (i64-vec-make n dv)))
+                      (ok (and (fx= (i64-vec-len sm) n) (fx= (tc/tiff-meta-rc sm) -1) (all-i64-eq? sm 0 n -1))))
+                 (if ok (fuzz-prim-magic-loop (fx- rem 1) s3 (set-bucket cov 1) work meta) (values 2 s3 cov))))))
+          ((fx= kind 2)
+           (bind ((rc i64) (s2 i64)) (rng-draw s1)
+             (let* ((c (fxmod rc 5))
+                    (fl (if (fx= c 0) 32 0))
+                    (mi (if (fx= c 1) 0 4))
+                    (me (if (fx= c 2) 0 16))
+                    (mp (if (fx= c 3) 0 1024))
+                    (ms (if (fx= c 4) 0 1024))
+                    ((m1 !i64-vec) (tc/tiff-validate-into work 0 26 fl mi me mp ms (dirty-i64 meta 0 10 777)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) -1) (all-i64-eq? m1 1 10 -1)
+                             (not (tc/tiff-valid? work 0 26 fl mi me mp ms)))))
+               (if ok (fuzz-prim-magic-loop (fx- rem 1) s2 (set-bucket cov 2) work m1) (values 3 s2 cov)))))
+          ((fx= kind 3)
+           (bind ((rw i64) (s2 i64)) (rng-draw s1)
+             (let* ((w (fx+ 1 (fxmod rw 1000)))
+                    (mf 1152921504606846975)
+                    ((w0 !u8-vec) (write-one-ifd (write-tiff-hdr (fill-u8 work 0 26 0) 0 nil 8) 8 nil 256 4 1 w 0))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w0 0 26 3 mf mf mf mf (dirty-i64 meta 0 10 555)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) 0) (fx= (i64-vec-ref m1 4) w))))
+               (if ok (fuzz-prim-magic-loop (fx- rem 1) s2 (set-bucket cov 3) w0 m1) (values 4 s2 cov)))))
+          ((fx= kind 4)
+           (bind ((rsub i64) (s2 i64)) (rng-draw s1)
+             (bind ((rb i64) (s3 i64)) (rng-draw s2)
+               (let* ((sub (fxmod rsub 2))
+                      ((w0 !u8-vec) (if (fx= sub 0)
+                                      (write-tiff-hdr (fill-u8 work 0 26 0) 0 nil 8)
+                                      (u8-vec-set (fill-u8 work 0 26 0) 0 (fxmod rb 70))))
+                      (elen (if (fx= sub 0) (fxmod rb 8) 26))
+                      ((m1 !i64-vec) (tc/tiff-validate-into w0 0 elen 0 4 16 1024 1024 (dirty-i64 meta 0 10 888)))
+                      (ok (and (fx= (tc/tiff-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))))
+                 (if ok (fuzz-prim-magic-loop (fx- rem 1) s3 (set-bucket cov 4) w0 m1) (values 5 s3 cov))))))
+          (t
+           (bind ((rw i64) (s2 i64)) (rng-draw s1)
+             (let* ((be (fx= kind 6))
+                    (w (fx+ 1 (fxmod rw 4096)))
+                    ((w0 !u8-vec) (write-one-ifd (write-tiff-hdr (fill-u8 work 0 26 0) 0 be 8) 8 be 256 4 1 w 0))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w0 0 26 3 4 16 10000 1024 (dirty-i64 meta 0 10 999)))
+                    (ok (and (tc/tiff-has-magic? w0 0 26) (fx= (tc/tiff-meta-rc m1) 0)
+                             (fx= (i64-vec-ref m1 1) (if be 2 1)) (fx= (i64-vec-ref m1 2) 1)
+                             (fx= (i64-vec-ref m1 4) w) (tc/tiff-valid? w0 0 26 3 4 16 10000 1024))))
+               (if ok
+                 (fuzz-prim-magic-loop (fx- rem 1) s2 (set-bucket cov (if be 6 5)) w0 m1)
+                 (values 6 s2 cov))))))))))
+
+;; Suite 2: OOB/trunc IFD (-3, b7), empty/cap IFD (-4, b8), multi-IFD ascending (b9),
+;;          out-of-order IFD (b10), self-loop (-5, b11), 2-cycle/overlap (-5, b12).
+(def- fuzz-ifd-chain-loop ((rem i64) (s i64) (cov i64) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (bind ((rk i64) (s1 i64)) (rng-draw s)
+      (let ((kind (fxmod rk 6)))
+        (cond
+          ((fx= kind 0)
+           (bind ((ro i64) (s2 i64)) (rng-draw s1)
+             (let* ((ifd0 (if (fx= (fxand ro 1) 0) (fx+ 22 (fxmod ro 50)) 4))
+                    ((w0 !u8-vec) (write-tiff-hdr (fill-u8 work 0 26 0) 0 nil ifd0))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w0 0 26 0 4 16 1024 1024 (dirty-i64 meta 0 10 111)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))))
+               (if ok (fuzz-ifd-chain-loop (fx- rem 1) s2 (set-bucket cov 7) w0 m1) (values 7 s2 cov)))))
+          ((fx= kind 1)
+           (bind ((rsub i64) (s2 i64)) (rng-draw s1)
+             (let* ((empty (fx= (fxand rsub 1) 0))
+                    ((w0 !u8-vec) (if empty
+                                    (w16 (write-tiff-hdr (fill-u8 work 0 26 0) 0 nil 8) 8 0 nil)
+                                    (write-one-ifd (write-one-ifd (write-tiff-hdr (fill-u8 work 0 44 0) 0 nil 8)
+                                                                  8 nil 256 4 1 4 26)
+                                                   26 nil 256 4 1 2 0)))
+                    (elen (if empty 14 44))
+                    (mi (if empty 4 1))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w0 0 elen 0 mi 16 1024 1024 (dirty-i64 meta 0 10 222)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) -4) (all-i64-eq? m1 1 10 -1))))
+               (if ok (fuzz-ifd-chain-loop (fx- rem 1) s2 (set-bucket cov 8) w0 m1) (values 8 s2 cov)))))
+          ((fx= kind 2)
+           (bind ((rbe i64) (s2 i64)) (rng-draw s1)
+             (let* ((be (fx= (fxand rbe 1) 1))
+                    ((w0 !u8-vec) (write-one-ifd (write-one-ifd (write-tiff-hdr (fill-u8 work 0 44 0) 0 be 8)
+                                                                8 be 256 4 1 8 26)
+                                                 26 be 256 4 1 4 0))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w0 0 44 3 4 16 1024 1024 (dirty-i64 meta 0 10 333)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) 0) (fx= (i64-vec-ref m1 2) 2) (fx= (i64-vec-ref m1 3) 2))))
+               (if ok (fuzz-ifd-chain-loop (fx- rem 1) s2 (set-bucket cov 9) w0 m1) (values 9 s2 cov)))))
+          ((fx= kind 3)
+           (bind ((rw i64) (s2 i64)) (rng-draw s1)
+             (let* ((w (fx+ 1 (fxmod rw 64)))
+                    ((w0 !u8-vec) (write-one-ifd (write-one-ifd (write-tiff-hdr (fill-u8 work 0 44 0) 0 nil 26)
+                                                                26 nil 256 4 1 w 8)
+                                                 8 nil 256 4 1 2 0))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w0 0 44 0 4 16 1024 1024 (dirty-i64 meta 0 10 444)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) 0) (fx= (i64-vec-ref m1 2) 2)
+                             (fx= (tc/tiff-validate w0 0 44 1 4 16 1024 1024) -5))))
+               (if ok (fuzz-ifd-chain-loop (fx- rem 1) s2 (set-bucket cov 10) w0 m1) (values 10 s2 cov)))))
+          ((fx= kind 4)
+           (bind ((rbe i64) (s2 i64)) (rng-draw s1)
+             (let* ((be (fx= (fxand rbe 1) 1))
+                    ((w0 !u8-vec) (write-one-ifd (write-tiff-hdr (fill-u8 work 0 26 0) 0 be 8) 8 be 256 4 1 4 8))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w0 0 26 0 4 16 1024 1024 (dirty-i64 meta 0 10 555)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))))
+               (if ok (fuzz-ifd-chain-loop (fx- rem 1) s2 (set-bucket cov 11) w0 m1) (values 11 s2 cov)))))
+          (t
+           (bind ((rsub i64) (s2 i64)) (rng-draw s1)
+             (let* ((cyc (fx= (fxand rsub 1) 0))
+                    ((w0 !u8-vec) (if cyc
+                                    (write-one-ifd (write-one-ifd (write-tiff-hdr (fill-u8 work 0 44 0) 0 nil 8)
+                                                                  8 nil 256 4 1 4 26)
+                                                   26 nil 256 4 1 2 8)
+                                    (write-one-ifd (write-tiff-hdr (fill-u8 work 0 44 0) 0 nil 8) 8 nil 256 4 1 4 12)))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w0 0 44 0 8 32 1024 1024 (dirty-i64 meta 0 10 666)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))))
+               (if ok (fuzz-ifd-chain-loop (fx- rem 1) s2 (set-bucket cov 12) w0 m1) (values 12 s2 cov))))))))))
+
+;; Suite 3: unsorted tags (b13), dup tags (b14), bad type/cnt0 (b15), types 1..12 & ext OOB (b16),
+;;          pixel bomb/geom (b17), compression/photometric/bps/spp (b18).
+(def- fuzz-tags-geom-loop ((rem i64) (s i64) (cov i64) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (bind ((rk i64) (s1 i64)) (rng-draw s)
+      (let ((kind (fxmod rk 6)))
+        (cond
+          ((fx= kind 0)
+           (bind ((rw i64) (s2 i64)) (rng-draw s1)
+             (let* ((w (fx+ 1 (fxmod rw 64)))
+                    ((w0 !u8-vec) (w16 (write-tiff-hdr (fill-u8 work 0 38 0) 0 nil 8) 8 2 nil))
+                    ((w1 !u8-vec) (w32 (write-entry (write-entry w0 10 nil 257 4 1 4) 22 nil 256 4 1 w) 34 0 nil))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w1 0 38 2 4 16 1024 1024 (dirty-i64 meta 0 10 111)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) -6) (fx= (tc/tiff-validate w1 0 38 0 4 16 1024 1024) 0))))
+               (if ok (fuzz-tags-geom-loop (fx- rem 1) s2 (set-bucket cov 13) w1 m1) (values 13 s2 cov)))))
+          ((fx= kind 1)
+           (bind ((rsub i64) (s2 i64)) (rng-draw s1)
+             (let* ((t2 (if (fx= (fxand rsub 1) 0) 256 257))
+                    ((w0 !u8-vec) (w16 (write-tiff-hdr (fill-u8 work 0 38 0) 0 nil 8) 8 2 nil))
+                    ((w1 !u8-vec) (w32 (write-entry (write-entry w0 10 nil t2 4 1 4) 22 nil t2 4 1 4) 34 0 nil))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w1 0 38 0 4 16 1024 1024 (dirty-i64 meta 0 10 222)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) -6) (all-i64-eq? m1 1 10 -1))))
+               (if ok (fuzz-tags-geom-loop (fx- rem 1) s2 (set-bucket cov 14) w1 m1) (values 14 s2 cov)))))
+          ((fx= kind 2)
+           (bind ((rty i64) (s2 i64)) (rng-draw s1)
+             (let* ((bad-cnt (fx= (fxand rty 1) 0))
+                    (ty (if bad-cnt 4 (fx+ 13 (fxmod rty 8))))
+                    (cnt (if bad-cnt 0 1))
+                    ((w0 !u8-vec) (write-one-ifd (write-tiff-hdr (fill-u8 work 0 26 0) 0 nil 8) 8 nil 300 ty cnt 1 0))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w0 0 26 0 4 16 1024 1024 (dirty-i64 meta 0 10 333)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))))
+               (if ok (fuzz-tags-geom-loop (fx- rem 1) s2 (set-bucket cov 15) w0 m1) (values 15 s2 cov)))))
+          ((fx= kind 3)
+           (bind ((rty i64) (s2 i64)) (rng-draw s1)
+             (bind ((roob i64) (s3 i64)) (rng-draw s2)
+               (let* ((ty (fx+ 1 (fxmod rty 12)))
+                      (oob (fx= (fxand roob 1) 1))
+                      (cnt (if oob 20 1))
+                      (voff (if oob 200 26))
+                      ((w0 !u8-vec) (write-one-ifd (write-tiff-hdr (fill-u8 work 0 64 0) 0 nil 8) 8 nil 300 ty cnt voff 0))
+                      ((m1 !i64-vec) (tc/tiff-validate-into w0 0 64 0 4 16 1024 1024 (dirty-i64 meta 0 10 444)))
+                      (ok (fx= (tc/tiff-meta-rc m1) (if oob -7 0))))
+                 (if ok (fuzz-tags-geom-loop (fx- rem 1) s3 (set-bucket cov 16) w0 m1) (values 16 s3 cov))))))
+          ((fx= kind 4)
+           (bind ((rw i64) (s2 i64)) (rng-draw s1)
+             (bind ((rh i64) (s3 i64)) (rng-draw s2)
+               (let* ((w (fx+ 33 (fxmod rw 64)))
+                      (h (fx+ 33 (fxmod rh 64)))
+                      ((w0 !u8-vec) (w16 (write-tiff-hdr (fill-u8 work 0 38 0) 0 nil 8) 8 2 nil))
+                      ((w1 !u8-vec) (w32 (write-entry (write-entry w0 10 nil 256 4 1 w) 22 nil 257 4 1 h) 34 0 nil))
+                      ((m1 !i64-vec) (tc/tiff-validate-into w1 0 38 0 4 16 1024 1024 (dirty-i64 meta 0 10 555)))
+                      (ok (and (fx= (tc/tiff-meta-rc m1) -8) (all-i64-eq? m1 1 10 -1))))
+                 (if ok (fuzz-tags-geom-loop (fx- rem 1) s3 (set-bucket cov 17) w1 m1) (values 17 s3 cov))))))
+          (t
+           (bind ((rsub i64) (s2 i64)) (rng-draw s1)
+             (let* ((sub (fxmod rsub 4))
+                    (tag (cond ((fx= sub 0) 259) ((fx= sub 1) 262) ((fx= sub 2) 258) (t 277)))
+                    (val (cond ((fx= sub 0) 5) ((fx= sub 1) 7) ((fx= sub 2) 33) (t 17)))
+                    (fl (if (fx= sub 0) 4 0))
+                    ((w0 !u8-vec) (write-one-ifd (write-tiff-hdr (fill-u8 work 0 26 0) 0 nil 8) 8 nil tag 3 1 val 0))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w0 0 26 fl 4 16 1024 1024 (dirty-i64 meta 0 10 666)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) -8) (all-i64-eq? m1 1 10 -1))))
+               (if ok (fuzz-tags-geom-loop (fx- rem 1) s2 (set-bucket cov 18) w0 m1) (values 18 s2 cov))))))))))
+
+;; Suite 4: missing baseline (-9, b19), valid strips (b20), bad strips (-10, b21),
+;;          valid Exif SubIFD (b22), circular/bad Exif SubIFD (-11, b23).
+(def- fuzz-strips-exif-loop ((rem i64) (s i64) (cov i64) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (bind ((rk i64) (s1 i64)) (rng-draw s)
+      (let ((kind (fxmod rk 5)))
+        (cond
+          ((fx= kind 0)
+           (bind ((rw i64) (s2 i64)) (rng-draw s1)
+             (let* ((w (fx+ 1 (fxmod rw 64)))
+                    ((w0 !u8-vec) (write-one-ifd (write-tiff-hdr (fill-u8 work 0 26 0) 0 nil 8) 8 nil 256 4 1 w 0))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w0 0 26 16 4 16 1024 1024 (dirty-i64 meta 0 10 111)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) -9) (all-i64-eq? m1 1 10 -1))))
+               (if ok (fuzz-strips-exif-loop (fx- rem 1) s2 (set-bucket cov 19) w0 m1) (values 19 s2 cov)))))
+          ((fx= kind 1)
+           (bind ((rlen i64) (s2 i64)) (rng-draw s1)
+             (let* ((slen (fx+ 1 (fxmod rlen 20)))
+                    ((w0 !u8-vec) (w16 (write-tiff-hdr (fill-u8 work 0 64 0) 0 nil 8) 8 2 nil))
+                    ((w1 !u8-vec) (w32 (write-entry (write-entry w0 10 nil 273 4 1 38) 22 nil 279 4 1 slen) 34 0 nil))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w1 0 64 3 4 16 1024 1024 (dirty-i64 meta 0 10 222)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) 0) (fx= (i64-vec-ref m1 7) 1) (fx= (i64-vec-ref m1 8) slen))))
+               (if ok (fuzz-strips-exif-loop (fx- rem 1) s2 (set-bucket cov 20) w1 m1) (values 20 s2 cov)))))
+          ((fx= kind 2)
+           (bind ((rsub i64) (s2 i64)) (rng-draw s1)
+             (let* ((sub (fxmod rsub 3))
+                    ((w0 !u8-vec) (w16 (write-tiff-hdr (fill-u8 work 0 64 0) 0 nil 8) 8 (if (fx= sub 0) 1 2) nil))
+                    ((w1 !u8-vec) (cond
+                                    ((fx= sub 0) (w32 (write-entry w0 10 nil 273 4 1 26) 22 0 nil))
+                                    ((fx= sub 1) (w32 (write-entry (write-entry w0 10 nil 273 4 1 38) 22 nil 279 4 1 40) 34 0 nil))
+                                    (t (w32 (write-entry (write-entry w0 10 nil 273 4 1 38) 22 nil 279 4 1 20) 34 0 nil))))
+                    (msb (if (fx= sub 2) 10 1024))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w1 0 64 0 4 16 1024 msb (dirty-i64 meta 0 10 333)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) -10) (all-i64-eq? m1 1 10 -1))))
+               (if ok (fuzz-strips-exif-loop (fx- rem 1) s2 (set-bucket cov 21) w1 m1) (values 21 s2 cov)))))
+          ((fx= kind 3)
+           (bind ((rbe i64) (s2 i64)) (rng-draw s1)
+             (let* ((be (fx= (fxand rbe 1) 1))
+                    ((w0 !u8-vec) (write-one-ifd (write-tiff-hdr (fill-u8 work 0 44 0) 0 be 8) 8 be 34665 4 1 26 0))
+                    ((w1 !u8-vec) (write-one-ifd w0 26 be 36864 7 4 808596016 0))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w1 0 44 11 4 16 1024 1024 (dirty-i64 meta 0 10 444)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) 0) (fx= (i64-vec-ref m1 9) 1) (fx= (i64-vec-ref m1 3) 2))))
+               (if ok (fuzz-strips-exif-loop (fx- rem 1) s2 (set-bucket cov 22) w1 m1) (values 22 s2 cov)))))
+          (t
+           (bind ((rsub i64) (s2 i64)) (rng-draw s1)
+             (let* ((circ (fx= (fxand rsub 1) 0))
+                    ((w0 !u8-vec) (write-one-ifd (write-tiff-hdr (fill-u8 work 0 44 0) 0 nil 8) 8 nil 34665 4 1 26 0))
+                    ((w1 !u8-vec) (if circ
+                                    (write-one-ifd w0 26 nil 34665 4 1 26 0)
+                                    (write-one-ifd w0 26 nil 36864 4 1 0 0)))
+                    ((m1 !i64-vec) (tc/tiff-validate-into w1 0 44 0 4 16 1024 1024 (dirty-i64 meta 0 10 555)))
+                    (ok (and (fx= (tc/tiff-meta-rc m1) -11) (all-i64-eq? m1 1 10 -1))))
+               (if ok (fuzz-strips-exif-loop (fx- rem 1) s2 (set-bucket cov 23) w1 m1) (values 23 s2 cov))))))))))
+
+;; Suite 5: Encoder -1/-12 untouched canaries (b24) + valid Grayscale/RGB roundtrip at
+;;          non-zero wp and non-zero pay_off with 0xAA canaries & exact payload compare (b25).
+(def- fuzz-encoder-loop ((rem i64) (s i64) (cov i64) (pay !u8-vec) (dst !u8-vec) (small !u8-vec)
+                         (meta !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (bind ((rk i64) (s1 i64)) (rng-draw s)
+      (if (fx= (fxmod rk 4) 0)
+        (bind ((rsub i64) (s2 i64)) (rng-draw s1)
+          (let* ((is-12 (fx= (fxand rsub 1) 0))
+                 (samp (if is-12 1 2))
+                 (chk (tc/tiff-encode-baseline-le-check 2 2 samp 4 100 0))
+                 ((sm0 !u8-vec) (fill-u8 small 0 100 170))
+                 ((sm1 !u8-vec) (tc/tiff-encode-baseline-le-into 2 2 samp pay 0 4 sm0 0))
+                 (ok (and (fx= chk (if is-12 -12 -1)) (all-u8-eq? sm1 0 100 170))))
+            (if ok (fuzz-encoder-loop (fx- rem 1) s2 (set-bucket cov 24) pay dst sm1 meta) (values 24 s2 cov))))
+        (bind ((rsamp i64) (s2 i64)) (rng-draw s1)
+          (bind ((rw i64) (s3 i64)) (rng-draw s2)
+            (bind ((rh i64) (s4 i64)) (rng-draw s3)
+              (bind ((rpo i64) (s5 i64)) (rng-draw s4)
+                (bind ((rwp i64) (s6 i64)) (rng-draw s5)
+                  (let* ((samp (if (fx= (fxand rsamp 1) 0) 1 3))
+                         (w (fx+ 1 (fxmod rw 4)))
+                         (h (fx+ 1 (fxmod rh 4)))
+                         (plen (fx* (fx* w h) samp))
+                         (po (fx+ 1 (fxmod rpo 12)))
+                         (wp (fx+ 1 (fxmod rwp 24)))
+                         (hdr (if (fx= samp 3) 128 122))
+                         (tot (tc/tiff-encode-baseline-le-size w h samp))
+                         ((p1 !u8-vec) (fill-rand-u8 pay po plen s6))
+                         (s7 (rng-advance s6 plen))
+                         ((d0 !u8-vec) (fill-u8 dst 0 240 170))
+                         ((d1 !u8-vec) (tc/tiff-encode-baseline-le-into w h samp p1 po plen d0 wp))
+                         ((m1 !i64-vec) (tc/tiff-validate-into d1 wp (fx+ wp tot) 23 4 32 1024 1024 (dirty-i64 meta 0 10 555)))
+                         (ok (and (fx= tot (fx+ hdr plen))
+                                  (fx= (tc/tiff-encode-baseline-le-check w h samp plen 240 wp) tot)
+                                  (fx= (tc/tiff-meta-rc m1) 0) (fx= (i64-vec-ref m1 1) 1)
+                                  (fx= (i64-vec-ref m1 4) w) (fx= (i64-vec-ref m1 5) h)
+                                  (fx= (i64-vec-ref m1 6) 1) (fx= (i64-vec-ref m1 7) 1)
+                                  (fx= (i64-vec-ref m1 8) plen)
+                                  (all-u8-eq? d1 0 wp 170)
+                                  (all-u8-eq? d1 (fx+ wp tot) 240 170)
+                                  (slice-u8-eq? p1 po d1 (fx+ wp hdr) plen))))
+                    (if ok
+                      (fuzz-encoder-loop (fx- rem 1) s7 (set-bucket cov 25) p1 d1 small m1)
+                      (values 25 s7 cov))))))))))))
+
+;; Run all 5 fuzz suites totaling `total-iters` iterations and enforce 26/26 buckets on full runs.
+(def- run-fuzz-suite ((total-iters i64)) -> i64 !io
+  (let* ((per (let ((q (fx/ total-iters 5))) (if (fx< q 1) 1 q)))
+         (rem-last (fx- total-iters (fx* per 4)))
+         (full-mask (fx- (fxshl 1 26) 1)))
+    (bind ((e1 i64) (s1 i64) (c1 i64)) (fuzz-prim-magic-loop per 2463534242 0 (u8-vec-make 64 0) (tc/tiff-meta-new))
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] tiff fuzz suite 1 (prim/magic) violation code=" (str e1))) 1)
+        (bind ((e2 i64) (s2 i64) (c2 i64)) (fuzz-ifd-chain-loop per s1 c1 (u8-vec-make 64 0) (tc/tiff-meta-new))
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] tiff fuzz suite 2 (ifd-chain) violation code=" (str e2))) 1)
+            (bind ((e3 i64) (s3 i64) (c3 i64)) (fuzz-tags-geom-loop per s2 c2 (u8-vec-make 80 0) (tc/tiff-meta-new))
+              (if (not (fx= e3 0))
+                (progn (print-err (cat "[FAIL] tiff fuzz suite 3 (tags/geom) violation code=" (str e3))) 1)
+                (bind ((e4 i64) (s4 i64) (c4 i64)) (fuzz-strips-exif-loop per s3 c3 (u8-vec-make 80 0) (tc/tiff-meta-new))
+                  (if (not (fx= e4 0))
+                    (progn (print-err (cat "[FAIL] tiff fuzz suite 4 (strips/exif) violation code=" (str e4))) 1)
+                    (bind ((e5 i64) (s5 i64) (c5 i64))
+                          (fuzz-encoder-loop rem-last s4 c4 (u8-vec-make 80 0) (u8-vec-make 240 170)
+                                             (u8-vec-make 100 170) (tc/tiff-meta-new))
+                      (if (not (fx= e5 0))
+                        (progn (print-err (cat "[FAIL] tiff fuzz suite 5 (encoder) violation code=" (str e5))) 1)
+                        (let ((hits (popcount-n c5 0 26 0)))
+                          (if (and (fx>= total-iters 500000) (not (fx= c5 full-mask)))
+                            (progn
+                              (print-err (cat "[FAIL] tiff fuzzer scenario-bucket coverage incomplete: "
+                                              (str hits) "/26 (mask=" (str c5) ")"))
+                              1)
+                            (progn
+                              (print (cat "[PASS] tiff property fuzzer: " (str total-iters)
+                                          " iterations, " (str hits) "/26 scenario buckets hit, 0 violations"
+                                          " (seed_out=" (str s5) ")"))
+                              0)))))))))))))))
+
+;; ============================================================================
+;; 4. 100 Real-Production Semantic Mutants Across All 26/26 Public Theorems
+;; ============================================================================
+
+;; Catalog A: Flags, Meta Hygiene, Endian/Magic, Bad Args (20 mutants: M01..M20).
+(def- tiff-mutants-a () -> (list (list str))
+  (list
+    (list "M01_flags_allow_neg1" "tiff_checked.aln" "tiff_flags_valid_and_flag_bits_universal"
+          "(and (>= flags 0) (<= flags 31))"
+          "(and (>= flags -1) (<= flags 31))")
+    (list "M02_flags_allow_32" "tiff_checked.aln" "tiff_flags_valid_and_flag_bits_universal"
+          "(and (>= flags 0) (<= flags 31))"
+          "(and (>= flags 0) (<= flags 32))")
+    (list "M03_flag_bit1_invert" "tiff_checked.aln" "tiff_flags_valid_and_flag_bits_universal"
+          "(1 (= (mod flags 2) 1))"
+          "(1 (= (mod flags 2) 0))")
+    (list "M04_flag_bit2_invert" "tiff_checked.aln" "tiff_flags_valid_and_flag_bits_universal"
+          "(2 (= (mod (/ flags 2) 2) 1))"
+          "(2 (= (mod (/ flags 2) 2) 0))")
+    (list "M05_flag_bit4_invert" "tiff_checked.aln" "tiff_flags_valid_and_flag_bits_universal"
+          "(4 (= (mod (/ flags 4) 2) 1))"
+          "(4 (= (mod (/ flags 4) 2) 0))")
+    (list "M06_flag_bit8_invert" "tiff_checked.aln" "tiff_flags_valid_and_flag_bits_universal"
+          "(8 (= (mod (/ flags 8) 2) 1))"
+          "(8 (= (mod (/ flags 8) 2) 0))")
+    (list "M07_flag_bit16_invert" "tiff_checked.aln" "tiff_flags_valid_and_flag_bits_universal"
+          "(16 (= (mod (/ flags 16) 2) 1))"
+          "(16 (= (mod (/ flags 16) 2) 0))")
+    (list "M08_meta_new_len_9" "tiff_checked.aln" "tiff_meta_hygiene_and_clear_short_universal"
+          "(i64-vec-make 10 -1)"
+          "(i64-vec-make 9 -1)")
+    (list "M09_meta_new_init_0" "tiff_checked.aln" "tiff_meta_hygiene_and_clear_short_universal"
+          "(i64-vec-make 10 -1)"
+          "(i64-vec-make 10 0)")
+    (list "M10_meta_rc_short_0" "tiff_checked.aln" "tiff_meta_hygiene_and_clear_short_universal"
+          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
+          "(if (< (i64-vec-len meta) 10) 0 (get-i64 meta 0))")
+    (list "M11_meta_rc_reads_slot1" "tiff_checked.aln" "tiff_meta_hygiene_and_clear_short_universal"
+          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
+          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 1))")
+    (list "M12_meta_new_len_11" "tiff_checked.aln" "tiff_meta_hygiene_and_clear_short_universal"
+          "(i64-vec-make 10 -1)"
+          "(i64-vec-make 11 -1)")
+    (list "M13_le_magic_byte0_74" "tiff_checked.aln" "tiff_endian_readers_and_magic_universal"
+          "(= (get-u8 buf pos) 73)"
+          "(= (get-u8 buf pos) 74)")
+    (list "M14_be_magic_byte0_78" "tiff_checked.aln" "tiff_endian_readers_and_magic_universal"
+          "(= (get-u8 buf pos) 77)"
+          "(= (get-u8 buf pos) 78)")
+    (list "M15_le_magic_ver_43" "tiff_checked.aln" "tiff_endian_readers_and_magic_universal"
+          "(= (read-u16 buf (+ pos 2) nil) 42)"
+          "(= (read-u16 buf (+ pos 2) nil) 43)")
+    (list "M16_has_magic_min_9" "tiff_checked.aln" "tiff_endian_readers_and_magic_universal"
+          "(>= (- end pos) 8)"
+          "(>= (- end pos) 9)")
+    (list "M17_read_u16_swap_endian" "tiff_checked.aln" "tiff_endian_readers_and_magic_universal"
+          "(if be (+ (* b0 256) b1) (+ b0 (* b1 256)))"
+          "(if be (+ b0 (* b1 256)) (+ (* b0 256) b1))")
+    (list "M18_short_meta_thresh_9" "tiff_checked.aln" "tiff_validate_bad_args_and_short_meta_rc_neg1"
+          "((< (i64-vec-len meta) 10) (clear-short-meta meta))"
+          "((< (i64-vec-len meta) 9) (clear-short-meta meta))")
+    (list "M19_bad_args_max_ifds_0" "tiff_checked.aln" "tiff_validate_bad_args_and_short_meta_rc_neg1"
+          "(<= max-ifds 0)\n           (<= max-entries 0)\n           (<= max-pixels 0)\n           (<= max-strip-bytes 0))\n       (meta-fail meta -1))"
+          "(< max-ifds 0)\n           (<= max-entries 0)\n           (<= max-pixels 0)\n           (<= max-strip-bytes 0))\n       (meta-fail meta -1))")
+    (list "M20_bad_args_max_entries_0" "tiff_checked.aln" "tiff_validate_bad_args_and_short_meta_rc_neg1"
+          "(<= max-ifds 0)\n           (<= max-entries 0)\n           (<= max-pixels 0)\n           (<= max-strip-bytes 0))\n       (meta-fail meta -1))"
+          "(<= max-ifds 0)\n           (< max-entries 0)\n           (<= max-pixels 0)\n           (<= max-strip-bytes 0))\n       (meta-fail meta -1))")))
+
+;; Catalog B: Bad Args, Truncation/Magic, IFD Header, Next-IFD Chain, Budget & Types (20 mutants: M21..M40).
+(def- tiff-mutants-b () -> (list (list str))
+  (list
+    (list "M21_bad_args_max_pixels_0" "tiff_checked.aln" "tiff_validate_bad_args_and_short_meta_rc_neg1"
+          "(<= max-ifds 0)\n           (<= max-entries 0)\n           (<= max-pixels 0)\n           (<= max-strip-bytes 0))\n       (meta-fail meta -1))"
+          "(<= max-ifds 0)\n           (<= max-entries 0)\n           (< max-pixels 0)\n           (<= max-strip-bytes 0))\n       (meta-fail meta -1))")
+    (list "M22_trunc_avail_lt_7" "tiff_checked.aln" "tiff_validate_truncation_and_bad_magic_rc_neg2"
+          "((< avail 8) (meta-fail meta -2))"
+          "((< avail 7) (meta-fail meta -2))")
+    (list "M23_trunc_err_neg3" "tiff_checked.aln" "tiff_validate_truncation_and_bad_magic_rc_neg2"
+          "((< avail 8) (meta-fail meta -2))"
+          "((< avail 8) (meta-fail meta -3))")
+    (list "M24_bad_magic_err_neg3" "tiff_checked.aln" "tiff_validate_truncation_and_bad_magic_rc_neg2"
+          "((and (not (is-tiff-le? buf pos)) (not (is-tiff-be? buf pos)))\n            (meta-fail meta -2))"
+          "((and (not (is-tiff-le? buf pos)) (not (is-tiff-be? buf pos)))\n            (meta-fail meta -3))")
+    (list "M25_ifd_hdr_allow_off_7" "tiff_checked.aln" "tiff_ifd_hdr_bounds_caps_and_overlap_universal"
+          "(if (or (< cur-ifd 8) (> cur-ifd (- avail 6)))\n      -3"
+          "(if (or (< cur-ifd 7) (> cur-ifd (- avail 6)))\n      -3")
+    (list "M26_ifd_hdr_empty_err_neg3" "tiff_checked.aln" "tiff_ifd_hdr_bounds_caps_and_overlap_universal"
+          "((<= cnt 0) -4)"
+          "((<= cnt 0) -3)")
+    (list "M27_ifd_hdr_max_ent_off1" "tiff_checked.aln" "tiff_ifd_hdr_bounds_caps_and_overlap_universal"
+          "((> cnt (- max-entries total-entries)) -4)"
+          "((> cnt (+ (- max-entries total-entries) 1)) -4)")
+    (list "M28_ifd_hdr_trunc_err_neg4" "tiff_checked.aln" "tiff_ifd_hdr_bounds_caps_and_overlap_universal"
+          "((> cnt (/ (- (- avail cur-ifd) 6) 12)) -3)"
+          "((> cnt (/ (- (- avail cur-ifd) 6) 12)) -4)")
+    (list "M29_ifd_hdr_ovf_err_neg4" "tiff_checked.aln" "tiff_ifd_hdr_bounds_caps_and_overlap_universal"
+          "((> (+ 6 (* cnt 12)) (- (- avail 8) acc-ifd-bytes)) -5)"
+          "((> (+ 6 (* cnt 12)) (- (- avail 8) acc-ifd-bytes)) -4)")
+    (list "M30_next_ifd_drop_req_exif" "tiff_checked.aln" "tiff_next_ifd_cycle_overlap_and_ascending_universal"
+          "((= next-ifd 0) (if (and (flag-set? flags 8) (= has-exif 0)) -9 0))"
+          "((= next-ifd 0) 0)")
+    (list "M31_next_ifd_allow_in_hdr" "tiff_checked.aln" "tiff_next_ifd_cycle_overlap_and_ascending_universal"
+          "((< next-ifd 8) -5)"
+          "((< next-ifd 4) -5)")
+    (list "M32_next_ifd_drop_ascending" "tiff_checked.aln" "tiff_next_ifd_cycle_overlap_and_ascending_universal"
+          "((and (flag-set? flags 1) (< next-ifd cur-end)) -5)"
+          "((and nil (< next-ifd cur-end)) -5)")
+    (list "M33_next_ifd_self_loop_neg3" "tiff_checked.aln" "tiff_next_ifd_cycle_overlap_and_ascending_universal"
+          "((and (>= next-ifd cur-ifd) (< next-ifd cur-end)) -5)"
+          "((and (>= next-ifd cur-ifd) (< next-ifd cur-end)) -3)")
+    (list "M34_next_ifd_tortoise_neg4" "tiff_checked.aln" "tiff_next_ifd_cycle_overlap_and_ascending_universal"
+          "((and (>= next-ifd tortoise) (< next-ifd t-end)) -5)"
+          "((and (>= next-ifd tortoise) (< next-ifd t-end)) -4)")
+    (list "M35_next_ifd_oob_err_neg5" "tiff_checked.aln" "tiff_next_ifd_cycle_overlap_and_ascending_universal"
+          "((> next-ifd (- avail 6)) -3)"
+          "((> next-ifd (- avail 6)) -5)")
+    (list "M36_chain_hdr_err_neg4" "tiff_checked.aln" "tiff_ifd_chain_budget_and_hdr_error_universal"
+          "(if (<= cnt 0)\n          (meta-fail meta cnt)"
+          "(if (<= cnt 0)\n          (meta-fail meta -4)")
+    (list "M37_chain_hdr_err_neg3" "tiff_checked.aln" "tiff_ifd_chain_budget_and_hdr_error_universal"
+          "(if (<= cnt 0)\n          (meta-fail meta cnt)"
+          "(if (<= cnt 0)\n          (meta-fail meta -3)")
+    (list "M38_type_size_5_is_4" "tiff_checked.aln" "tiff_type_byte_size_and_entry_value_bounds_rc_neg7"
+          "(5 8)"
+          "(5 4)")
+    (list "M39_type_size_12_is_0" "tiff_checked.aln" "tiff_type_byte_size_and_entry_value_bounds_rc_neg7"
+          "(12 8)"
+          "(12 0)")
+    (list "M40_type_size_else_1" "tiff_checked.aln" "tiff_type_byte_size_and_entry_value_bounds_rc_neg7"
+          "(12 8)\n      (else 0)"
+          "(12 8)\n      (else 1)")))
+
+;; Catalog C: Entry Bounds, Tag Order, Geometry/Pixel-Bomb, Compression/BPS/SPP (20 mutants: M41..M60).
+(def- tiff-mutants-c () -> (list (list str))
+  (list
+    (list "M41_entry_cnt_0_allow" "tiff_checked.aln" "tiff_type_byte_size_and_entry_value_bounds_rc_neg7"
+          "((or (= tsize 0) (<= cnt 0)) -7)"
+          "((or (= tsize 0) (< cnt 0)) -7)")
+    (list "M42_entry_val_voff_lt_4" "tiff_checked.aln" "tiff_type_byte_size_and_entry_value_bounds_rc_neg7"
+          "(if (or (< voff 8) (> voff (- avail vbytes))) -7 0)"
+          "(if (or (< voff 4) (> voff (- avail vbytes))) -7 0)")
+    (list "M43_entry_val_ovf_allow" "tiff_checked.aln" "tiff_type_byte_size_and_entry_value_bounds_rc_neg7"
+          "((> cnt (/ avail tsize)) -7)"
+          "((> cnt (/ avail tsize)) 0)")
+    (list "M44_main_dup_prev_err_neg7" "tiff_checked.aln" "tiff_tag_ordering_and_duplicate_rc_neg6"
+          "((= tag prev-tag) -6)\n        ((and (flag-set? flags 2) (< tag prev-tag)) -6)\n        ((and (> tbit 0)"
+          "((= tag prev-tag) -7)\n        ((and (flag-set? flags 2) (< tag prev-tag)) -6)\n        ((and (> tbit 0)")
+    (list "M45_main_unsorted_drop" "tiff_checked.aln" "tiff_tag_ordering_and_duplicate_rc_neg6"
+          "((and (flag-set? flags 2) (< tag prev-tag)) -6)\n        ((and (> tbit 0)"
+          "((and nil (< tag prev-tag)) -6)\n        ((and (> tbit 0)")
+    (list "M46_main_seen_dup_drop" "tiff_checked.aln" "tiff_tag_ordering_and_duplicate_rc_neg6"
+          "((and (> tbit 0) (bit-set? seen-tags tbit)) -6)"
+          "((and (> tbit 0) nil) -6)")
+    (list "M47_tracked_tag_256_zero" "tiff_checked.aln" "tiff_tag_ordering_and_duplicate_rc_neg6"
+          "(256 1)"
+          "(256 0)")
+    (list "M48_width_allow_zero" "tiff_checked.aln" "tiff_geometry_and_pixel_bomb_rc_neg8"
+          "((<= w 0) -8)"
+          "((< w 0) -8)")
+    (list "M49_width_drop_pixel_bomb" "tiff_checked.aln" "tiff_geometry_and_pixel_bomb_rc_neg8"
+          "((> w (/ max-pixels cur-h)) -8)"
+          "((> w (/ max-pixels cur-h)) 0)")
+    (list "M50_height_allow_zero" "tiff_checked.aln" "tiff_geometry_and_pixel_bomb_rc_neg8"
+          "((<= h 0) -8)"
+          "((<= h 0) 0)")
+    (list "M51_height_drop_pixel_bomb" "tiff_checked.aln" "tiff_geometry_and_pixel_bomb_rc_neg8"
+          "((> cur-w (/ max-pixels h)) -8)"
+          "((> cur-w (/ max-pixels h)) 0)")
+    (list "M52_read_short_or_long_ty4" "tiff_checked.aln" "tiff_geometry_and_pixel_bomb_rc_neg8"
+          "(if (= ty 3) (read-u16 buf (+ p 8) be) (read-u32 buf (+ p 8) be))"
+          "(if (= ty 4) (read-u16 buf (+ p 8) be) (read-u32 buf (+ p 8) be))")
+    (list "M53_comp_drop_32773" "tiff_checked.aln" "tiff_compression_photometric_bps_spp_rps_rc_neg8"
+          "(= c 32773)"
+          "(= c 32774)")
+    (list "M54_comp_drop_forbid_flag4" "tiff_checked.aln" "tiff_compression_photometric_bps_spp_rps_rc_neg8"
+          "((and (flag-set? flags 4) (not (= c 1))) -8)"
+          "((and nil (not (= c 1))) -8)")
+    (list "M55_photometric_allow_7" "tiff_checked.aln" "tiff_compression_photometric_bps_spp_rps_rc_neg8"
+          "(and (>= pm 0) (<= pm 10) (not (= pm 7)))"
+          "(and (>= pm 0) (<= pm 10))")
+    (list "M56_bps_allow_33" "tiff_checked.aln" "tiff_compression_photometric_bps_spp_rps_rc_neg8"
+          "(if (or (< bps 1) (> bps 32))"
+          "(if (or (< bps 1) (> bps 33))")
+    (list "M57_bps_allow_cnt_17" "tiff_checked.aln" "tiff_compression_photometric_bps_spp_rps_rc_neg8"
+          "((or (not (= ty 3)) (< cnt 1) (> cnt 16)) -8)"
+          "((or (not (= ty 3)) (< cnt 1) (> cnt 17)) -8)")
+    (list "M58_spp_allow_17" "tiff_checked.aln" "tiff_compression_photometric_bps_spp_rps_rc_neg8"
+          "(if (or (< spp 1) (> spp 16)) -8 0)"
+          "(if (or (< spp 1) (> spp 17)) -8 0)")
+    (list "M59_exif_tag_off_err_neg8" "tiff_checked.aln" "tiff_compression_photometric_bps_spp_rps_rc_neg8"
+          "((< (read-u32 buf (+ p 8) be) 8) -9)"
+          "((< (read-u32 buf (+ p 8) be) 8) -8)")
+    (list "M60_strip_allow_soff_4" "tiff_checked.aln" "tiff_strip_framing_and_cap_rc_neg10"
+          "((or (< soff 8) (> soff avail) (> slen (- avail soff))) -10)"
+          "((or (< soff 4) (> soff avail) (> slen (- avail soff))) -10)")))
+
+;; Catalog D: Strips, Exif SubIFD, Finish/Scan Main IFD, Encoder Size/Check/Untouched (20 mutants: M61..M80).
+(def- tiff-mutants-d () -> (list (list str))
+  (list
+    (list "M61_strip_drop_oob_len" "tiff_checked.aln" "tiff_strip_framing_and_cap_rc_neg10"
+          "((or (< soff 8) (> soff avail) (> slen (- avail soff))) -10)"
+          "((or (< soff 8) (> soff avail)) -10)")
+    (list "M62_strip_cap_err_neg8" "tiff_checked.aln" "tiff_strip_framing_and_cap_rc_neg10"
+          "((> slen (- max-strip-bytes acc)) -10)"
+          "((> slen (- max-strip-bytes acc)) -8)")
+    (list "M63_strip_cnt_mismatch_neg8" "tiff_checked.aln" "tiff_strip_framing_and_cap_rc_neg10"
+          "(if (or (not (= so-cnt sbc-cnt)) (<= so-cnt 0))\n        -10"
+          "(if (or (not (= so-cnt sbc-cnt)) (<= so-cnt 0))\n        -8")
+    (list "M64_strip_short_reads_u32" "tiff_checked.aln" "tiff_strip_framing_and_cap_rc_neg10"
+          "(let ((base (if (<= cnt 2) (+ p 8) (+ pos (read-u32 buf (+ p 8) be)))))\n          (read-u16 buf (+ base (* i 2)) be))"
+          "(let ((base (if (<= cnt 2) (+ p 8) (+ pos (read-u32 buf (+ p 8) be)))))\n          (read-u32 buf (+ base (* i 2)) be))")
+    (list "M65_exif_circular_allow" "tiff_checked.aln" "tiff_exif_subifd_entry_and_bounds_rc_neg9_neg11"
+          "((= tag 34665) -11)"
+          "((= tag 34665) 0)")
+    (list "M66_exif_dup_tag_err_neg11" "tiff_checked.aln" "tiff_exif_subifd_entry_and_bounds_rc_neg9_neg11"
+          "((= tag prev-tag) -6)\n        ((and (flag-set? flags 2) (< tag prev-tag)) -6)\n        ((= tag 34665) -11)"
+          "((= tag prev-tag) -11)\n        ((and (flag-set? flags 2) (< tag prev-tag)) -6)\n        ((= tag 34665) -11)")
+    (list "M67_exif_unsorted_drop" "tiff_checked.aln" "tiff_exif_subifd_entry_and_bounds_rc_neg9_neg11"
+          "((and (flag-set? flags 2) (< tag prev-tag)) -6)\n        ((= tag 34665) -11)"
+          "((and nil (< tag prev-tag)) -6)\n        ((= tag 34665) -11)")
+    (list "M68_exif_empty_err_neg4" "tiff_checked.aln" "tiff_exif_subifd_entry_and_bounds_rc_neg9_neg11"
+          "((<= scnt 0) -9)"
+          "((<= scnt 0) -4)")
+    (list "M69_exif_cap_err_neg9" "tiff_checked.aln" "tiff_exif_subifd_entry_and_bounds_rc_neg9_neg11"
+          "((> scnt (- max-entries total-entries)) -4)"
+          "((> scnt (- max-entries total-entries)) -9)")
+    (list "M70_finish_baseline_mask_314" "tiff_checked.aln" "tiff_finish_main_ifd_baseline_and_strips_universal"
+          "(not (= (fxand seen-tags 315) 315))"
+          "(not (= (fxand seen-tags 314) 314))")
+    (list "M71_finish_strip_half_neg9" "tiff_checked.aln" "tiff_finish_main_ifd_baseline_and_strips_universal"
+          "((or (and (>= so-ep 0) (< sbc-ep 0)) (and (< so-ep 0) (>= sbc-ep 0)))\n       (meta-fail meta -10))"
+          "((or (and (>= so-ep 0) (< sbc-ep 0)) (and (< so-ep 0) (>= sbc-ep 0)))\n       (meta-fail meta -9))")
+    (list "M72_ranges_overlap_le" "tiff_checked.aln" "tiff_scan_main_ifd_loop_and_ranges_overlap_universal"
+          "(and (< a0 b1) (< b0 a1))"
+          "(and (<= a0 b1) (< b0 a1))")
+    (list "M73_scan_main_err_neg6" "tiff_checked.aln" "tiff_scan_main_ifd_loop_and_ranges_overlap_universal"
+          "(if (< rc 0)\n          (meta-fail meta rc)"
+          "(if (< rc 0)\n          (meta-fail meta -6)")
+    (list "M74_enc_size_allow_samp_2" "tiff_checked.aln" "tiff_encode_baseline_le_size_and_check_universal"
+          "(and (not (= samples 1)) (not (= samples 3)))"
+          "(and (not (= samples 1)) (not (= samples 2)) (not (= samples 3)))")
+    (list "M75_enc_size_gray_123" "tiff_checked.aln" "tiff_encode_baseline_le_size_and_check_universal"
+          "(if (= samples 1) 122 128)"
+          "(if (= samples 1) 123 128)")
+    (list "M76_enc_size_rgb_129" "tiff_checked.aln" "tiff_encode_baseline_le_size_and_check_universal"
+          "(if (= samples 1) 122 128)"
+          "(if (= samples 1) 122 129)")
+    (list "M77_enc_check_paylen_neg12" "tiff_checked.aln" "tiff_encode_baseline_le_size_and_check_universal"
+          "((not (= pay-len (* (* width height) samples))) -1)"
+          "((not (= pay-len (* (* width height) samples))) -12)")
+    (list "M78_enc_check_small_neg1" "tiff_checked.aln" "tiff_encode_baseline_le_size_and_check_universal"
+          "((> tot (- dst-len wp)) -12)"
+          "((> tot (- dst-len wp)) -1)")
+    (list "M79_enc_into_err_writes_0" "tiff_checked.aln" "tiff_encode_baseline_le_into_error_untouched_universal"
+          "(< (tiff-encode-baseline-le-check width height samples pay-len (u8-vec-len dst) wp) 0))\n      dst"
+          "(< (tiff-encode-baseline-le-check width height samples pay-len (u8-vec-len dst) wp) 0))\n      (put-u8 dst wp 0)")
+    (list "M80_enc_into_err_writes_1" "tiff_checked.aln" "tiff_encode_baseline_le_into_error_untouched_universal"
+          "(< (tiff-encode-baseline-le-check width height samples pay-len (u8-vec-len dst) wp) 0))\n      dst"
+          "(< (tiff-encode-baseline-le-check width height samples pay-len (u8-vec-len dst) wp) 0))\n      (put-u8 dst wp 1)")))
+
+;; Catalog E: Encoder Payload-Identity, Err Msg, Wrappers, Copy Loop & 4 Witnesses (20 mutants: M81..M100).
+(def- tiff-mutants-e () -> (list (list str))
+  (list
+    (list "M81_enc_into_pay_off_shift1" "tiff_checked.aln"
+          "tiff_encode_baseline_le_into_canary_and_payload_identity_universal"
+          "(copy-u8-loop pay pay-off dc (+ wp strip-off) pay-len)"
+          "(copy-u8-loop pay (+ pay-off 1) dc (+ wp strip-off) pay-len)")
+    (list "M82_enc_into_pay_len_minus1" "tiff_checked.aln"
+          "tiff_encode_baseline_le_into_canary_and_payload_identity_universal"
+          "(copy-u8-loop pay pay-off dc (+ wp strip-off) pay-len)"
+          "(copy-u8-loop pay pay-off dc (+ wp strip-off) (- pay-len 1))")
+    (list "M83_enc_into_strip_shift1" "tiff_checked.aln"
+          "tiff_encode_baseline_le_into_canary_and_payload_identity_universal"
+          "(copy-u8-loop pay pay-off dc (+ wp strip-off) pay-len)"
+          "(copy-u8-loop pay pay-off dc (+ (+ wp strip-off) 1) pay-len)")
+    (list "M84_err_msg_collide_1_2" "tiff_checked.aln" "tiff_err_msg_complete_universal"
+          "(-1 \"tiff: invalid flags, caps, bounds, or short meta\")"
+          "(-1 \"tiff: truncated header or invalid TIFF 6.0 magic\")")
+    (list "M85_err_msg_collide_5_11" "tiff_checked.aln" "tiff_err_msg_complete_universal"
+          "(-11 \"tiff: circular Exif SubIFD or invalid Exif SubIFD entry\")"
+          "(-11 \"tiff: IFD cycle, self-loop, overlap, or non-ascending IFD chain\")")
+    (list "M86_err_msg_default_corrupt" "tiff_checked.aln" "tiff_err_msg_complete_universal"
+          "(else \"tiff: malformed\")"
+          "(else \"tiff: error\")")
+    (list "M87_valid_p_allow_neg1" "tiff_checked.aln" "tiff_validate_and_valid_wrapper_equiv_universal"
+          "(= (tiff-validate buf pos end flags max-ifds max-entries max-pixels max-strip-bytes) 0)"
+          "(>= (tiff-validate buf pos end flags max-ifds max-entries max-pixels max-strip-bytes) -1)")
+    (list "M88_validate_bad_args_neg2" "tiff_checked.aln" "tiff_validate_and_valid_wrapper_equiv_universal"
+          "(<= max-strip-bytes 0))\n      -1"
+          "(<= max-strip-bytes 0))\n      -2")
+    (list "M89_valid_p_invert" "tiff_checked.aln" "tiff_validate_and_valid_wrapper_equiv_universal"
+          "(= (tiff-validate buf pos end flags max-ifds max-entries max-pixels max-strip-bytes) 0)"
+          "(not (= (tiff-validate buf pos end flags max-ifds max-entries max-pixels max-strip-bytes) 0))")
+    (list "M90_copy_loop_writes_0" "tiff_checked.aln" "tiff_copy_u8_loop_and_put_le_exact_universal"
+          "(copy-u8-loop src (+ sp 1) (put-u8 dst wp (get-u8 src sp)) (+ wp 1) (- rem 1))"
+          "(copy-u8-loop src (+ sp 1) (put-u8 dst wp 0) (+ wp 1) (- rem 1))")
+    (list "M91_copy_loop_sp_stay" "tiff_checked.aln" "tiff_copy_u8_loop_and_put_le_exact_universal"
+          "(copy-u8-loop src (+ sp 1) (put-u8 dst wp (get-u8 src sp)) (+ wp 1) (- rem 1))"
+          "(copy-u8-loop src sp (put-u8 dst wp (get-u8 src sp)) (+ wp 1) (- rem 1))")
+    (list "M92_copy_loop_writes_255" "tiff_checked.aln" "tiff_copy_u8_loop_and_put_le_exact_universal"
+          "(copy-u8-loop src (+ sp 1) (put-u8 dst wp (get-u8 src sp)) (+ wp 1) (- rem 1))"
+          "(copy-u8-loop src (+ sp 1) (put-u8 dst wp 255) (+ wp 1) (- rem 1))")
+    (list "M93_be_magic_ver_43" "tiff_checked.aln" "witness_le_and_be_valid_tiff_end_to_end"
+          "(= (read-u16 buf (+ pos 2) t) 42)"
+          "(= (read-u16 buf (+ pos 2) t) 43)")
+    (list "M94_le_magic_byte1_74" "tiff_checked.aln" "witness_le_and_be_valid_tiff_end_to_end"
+          "(= (get-u8 buf (+ pos 1)) 73)"
+          "(= (get-u8 buf (+ pos 1)) 74)")
+    (list "M95_exif_subifd_snext_0_rej" "tiff_checked.aln" "witness_multi_ifd_and_exif_subifd_end_to_end"
+          "((not (= snext 0)) -9)"
+          "((= snext 0) -9)")
+    (list "M96_exif_subifd_no_ov_rej" "tiff_checked.aln" "witness_multi_ifd_and_exif_subifd_end_to_end"
+          "((ranges-overlap? exif-off send parent-off parent-end) -9)"
+          "((not (ranges-overlap? exif-off send parent-off parent-end)) -9)")
+    (list "M97_exif_subifd_err_neg9" "tiff_checked.aln" "witness_all_error_codes_neg1_to_neg12_end_to_end"
+          "(if (< exif-n 0)\n               (meta-fail meta exif-n)"
+          "(if (< exif-n 0)\n               (meta-fail meta -9)")
+    (list "M98_ifd_hdr_oob_err_neg2" "tiff_checked.aln" "witness_all_error_codes_neg1_to_neg12_end_to_end"
+          "(if (or (< cur-ifd 8) (> cur-ifd (- avail 6)))\n      -3"
+          "(if (or (< cur-ifd 8) (> cur-ifd (- avail 6)))\n      -2")
+    (list "M99_enc_size_lim_gray_1" "tiff_checked.aln" "witness_encode_baseline_le_roundtrip_end_to_end"
+          "(lim (if (= samples 1) 16777216 5592405))"
+          "(lim (if (= samples 1) 1 5592405))")
+    (list "M100_enc_check_reject_wp_pos" "tiff_checked.aln" "witness_encode_baseline_le_roundtrip_end_to_end"
+          "((or (< tot 0) (< pay-len 0) (< dst-len 0) (< wp 0) (> wp dst-len)) -1)"
+          "((or (< tot 0) (< pay-len 0) (< dst-len 0) (> wp 0) (> wp dst-len)) -1)")))
+
+;; Full mutant catalog: 100 real-production semantic faults across lib/tiff_checked.aln.
+(def- tiff-mutants () -> (list (list str))
+  (append (tiff-mutants-a)
+          (append (tiff-mutants-b)
+                  (append (tiff-mutants-c) (append (tiff-mutants-d) (tiff-mutants-e))))))
+
+(def- expected-mutant-count () -> i64 100)
+
+(def- expected-theorem-count () -> i64 26)
+
+;; O(M) duplicate mutant-ID check via (map str bool).
+(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
+
+;; O(M) duplicate (needle + repl) edit check via (map str bool).
+(def- find-dup-edit ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (key (cat (nth 1 m) "\n" (nth 3 m) "\n==>\n" (nth 4 m))))
+      (if (not (null (get seen key))) (car m) (find-dup-edit (cdr ms) (put seen key t))))))
+
+;; O(M) unique target-theorem counter via (map str bool).
+(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
+  (if (null ms)
+    n
+    (let ((thm (nth 2 (car ms))))
+      (if (not (null (get seen thm)))
+        (count-unique-targets (cdr ms) seen n)
+        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
+
+;; O(M) missing-target check against the O(lines) public-theorem index.
+(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
+  (if (null ms)
+    ""
+    (let ((thm (nth 2 (car ms))))
+      (if (fx< (car (find-thm-span thm-idx thm)) 0)
+        thm
+        (find-missing-target (cdr ms) thm-idx)))))
+
+(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
+  (let ((cnt (length ms))
+        (exp (expected-mutant-count))
+        (dup (find-dup-id ms (make-map)))
+        (duped (find-dup-edit ms (make-map)))
+        (miss (find-missing-target ms thm-idx))
+        (nthms (count-unique-targets ms (make-map) 0))
+        (exp-thms (expected-theorem-count)))
+    (cond
+      ((not (fx= cnt exp))
+       (progn (print-err (cat "[FAIL] tiff mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
+      ((fx> (len dup) 0)
+       (progn (print-err (cat "[FAIL] tiff mutants: duplicate mutant id " dup)) nil))
+      ((fx> (len duped) 0)
+       (progn (print-err (cat "[FAIL] tiff mutants: duplicate (needle, repl) edit on " duped)) nil))
+      ((fx> (len miss) 0)
+       (progn (print-err (cat "[FAIL] tiff mutants: target theorem not public in proof file: " miss)) nil))
+      ((not (fx= nthms exp-thms))
+       (progn (print-err (cat "[FAIL] tiff mutants: expected " (str exp-thms) " unique theorems, found " (str nthms))) nil))
+      (t t))))
+
+;; ============================================================================
+;; 5. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; ============================================================================
+
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
+
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "TIFF_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 16)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+(def- parse-fuzz-iters-arg ((args (list str))) -> i64
+  (cond
+    ((null args) 500000)
+    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
+     (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
+    (else (parse-fuzz-iters-arg (cdr args)))))
+
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag? (cdr args) flag))))
+
+;; Precompile AlienPrelude, AlienTypedPrelude, and TiffCheckedExtracted once, then verify TiffCheckedProof.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((lp (cat "LEAN_PATH=" base-dir))
+         (r0 (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean")
+                                "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
+                                  "bench/verify/AlienTypedPrelude.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "TiffCheckedExtracted.olean")
+                                  "bench/verify/tiff_checked/TiffCheckedExtracted.lean") "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true" proof-file) "")
+               r2)))
+    (if (fx= (at r3 0) 0)
+      (progn (print "[PASS] positive control: unmutated TiffCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
+
+;; Prepare one mutant scratch workspace (copy lib/tiff_checked.aln, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "tiff_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build sh/run-parallel JobSpec list for expand, alien-lean --typed extract, olean build, or proof check.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "tiff_checked.aln"))
+           (expanded (sh/path-join mdir "TiffCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "TiffCheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "TiffCheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "TiffCheckedExtracted"
+                                     "--typed" "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
+(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0-loop phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+
+(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) expected-n))
+    (progn
+      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
+      1)
+    (check-all-rc0-loop phase-name rs)))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
+(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span thm-idx target-thm))
+           (diag (cat (at r 2) (at r 3)))
+           (dlines (s/split-lines diag))
+           (pfx (cat proof-file ":"))
+           (hit (or (diag-hits-target-error? dlines pfx (car span) (cdr span))
+                    (and (diag-has-genuine-error? dlines pfx)
+                         (diag-target-has-sorry? diag target-thm)))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
+          ((fx= (at r 1) 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
+
+(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) (length ms)))
+    (progn
+      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
+      1)
+    (check-proof-kills-loop proof-file thm-idx ms rs)))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (tiff-mutants))
+         (n-ms (length ms))
+         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
+    (if (not (validate-mutant-catalog ms thm-idx))
+      1
+      (sh/with-temp-dir "tiff-mutants"
+        (lambda ((dir str))
+          (let ((base-dir (sh/path-join dir "base")))
+            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+              1
+              (let ((f-prep (prep-all-mutants dir ms)))
+                (if (fx> f-prep 0)
+                  f-prep
+                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
+                    (if (fx> f-exp 0)
+                      f-exp
+                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
+                        (if (fx> f-ext 0)
+                          f-ext
+                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                                 (f-oln (check-all-rc0 "compile mutated TiffCheckedExtracted" n-ms r-oln)))
+                            (if (fx> f-oln 0)
+                              f-oln
+                              (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
+                                (check-proof-kills proof-file thm-idx ms r-prf)))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (fuzz-only (has-flag? args "--fuzz-only"))
+         (mutants-only (has-flag? args "--mutants-only"))
+         (fuzz-iters (parse-fuzz-iters-arg args))
+         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
+    (cond
+      ((not (fx= fuzz-rc 0)) fuzz-rc)
+      (fuzz-only 0)
+      (else
+       (let* ((alien (sh/abs-path "build/alien"))
+              (alien-lean (sh/abs-path "build/alien-lean"))
+              (lean-bin (parse-lean-arg args))
+              (jobs (parse-jobs-arg args))
+              (r-ver (if (fx> (len lean-bin) 0)
+                       (sh/exec-cmd (list lean-bin "--version") "")
+                       (vec 1 "" "lean not found")))
+              (mraw (sh/read-file-or "bench/verify/tiff_checked/tiff_roots.txt" ""))
+              (roots (if (fx> (len mraw) 0)
+                       (find-manifest-roots (s/split-lines mraw) "TiffCheckedExtracted")
+                       ""))
+              (proof-file "bench/verify/tiff_checked/TiffCheckedProof.lean")
+              (ms (tiff-mutants)))
+         (cond
+           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] tiff mutants: build/alien not found") 1))
+           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] tiff mutants: build/alien-lean not found") 1))
+           ((fx= (len roots) 0)
+            (progn (print-err "[FAIL] tiff mutants: missing TiffCheckedExtracted in tiff_roots.txt") 1))
+           ((not (fx= (at r-ver 0) 0))
+            (progn (print-err (cat "[FAIL] tiff mutants: lean not usable: " (at r-ver 2))) 1))
+           (else
+            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+              (if (fx= fails 0)
+                (progn
+                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
+                              " target-pinned real-production tiff mutants KILLED across "
+                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
+                              (s/trim (at r-ver 1))))
+                  0)
+                1)))))))))
