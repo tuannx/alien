@@ -14,7 +14,7 @@ const SEAL_EXPORTS = ['alien_wasm_alloc', 'alien_wasm_free'].concat(
     + 'log_frame_open log_unseal sync_seal sync_open').split(' ').map((s) => `adm_seal_${s}`),
 );
 export function profileLevelFromName(p) {
-  const l = C.rpcEnum(6, p); if (l >= 0) return l; throw dbErr('unsupported-profile', `profile: ${String(p)}`);
+  const l = C.rpcEnum(6, p); if (l >= 0) return l; throw dbErr('unsupported-profile', 'unsupported profile');
 }
 function packBin(parts) {
   let tot = 0, o = 0;

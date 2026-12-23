@@ -21,8 +21,7 @@ export function checkPlatformSupport(env = globalThis, { allowInsecureTestHost =
     const wa = env.WebAssembly, validateFn = wa?.validate;
     wasmTailCalls = typeof validateFn === 'function' && validateFn.call(wa, WASM_TAIL_CALL_PROBE) === true;
   } catch {}
-  const opfs = Boolean(typeof nav?.storage?.getDirectory === 'function' && (env.FileSystemSyncAccessHandle !== undefined
-    || typeof env.FileSystemFileHandle?.prototype?.createSyncAccessHandle === 'function'));
+  const opfs = typeof nav?.storage?.getDirectory === 'function' && C.hasSyncAccessHandle(env);
   const webLocks = typeof nav?.locks?.request === 'function';
   const details = { secureContext, wasmTailCalls, opfs, webLocks };
   const missing = [
@@ -126,7 +125,7 @@ class WorkerTransport {
       this._pending.set(id, { resolve, reject });
       try { this._port.postMessage({ id, cmd, args }); } catch (e) {
         this._pending.delete(id);
-        reject(dbErr('handle-poisoned', `postMessage: ${e instanceof Error ? e.message : String(e)}`));
+        reject(dbErr('handle-poisoned', `postMessage: ${C.errStr(e)}`));
       }
     });
   }
@@ -235,9 +234,9 @@ export class AlienDBMobile {
     const sig = options?.signal ?? null; if (sig?.aborted) throw dbErr('aborted', 'checkpoint aborted');
     const tok = this._transport.nextToken();
     const onAb = sig ? () => this._transport.postCancelCheckpoint(this._dbId, tok) : null;
-    if (sig && onAb) sig.addEventListener('abort', onAb, { once: true });
+    if (onAb) sig.addEventListener('abort', onAb, { once: true });
     try { return await this._c('maintainCheckpoint', { cancelToken: tok }); }
-    finally { if (sig && onAb) sig.removeEventListener('abort', onAb); }
+    finally { if (onAb) sig.removeEventListener('abort', onAb); }
   }
   subscribe(spec) {
     let subId = null, cancelled = false;
@@ -265,11 +264,7 @@ export class AlienDBMobile {
     }
   }
 }
-for (const k of C.RPC_SPEC[0].split(' ')) AlienDBMobile.prototype[k] = function () { return this._c(k); };
-for (const s of C.RPC_SPEC[1].split(' ')) {
-  const [k, f] = s.split(':'); AlienDBMobile.prototype[k] = function (v) { return this._c(k, { [f]: v }); };
-}
-for (const s of C.RPC_SPEC[2].split(' ')) {
-  const [k, f1, f2] = s.split(':');
-  AlienDBMobile.prototype[k] = function (a, b) { return this._c(k, { [f1]: a, [f2]: b }); };
+for (const s of C.RPC_SPEC.join(' ').split(' ')) {
+  const [k, ...fs] = s.split(':');
+  AlienDBMobile.prototype[k] = function (...a) { return this._c(k, Object.fromEntries(fs.map((f, i) => [f, a[i]]))); };
 }
