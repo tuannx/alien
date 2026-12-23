@@ -741,7 +741,7 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
   - **Signature:** `(slice-eq a b)`
   - **Cap:** `pure`
   - **Description:** Bytewise equality between slice/string `a` and `b` (strictly checks input types and raises `Expected string` on invalid arguments).
-- **`slice-null?` (Typed Alien-S; [`xa-air-rt-s-expr-type-want`](../src/xa_air_rt_expand.aln#L933)):**
+- **`slice-null?` (Typed Alien-S; [`xa-air-rt-s-expr-type-want`](../src/xa_air_rt_expand.aln#L949)):**
   - **Signature:** `(slice-null? s) -> bool`
   - **Cap:** `pure` (Typed Alien-S freestanding / leaf dialect)
   - **Description:** Memory-safe null-pointer predicate on a borrowed `(slice u8)` or `(slice u8 mut)` parameter in Typed Alien-S (`base == 0` in 1 compare instruction, zero raw pointer escape), letting C-ABI leaves fail closed on `(NULL, non_zero_len)` inputs natively (see [`docs/alien-s.md`](alien-s.md)).

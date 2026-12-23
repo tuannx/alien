@@ -2071,3 +2071,203 @@
                      (xa-rev-prepend-safe (xa-cmod-xcmtops cmod) nil)))
             (abods (xa-air-rt-collect-arena-bodies roots nil)))
        (if (null abods) t (xa-air-rt-arena-walk-safe-p abods funs (map)))))))
+
+;;; ============================================================================
+;;; Typed Alien-S P2 Header & Strict-Unpriv Helpers (moved from xa_obj_macho.aln)
+;;; ============================================================================
+
+;; Format a C99/C++20 scalar/pointer/void type string for `c-fn` parameter or return position.
+(def xa-fs-hdr-val-ctype (pk)
+  (cond
+    ((eq pk 'void) "void ")
+    ((eq pk 'i64) "int64_t ")
+    ((eq pk 'u64) "uint64_t ")
+    ((eq pk 'i32) "int32_t ")
+    ((eq pk 'u32) "uint32_t ")
+    ((eq pk 'f32) "float ")
+    ((eq pk 'f64) "double ")
+    ((and (pairp pk) (eq (car pk) 'ptr)) (xa-fs-hdr-ptr-ctype pk))
+    (t "void *")))
+
+;; Join strings with `", "` tail-recursively.
+(def- xa-fs-join-comma (xs acc)
+  (if (null xs) (bytes-concat (reverse acc))
+    (xa-fs-join-comma (cdr xs) (if (null acc) (cons (car xs) acc) (cons (car xs) (cons ", " acc))))))
+
+;; Format unnamed C parameter list for a `c-fn` function-pointer prototype (`"void"` if empty).
+(def- xa-fs-hdr-cfn-params (ks acc)
+  (if (null ks)
+    (if (null acc) "void" (xa-fs-join-comma (reverse acc) nil))
+    (let ((k (car ks)))
+      (cond
+        ((eq k 'slice-ro) (xa-fs-hdr-cfn-params (cdr ks) (cons "int64_t" (cons "const uint8_t *" acc))))
+        ((eq k 'slice-mut) (xa-fs-hdr-cfn-params (cdr ks) (cons "int64_t" (cons "uint8_t *" acc))))
+        ((and (pairp k) (eq (car k) 'c-fn))
+         (xa-fs-hdr-cfn-params (cdr ks) (cons (xa-fs-hdr-cfn-decl "" (nth 1 k) (nth 2 k)) acc)))
+        (t (let ((s (xa-fs-hdr-val-ctype k)))
+             (xa-fs-hdr-cfn-params (cdr ks)
+               (cons (if (and (fx> (len s) 0) (fx= (char-code-at s (fx- (len s) 1)) 32)) (sub s 0 (fx- (len s) 1)) s) acc))))))))
+
+;; Format a C99/C++20 function-pointer declarator `<ret>(*<name>)(<params>)`, recursing cleanly on nested `c-fn` returns.
+(def xa-fs-hdr-cfn-decl (pnm pks rpk)
+  (let ((inner (bytes-concat (list "(*" pnm ")(" (xa-fs-hdr-cfn-params pks nil) ")"))))
+    (if (and (pairp rpk) (eq (car rpk) 'c-fn))
+      (xa-fs-hdr-cfn-decl inner (nth 1 rpk) (nth 2 rpk))
+      (cat (xa-fs-hdr-val-ctype rpk) inner))))
+
+;; Iterative worklist scan checking whether lowered Typed Alien-S routines execute unbounded raw struct-pointer /
+;; local-pointer memory accesses, pointer arithmetic, narrowing alignment casts, or external calls.
+(def- xa-fs-routines-raw-ptr-stk (stk)
+  (if (null stk)
+    nil
+    (let ((x (car stk)) (rest (cdr stk)))
+      (cond
+        ((not (pairp x)) (xa-fs-routines-raw-ptr-stk rest))
+        ((xa-air-rt-in-list-p (car x) '(xa-s-ptr-load-ex xa-s-ptr-put-ex xa-s-ptr-step xa-s-call-ext xa-s-ptr-align-chk)) t)
+        (t (xa-fs-routines-raw-ptr-stk (cons (car x) (cons (cdr x) rest))))))))
+
+;; Reject raw struct-pointer memory operations without bounds proofs under plain `--verify-ir` (`--strict-unpriv`).
+(def xa-fs-strict-raw-ptr-check (routines)
+  (if (xa-fs-routines-raw-ptr-stk routines)
+    (error "freestanding: raw struct-pointer dereferencing without bounds proofs requires --allow-extern-c under --verify-ir (--strict-unpriv)")
+    t))
+
+;; Collect struct tag names referenced by `(ptr StructName ...)` inside type `pk` into `(cons seen rev-list)`.
+(def- xa-fs-hdr-ty-structs (pk seen acc)
+  (cond
+    ((and (pairp pk) (eq (car pk) 'ptr))
+     (let ((el (nth 1 pk)))
+       (if (or (xa-air-rt-s-prim-elem-p el) (eq el 'void) (not (symbolp el)))
+         (cons seen acc)
+         (let ((snm (symbol-to-string el)))
+           (if (has seen snm) (cons seen acc) (cons (put seen snm t) (cons snm acc)))))))
+    ((and (pairp pk) (eq (car pk) 'c-fn))
+     (let ((r1 (xa-fs-hdr-tys-structs (nth 1 pk) seen acc)))
+       (xa-fs-hdr-ty-structs (nth 2 pk) (car r1) (cdr r1))))
+    (t (cons seen acc))))
+
+;; Collect struct tag names across a list of type ASTs `ks`.
+(def- xa-fs-hdr-tys-structs (ks seen acc)
+  (if (null ks) (cons seen acc)
+    (let ((r (xa-fs-hdr-ty-structs (car ks) seen acc)))
+      (xa-fs-hdr-tys-structs (cdr ks) (car r) (cdr r)))))
+
+;; Collect struct tag names across leaf parameter specs `((pnm pk) ...)`.
+(def- xa-fs-hdr-ps-structs (ps seen acc)
+  (if (null ps) (cons seen acc)
+    (let ((r (xa-fs-hdr-ty-structs (nth 1 (car ps)) seen acc)))
+      (xa-fs-hdr-ps-structs (cdr ps) (car r) (cdr r)))))
+
+;; Format `struct <Name>;\n` lines for forward-declared struct tag names, checking C99/C++20 identifier validity.
+(def- xa-fs-hdr-fmt-fwds (nms acc)
+  (if (null nms) (reverse acc)
+    (let ((nm (xa-fs-check-c-ident (car nms) "forward-declared struct")))
+      (xa-fs-hdr-fmt-fwds (cdr nms) (cons (bytes-concat (list "struct " nm ";\n")) acc)))))
+
+;; Collect ordered deduplicated `struct <Name>;` forward declarations for all struct pointers in public `leaves`.
+(def xa-fs-hdr-fwd-decls (leaves seen acc)
+  (if (null leaves)
+    (if (null acc) nil (xa-append-fast (xa-fs-hdr-fmt-fwds (reverse acc) nil) (list "\n")))
+    (let* ((lf (car leaves))
+           (r1 (xa-fs-hdr-ps-structs (nth 2 lf) seen acc))
+           (r2 (if (fx>= (xa-list-len lf) 7) (xa-fs-hdr-ty-structs (nth 6 lf) (car r1) (cdr r1)) r1)))
+      (xa-fs-hdr-fwd-decls (cdr leaves) (car r2) (cdr r2)))))
+
+;; Build unrolled tail zero-stores for `[off..n)` using 8/4/2/1-byte stores.
+(def- xa-air-rt-s-zero-tail (ptr (off i64) (n i64) acc)
+  (let ((rem (fx- n off)))
+    (cond
+      ((fx<= rem 0) (reverse acc))
+      ((fx>= rem 8) (xa-air-rt-s-zero-tail ptr (fx+ off 8) n (cons (list 'store 'i64 ptr off 0) acc)))
+      ((fx>= rem 4) (xa-air-rt-s-zero-tail ptr (fx+ off 4) n (cons (list 'store 'i32 ptr off '(trunc i32 0)) acc)))
+      ((fx>= rem 2) (xa-air-rt-s-zero-tail ptr (fx+ off 2) n (cons (list 'store 'i16 ptr off '(trunc i16 0)) acc)))
+      (t (xa-air-rt-s-zero-tail ptr (fx+ off 1) n (cons (list 'store 'i8 ptr off '(trunc i8 0)) acc))))))
+
+;; Build zero-initialization statements for `(local-buf name N)` rounded up to an 8-byte multiple strictly inside
+;; its 16-byte-aligned `l.alloca` slot (unrolled for `<= 16` under x86-64 `-Os` or `<= 64` under `-O1`/`-O2`/AArch64 `-Os`,
+;; else an unsigned-guarded 8-byte loop with zero sub-word tail stores).
+(def xa-air-rt-s-zero-init (ptr (n i64) (id i64) opt-size)
+  (let* ((n8 (xa-air-rt-s-align-up n 8))
+         (thresh (if (or (eq opt-size 'x64-os) (eq opt-size t)) 16 64)))
+    (if (fx<= n8 thresh)
+      (xa-air-rt-s-zero-tail ptr 0 n8 nil)
+      (let ((zi (string-to-symbol (cat "xa-s-lbz-" (str id)))))
+        (list (list 'let (list (list zi 'i64 0))
+                (list 'while (list 'u< zi n8)
+                  (list 'store 'i64 ptr zi 0)
+                  (list 'set! zi (list '+ zi 8)))))))))
+
+;; Expand a checked `(table-ref T idx)` / `(slice-ref T idx)` / `(at T idx)` on a typed `const-table` (`u16|u32|u64|i64`).
+(def xa-air-rt-s-table-ref (tb idx-src env fs)
+  (let* ((psym (nth 1 tb)) (ew (nth 5 tb)) (ecnt (nth 6 tb))
+         (sh (cond ((fx= ew 2) 1) ((fx= ew 4) 2) (t 3)))
+         (idx (xa-air-rt-s-expr idx-src 'i64 env fs))
+         (el (xa-air-rt-s-lin idx-src env fs))
+         (lo (xa-air-rt-s-nonneg-p fs el))
+         (hi (and (not (null el)) (xa-air-rt-s-prove fs (car el) (xa-air-rt-s-zero) (- (- ecnt 1) (cdr el)))))
+         (boff (if (and (numberp idx) (not (f64p idx))) (* idx ew) (list 'shl idx sh))))
+    (if (and lo hi)
+      (let ((ld (list 'load (cond ((fx= ew 2) 'i16) ((fx= ew 4) 'i32) (t 'i64)) psym boff)))
+        (if (fx= ew 8) ld (list 'zext 'i64 ld)))
+      (list 'xa-s-tbl-load ew ecnt psym idx))))
+
+;; Collect all `const-table` names and inline `(bytes "...")` strings actually referenced in a leaf body `stk`,
+;; building hoisted prologue `(let* ...)` bindings, env entries, and exact length bounds facts in O(1) per literal.
+(def xa-air-rt-s-hoist-ro-scan (stk ctbl lmap env fs binds seen)
+  (if (null stk)
+    (list env fs (reverse binds))
+    (let ((x (car stk)) (rest (cdr stk)))
+      (cond
+        ((and (symbolp x) (not (null x)) (not (eq x t)))
+         (let* ((nm (symbol-to-string x))
+                (sk (cat "u:" nm))
+                (ce (if (or (null ctbl) (has seen sk) (not (null (xa-sb-get nm env)))) nil (xa-sb-get nm ctbl))))
+           (if (null ce)
+             (xa-air-rt-s-hoist-ro-scan rest ctbl lmap env fs binds seen)
+             (let* ((d (cdr ce)) (sym (nth 1 d)) (ety (nth 2 d)) (ew (nth 3 d)) (ecnt (nth 4 d)) (blen (nth 5 d))
+                    (bsym (string-to-symbol (cat "xa-s-rob-" nm)))
+                    (psym (string-to-symbol (cat "xa-s-rop-" nm)))
+                    (lsym (string-to-symbol (cat "xa-s-rol-" nm)))
+                    (lnm (symbol-to-string lsym))
+                    (z (xa-air-rt-s-zero))
+                    (fs1 (xa-cl3 lnm z blen (xa-cl3 z lnm (- 0 blen) fs)))
+                    (env1 (xa-sb-put nm (if (eq ety 'u8)
+                                          (list psym lsym nil bsym)
+                                          (list 'const-table psym lsym bsym ety ew ecnt))
+                            env))
+                    (b1 (xa-cl3 lsym 'i64 blen
+                          (xa-cl3 psym 'ptr (list 'i64->ptr bsym)
+                            (xa-cl3 bsym 'i64 (list 'sym-addr sym) binds)))))
+               (xa-air-rt-s-hoist-ro-scan rest ctbl lmap env1 fs1 b1 (put seen sk t))))))
+        ((and (pairp x) (eq (car x) 'bytes) (xa-air-rt-s-form-p x 2) (stringp (nth 1 x)))
+         (let* ((s (nth 1 x))
+                (le (if (mapp lmap) (get lmap s) nil))
+                (key (if (pairp le) (nth 0 le) nil))
+                (sk (if (null key) "" (cat "lit:" key))))
+           (if (or (null key) (has seen sk))
+             (xa-air-rt-s-hoist-ro-scan rest ctbl lmap env fs binds seen)
+             (let* ((blen (nth 1 le))
+                    (bsym (string-to-symbol (cat "xa-s-lib-" key)))
+                    (psym (string-to-symbol (cat "xa-s-lip-" key)))
+                    (lsym (string-to-symbol (cat "xa-s-lil-" key)))
+                    (lnm (symbol-to-string lsym))
+                    (z (xa-air-rt-s-zero))
+                    (fs1 (xa-cl3 lnm z blen (xa-cl3 z lnm (- 0 blen) fs)))
+                    (lbm0 (xa-sb-get-val "xa-s-lit-binds" env))
+                    (lbm1 (put (if (mapp lbm0) lbm0 (map)) s (list psym lsym nil bsym)))
+                    (env1 (xa-sb-put "xa-s-lit-binds" lbm1 env))
+                    (b1 (xa-cl3 lsym 'i64 blen
+                          (xa-cl3 psym 'ptr (list 'i64->ptr bsym)
+                            (xa-cl3 bsym 'i64 (list 'sym-addr key) binds)))))
+               (xa-air-rt-s-hoist-ro-scan rest ctbl lmap env1 fs1 b1 (put seen sk t))))))
+        ((pairp x) (xa-air-rt-s-hoist-ro-scan (cons (car x) (cons (cdr x) rest)) ctbl lmap env fs binds seen))
+        (t (xa-air-rt-s-hoist-ro-scan rest ctbl lmap env fs binds seen))))))
+
+;; Parse a Typed Alien-S leaf return type syntax for header metadata (`'i64`, `'u64`, `'f32`, `'f64`, `('ptr ...)`, or `('c-fn ...)`).
+(def xa-fs-parse-ret-meta (ty)
+  (cond
+    ((eq ty 'u64) 'u64)
+    ((eq ty 'i64) 'i64)
+    ((eq ty 'f32) 'f32)
+    ((eq ty 'f64) 'f64)
+    (t (let ((vt (xa-air-rt-s-parse-val-ty ty))) (if (null vt) 'i64 vt)))))

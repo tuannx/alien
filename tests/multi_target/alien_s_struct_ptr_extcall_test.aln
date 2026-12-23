@@ -1,0 +1,983 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/alien_s_struct_ptr_extcall_test.aln
+;;; End-to-end multi-target verification suite for P2 Typed Alien-S:
+;;;   1. Dereferencing pointers stored inside structs: u8/u16/u32/i32/u64/i64/f32/f64,
+;;;      c-ptr/ptr-cast (void-only, alignment-checked), nested & self-referential struct pointers,
+;;;      embedded struct ptr-field, indexed struct-array field-get/field-put!/ptr-add, returning
+;;;      typed struct pointers, u32 atomics through struct-hosted ptrs, and Opus M5 mutant traps
+;;;      (ptr-add/ptr-field NULL & overflow, misaligned ptr-cast).
+;;;   2. Calling (extern-c ...) C helpers & (c-fn ...) function-pointer callbacks: struct vtables,
+;;;      10-arg stack-spilled calls, i32/u32 range & sign/zero-ext returns (Opus M5 mutants),
+;;;      tail-position call-extern returning i64/u64/(ptr ...)/(c-fn ...) (Neon H3/Opus M1),
+;;;      mixed call-leaf + call-extern + call-fn-ptr under --verify-ir (Neon H4),
+;;;      nested c-fn returning c-fn in C11 & C++20 headers (Sol M3/Neon M1), aligned & misaligned
+;;;      slice-to-ptr checks (Sol M2), and NULL callback traps.
+;;;   3. Live C11 & C++20 host compilation & execution across BOTH x86-64 native AND AArch64
+;;;      (clang --target=aarch64-none-elf + ld.lld + qemu-aarch64) at -O1, -O2, and -Os (0 skips!),
+;;;      Apple ARM64 Mach-O64 4-byte packed i32/u32 stack-arg disassembly audit vs clang
+;;;      (Sol H2/Neon H2/Opus H2), and fail-closed plain --strict-unpriv / pointer-forging /
+;;;      alignment / spilled local-buf negative gates.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print PASS or fail immediately with diagnostic context.
+(def- sp-check ((label str) (ok bool)) -> bool !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) t)
+    (error (cat "[FAIL] " label))))
+
+;; Print SKIP when an optional host interop tool (gcc/g++/clang/ld.lld/llvm-objdump/qemu-aarch64) is absent (Sol M2).
+(def- sp-skip ((label str) (why str)) -> bool !io
+  (progn (print (cat "[SKIP] " label " (" why ")")) nil))
+
+;; Resolve a repo-relative build binary, honoring an optional env override.
+(def- sp-bin ((env str) (rel str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env)))
+    (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+
+;; True when `ALIEN_TEST_STRICT_PATH=1` disables hardcoded fallback paths (for missing-tool skip verification).
+(def- sp-strict-path-p () -> bool !exec (equal (sh/getenv-or "ALIEN_TEST_STRICT_PATH" "") "1"))
+
+;; Locate an optional host tool on PATH (with optional fallback path when not in strict-PATH mode).
+(def- sp-find-opt ((name str) (fb (? str))) -> (? str) (!fs-ro !exec)
+  (let ((w (sh/which name)))
+    (cond
+      ((and (stringp w) (sh/exec-p w)) w)
+      ((and (not (sp-strict-path-p)) (stringp fb) (sh/exec-p fb)) fb)
+      (t nil))))
+
+;; Locate qemu-aarch64 without hardcoding any username.
+(def- sp-find-qemu () -> (? str) (!fs-ro !exec)
+  (let* ((w (sh/which "qemu-aarch64"))
+         (home (sh/getenv-or "HOME" ""))
+         (hb (if (fx> (len home) 0) (sh/path-join home "bin/qemu-aarch64") "")))
+    (cond
+      ((and (stringp w) (sh/exec-p w)) w)
+      ((sp-strict-path-p) nil)
+      ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((and (fx> (len hb) 0) (sh/exec-p hb)) hb)
+      (t nil))))
+
+;; Locate a clang binary capable of freestanding `--target=aarch64-none-elf` / `arm64-apple-macos13`.
+(def- sp-find-a64-clang () -> (? str) (!fs-ro !exec)
+  (sp-find-opt "clang" "/usr/bin/clang"))
+
+;; Locate llvm-objdump for Apple ARM64 Mach-O64 disassembly ABI checks.
+(def- sp-find-llvm-objdump () -> (? str) (!fs-ro !exec)
+  (sp-find-opt "llvm-objdump" "/opt/llvm/bin/llvm-objdump"))
+
+;; Run command expecting rc == 0, returning combined stdout+stderr.
+(def- sp-ok ((label str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0)
+      (progn (sp-check label t) (cat (at r 1) (at r 2)))
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+;; Run command expecting non-zero rc and required substring `need` in output.
+(def- sp-fail ((label str) (need str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+    (cond
+      ((fx= rc 0) (error (cat "[FAIL] " label ": expected non-zero rc, got 0\n" out)))
+      ((and (fx> (len need) 0) (not (s/contains out need)))
+       (error (cat "[FAIL] " label ": expected '" need "' in output, got:\n" out)))
+      (t (sp-check label t)))))
+
+;; Little-endian binary readers for ELF64/Mach-O64 structural & word audits.
+(def- rd-u16 ((b str) (p i64)) -> i64 (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
+(def- rd-u32 ((b str) (p i64)) -> i64 (fxor (rd-u16 b p) (fxshl (rd-u16 b (fx+ p 2)) 16)))
+(def- rd-u64 ((b str) (p i64)) -> i64 (+ (rd-u32 b p) (* (rd-u32 b (fx+ p 4)) 4294967296)))
+(def- rd-cstr-end ((b str) (p i64) (lim i64)) -> i64
+  (cond ((fx>= p lim) lim) ((fx= (byte b p) 0) p) (t (rd-cstr-end b (fx+ p 1) lim))))
+(def- rd-cstr ((b str) (p i64) (lim i64)) -> str
+  (if (or (fx< p 0) (fx>= p lim)) "" (sub b p (rd-cstr-end b p lim))))
+
+;; True when raw 32-bit AArch64 instruction word `w` reads or writes forbidden GPR `r` (18 or 28).
+(def- a64-word-uses-reg-p ((w i64) (r i64)) -> bool
+  (let* ((rd (fxand w 31)) (rn (fxand (fxshr w 5) 31)) (rm (fxand (fxshr w 16) 31)) (ra (fxand (fxshr w 10) 31))
+         (op4 (fxand (fxshr w 25) 15)) (op0 (fxand (fxshr w 24) 255)))
+    (cond
+      ((fx= w 3573751839) nil)
+      ((fx= w 3596551104) nil)
+      ((fx= (fxand w 4292870175) 3558866944) nil)
+      ((or (fx= (fxand w 4227858432) 335544320) (fx= (fxand w 4227858432) 2483027968)) nil)
+      ((fx= (fxand w 4278190096) 1409286144) nil)
+      ((fx= (fxand w 4294963231) 3573755935) nil)
+      ((or (fx= (fxand w 2113929216) 872415232) (fx= (fxand w 2113929216) 905969664)) (fx= rd r))
+      ((fx= (fxand w 528482304) 310378496) (fx= rd r))
+      ((fx= (fxand w 520093696) 268435456) (fx= rd r))
+      ((or (fx= (fxand op4 14) 8) (fx= (fxand w 2130706432) 285212672)) (or (fx= rd r) (fx= rn r)))
+      ((fx= (fxand op4 7) 5)
+       (if (fx= (fxand w 2130706432) 452984832)
+         (or (fx= rd r) (fx= rn r) (fx= rm r) (fx= ra r))
+         (or (fx= rd r) (fx= rn r) (fx= rm r))))
+      ((fx= (fxand w 989855744) 687865856) (or (fx= rd r) (fx= rn r) (fx= ra r)))
+      ((fx= (fxand op4 5) 4)
+       (if (fx= (fxand w 991952896) 941621248) (or (fx= rd r) (fx= rn r) (fx= rm r)) (or (fx= rd r) (fx= rn r))))
+      ((or (fx= op0 214) (fx= op0 213)) (or (fx= rd r) (fx= rn r)))
+      (t (or (fx= rd r) (fx= rn r))))))
+
+;; Count instructions referencing GPR `r` across AArch64 code slice `[pos..end)`.
+(def- a64-scan-reg ((code str) (pos i64) (end i64) (r i64) (hits i64)) -> i64
+  (if (fx> (fx+ pos 4) end) hits
+    (a64-scan-reg code (fx+ pos 4) end r (if (a64-word-uses-reg-p (rd-u32 code pos) r) (fx+ hits 1) hits))))
+
+;; Locate ELF64 section header index by name `wnm`.
+(def- elf-find-sec ((b str) (shoff i64) (shnum i64) (sto i64) (ste i64) (wnm str) (i i64)) -> i64
+  (if (fx>= i shnum) -1
+    (let* ((h (fx+ shoff (fx* i 64))) (nm (rd-cstr b (fx+ sto (rd-u32 b h)) ste)))
+      (if (equal nm wnm) i (elf-find-sec b shoff shnum sto ste wnm (fx+ i 1))))))
+
+;; Audit an AArch64 ELF64 `.o` for 0 x18 and 0 x28 machine words.
+(def- audit-elf64-a64-regs ((label str) (path str)) -> bool (!io !fs-ro)
+  (let* ((b (read-file path))
+         (shoff (rd-u64 b 40)) (shnum (rd-u16 b 60)) (shstr (rd-u16 b 62))
+         (shh (fx+ shoff (fx* shstr 64))) (sho (rd-u64 b (fx+ shh 24))) (she (fx+ sho (rd-u64 b (fx+ shh 32))))
+         (ti (elf-find-sec b shoff shnum sho she ".text" 0))
+         (th (fx+ shoff (fx* ti 64))) (toff (rd-u64 b (fx+ th 24))) (tsz (rd-u64 b (fx+ th 32)))
+         (code (sub b toff (fx+ toff tsz))))
+    (sp-check (cat label " AArch64 ELF64 word audit: 0 x18, 0 x28 (" (str tsz) " B)")
+      (and (fx> tsz 0) (fx= (a64-scan-reg code 0 tsz 18 0) 0) (fx= (a64-scan-reg code 0 tsz 28 0) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; Suite A Source: Struct-Pointer Dereferencing (Gated under --allow-extern-c for --verify-ir)
+;; ---------------------------------------------------------------------------
+
+(def- src-struct-ptr-pure () -> str
+  (cat
+    "(struct-layout Meta (code i32) (flags u32))\n"
+    "(struct-layout Inner (tag u32) (delta i32) (count u64) (scale f32) (wt f64))\n"
+    "(struct-layout Node\n"
+    "  (val      i64)\n"
+    "  (meta     Meta)\n"
+    "  (inner    (ptr Inner mut))\n"
+    "  (ro_inner (ptr Inner))\n"
+    "  (bytes    (ptr u8 mut))\n"
+    "  (nums     (ptr i32 mut))\n"
+    "  (f32s     (ptr f32 mut))\n"
+    "  (f64s     (ptr f64 mut))\n"
+    "  (u32lock  (ptr u32 mut))\n"
+    "  (next     (ptr Node mut))\n"
+    "  (udata    c-ptr))\n"
+    "\n"
+    ";; Chained nested struct-pointer deref (u8/i32/u64/f32/f64 + embedded Meta + aligned c-ptr cast + scalar local-buf)\n"
+    "(def node_update_all ((n (ptr Node mut)) (idx i64) (new_delta i64) (new_f32 i64) (new_f64 i64)) -> i64\n"
+    "  (let* ((inn (ptr Inner mut) (field-get Node inner n))\n"
+    "         (mp (ptr Meta mut) (ptr-field Node meta n))\n"
+    "         (mcode i64 (field-get Meta code mp))\n"
+    "         (old_d i64 (field-get Inner delta inn))\n"
+    "         (old_c i64 (field-get Inner count inn))\n"
+    "         (old_s i64 (field-get Inner scale inn))\n"
+    "         (old_w i64 (field-get Inner wt inn)))\n"
+    "    (field-put! Inner delta inn new_delta)\n"
+    "    (field-put! Inner count inn (+ old_c 10))\n"
+    "    (field-put! Inner scale inn new_f32)\n"
+    "    (field-put! Inner wt inn new_f64)\n"
+    "    (field-put! Meta code mp (+ mcode 1))\n"
+    "    (let ((b0 i64 (ptr-load-u8 (field-get Node bytes n) idx))\n"
+    "          (v32 i64 (ptr-load-i32 (field-get Node nums n) idx))\n"
+    "          (vf32 i64 (ptr-load-f32 (field-get Node f32s n) idx))\n"
+    "          (vf64 i64 (ptr-load-f64 (field-get Node f64s n) idx)))\n"
+    "      (ptr-put-u8! (field-get Node bytes n) idx (bit-and (+ b0 3) 0xff))\n"
+    "      (ptr-put-i32! (field-get Node nums n) idx (+ v32 -5))\n"
+    "      (ptr-put-f32! (field-get Node f32s n) idx new_f32)\n"
+    "      (ptr-put-f64! (field-get Node f64s n) idx new_f64)\n"
+    "      (let ((lk (ptr u32 mut) (field-get Node u32lock n)))\n"
+    "        (let ((prev_lk i64 (atomic-xadd-u32! lk 0 7)))\n"
+    "          (let ((ud (ptr Inner mut) (ptr-cast (field-get Node udata n) (ptr Inner mut))))\n"
+    "            (local-buf tmp (sizeof Meta))\n"
+    "            (field-put! Meta code tmp 0 (field-get Inner tag ud))\n"
+    "            (let ((ud_tag i64 (field-get Meta code tmp 0)))\n"
+    "              (return (+ (+ (+ (+ mcode old_d) (+ old_c b0)) (+ v32 prev_lk)) (+ ud_tag (+ (bit-xor old_s vf32) (bit-xor old_w vf64))))))))))))\n"
+    "\n"
+    "(def list_sum_nested ((head (ptr Node mut))) -> i64\n"
+    "  (let ((cur (ptr Node mut) head) (acc i64 0))\n"
+    "    (while (not (ptr-null? cur))\n"
+    "      (set! acc (+ acc (field-get Node val cur)))\n"
+    "      (let ((ri (ptr Inner) (field-get Node ro_inner cur)))\n"
+    "        (if (not (ptr-null? ri))\n"
+    "          (set! acc (+ acc (+ (field-get Inner delta ri) (field-get Inner count ri))))))\n"
+    "      (set! cur (field-get Node next cur)))\n"
+    "    (return acc)))\n"
+    "\n"
+    "(def list_find_node ((head (ptr Node mut)) (target i64)) -> (ptr Node mut)\n"
+    "  (let ((cur (ptr Node mut) head))\n"
+    "    (while (not (ptr-null? cur))\n"
+    "      (if (= (field-get Node val cur) target) (return cur))\n"
+    "      (set! cur (field-get Node next cur)))\n"
+    "    (return (null-ptr))))\n"
+    "\n"
+    "(def inner_arr_sum ((arr (ptr Inner)) (i i64) (j i64)) -> i64\n"
+    "  (let* ((a i64 (field-get Inner delta arr i))\n"
+    "         (p (ptr Inner) (ptr-add arr j))\n"
+    "         (b i64 (field-get Inner count p)))\n"
+    "    (return (+ a b))))\n"
+    "\n"
+    ";; Trap-test helpers for NULL, OOB/overflow, alignment (Sol M2), and Opus M5 stepnull/stepovf mutants\n"
+    "(def trap_null_node ((n (ptr Node))) -> i64 (return (field-get Node val n)))\n"
+    "(def trap_null_inner ((n (ptr Node))) -> i64 (return (field-get Inner delta (field-get Node inner n))))\n"
+    "(def trap_arr_idx ((arr (ptr Inner)) (idx i64)) -> i64 (return (field-get Inner count arr idx)))\n"
+    "(def trap_put_i32 ((inn (ptr Inner mut)) (v i64)) -> i64 (field-put! Inner delta inn v) (return 0))\n"
+    "(def trap_put_f32 ((inn (ptr Inner mut)) (v i64)) -> i64 (field-put! Inner scale inn v) (return 0))\n"
+    "(def trap_ptr_add_null ((p (ptr Inner))) -> (ptr Inner) (return (ptr-add p 1)))\n"
+    "(def trap_ptr_field_null ((n (ptr Node))) -> (ptr Meta) (return (ptr-field Node meta n)))\n"
+    "(def trap_ptr_add_ovf ((p (ptr Inner)) (idx i64)) -> (ptr Inner) (return (ptr-add p idx)))\n"
+    "(def trap_ptr_field_ovf ((n (ptr Node)) (idx i64)) -> (ptr Meta) (return (ptr-field Node meta n idx)))\n"
+    ";; Opus M4: high-half address-overflow carry traps (base=0xFFFFFFFFFFFFFF00 + small idx/imm -> unsigned wrap!)\n"
+    "(def trap_carry_add_imm ((p (ptr Inner))) -> (ptr Inner) (return (ptr-add p 8)))\n"
+    "(def trap_carry_field ((p (ptr Inner)) (idx i64)) -> (ptr u64) (return (ptr-field Inner count p idx)))\n"
+    "(def trap_cast_misalign ((p c-ptr)) -> (ptr Inner mut) (return (ptr-cast p (ptr Inner mut))))\n"))
+
+;; ---------------------------------------------------------------------------
+;; Suite B Source: extern-c Helpers, Callbacks, Tail Calls, Mixed call-leaf, Nested c-fn
+;; ---------------------------------------------------------------------------
+
+(def- src-extcall-mod () -> str
+  (cat
+    "(struct-layout Inner (tag u32) (delta i32) (count u64))\n"
+    "(struct-layout Ops\n"
+    "  (transform (c-fn ((x i64) (y i64)) -> i64))\n"
+    "  (notify    (c-fn ((inn (ptr Inner mut)) (d i32)) -> void))\n"
+    "  (negate    (c-fn ((v i32)) -> i32))\n"
+    "  (sum10_cb  (c-fn ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64)) -> i64)))\n"
+    "(struct-layout Engine\n"
+    "  (ops   (ptr Ops))\n"
+    "  (inner (ptr Inner mut))\n"
+    "  (next  (ptr Engine mut))\n"
+    "  (ctx   i64))\n"
+    "\n"
+    "(extern-c c_add_i32    \"host_add_i32\"    ((a i32) (b i32)) -> i32)\n"
+    "(extern-c c_u32_id     \"host_u32_id\"     ((v u32)) -> u32)\n"
+    "(extern-c c_sum10      \"host_sum10\"      ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64)) -> i64)\n"
+    "(extern-c c_log_slice  \"host_log_slice\"  ((buf (slice u8)) (tag i64)) -> void)\n"
+    "(extern-c c_pick_eng   \"host_pick_eng\"   ((e (ptr Engine mut)) (hop i64)) -> (ptr Engine mut))\n"
+    "(extern-c c_init_inner \"host_init_inner\" ((p (ptr Inner mut)) (seed i64)) -> void)\n"
+    "(extern-c c_get_cb     \"host_get_cb\"     ((kind i64)) -> (c-fn ((a i64) (b i64)) -> i64))\n"
+    "(extern-c c_read_u32p  \"host_read_u32p\"  ((p (ptr u32))) -> i64)\n"
+    "\n"
+    "(def run_engine ((e (ptr Engine mut)) (x i64) (y i64)) -> i64\n"
+    "  (let* ((d1 i64 (call-extern c_add_i32 -10 3))\n"
+    "         (s10 i64 (call-extern c_sum10 1 2 3 4 5 6 7 8 9 10))\n"
+    "         (e2 (ptr Engine mut) (call-extern c_pick_eng e 1))\n"
+    "         (ops (ptr Ops) (field-get Engine ops e2))\n"
+    "         (inn (ptr Inner mut) (field-get Engine inner e2))\n"
+    "         (tr i64 (call-fn-ptr (field-get Ops transform ops) x y))\n"
+    "         (ng i64 (call-fn-ptr (field-get Ops negate ops) 17))\n"
+    "         (cb10 i64 (call-fn-ptr (field-get Ops sum10_cb ops) 10 20 30 40 50 60 70 80 90 100)))\n"
+    "    (call-fn-ptr (field-get Ops notify ops) inn d1)\n"
+    "    (local-buf msg 8)\n"
+    "    (put! msg 0 65)\n"
+    "    (put! msg 1 66)\n"
+    "    (call-extern c_log_slice msg 99)\n"
+    "    (local-buf loc_inn (sizeof Inner))\n"
+    "    (call-extern c_init_inner loc_inn 400)\n"
+    "    (let ((lc i64 (field-get Inner count loc_inn 0))\n"
+    "          (ec i64 (field-get Inner count inn)))\n"
+    "      (return (+ (+ (+ d1 s10) (+ tr ng)) (+ cb10 (+ lc ec)))))))\n"
+    "\n"
+    "(def apply_param_cb ((cb (c-fn ((a i64) (b i64)) -> i64)) (a i64) (b i64)) -> i64\n"
+    "  (return (call-fn-ptr cb a b)))\n"
+    "\n"
+    ";; Neon H3 + Opus M1: tail-position call-extern returning i64, u64, (ptr ...), and (c-fn ...)\n"
+    "(def tail_ext_i64 ((a0 i64) (a1 i64)) -> i64\n"
+    "  (return (call-extern c_sum10 a0 a1 3 4 5 6 7 8 9 10)))\n"
+    "(def tail_ext_u64 ((a0 i64)) -> u64\n"
+    "  (return (call-extern c_sum10 a0 1 2 3 4 5 6 7 8 9)))\n"
+    "(def tail_ext_ptr ((e (ptr Engine mut))) -> (ptr Engine mut)\n"
+    "  (return (call-extern c_pick_eng e 1)))\n"
+    "(def tail_ext_cfn ((k i64)) -> (c-fn ((a i64) (b i64)) -> i64)\n"
+    "  (return (call-extern c_get_cb k)))\n"
+    "\n"
+    ";; Neon H4: leaf mixing local call-leaf with call-extern and call-fn-ptr under --verify-ir\n"
+    "(def- pick_ops_leaf ((e (ptr Engine mut))) -> (ptr Ops)\n"
+    "  (return (field-get Engine ops e)))\n"
+    "(def mixed_leaf_ext_cb ((e (ptr Engine mut)) (x i64) (y i64)) -> i64\n"
+    "  (let* ((ops (ptr Ops) (call-leaf pick_ops_leaf e))\n"
+    "         (ctx_v i64 (field-get Engine ctx e))\n"
+    "         (s1 i64 (call-extern c_add_i32 x y))\n"
+    "         (s2 i64 (call-fn-ptr (field-get Ops transform ops) s1 ctx_v)))\n"
+    "    (return (+ s2 ctx_v))))\n"
+    "\n"
+    ";; Sol M3 + Neon M1: nested c-fn returning c-fn in exported C11/C++20 header\n"
+    "(def nested_cfn_echo ((cb (c-fn ((x i64)) -> (c-fn ((y i64)) -> i64))) (x i64)) -> (c-fn ((y i64)) -> i64)\n"
+    "  (return (call-fn-ptr cb x)))\n"
+    "\n"
+    ";; Sol M2: implicit slice -> (ptr u32) runtime alignment guard\n"
+    "(def slice_as_u32p ((buf (slice u8))) -> i64\n"
+    "  (if (< (len buf) 4) (return -1))\n"
+    "  (return (call-extern c_read_u32p buf)))\n"
+    "\n"
+    ";; Opus M5: u32 return zero-extension & u32/i32/NULL-cb traps\n"
+    "(def ret_u32_hi () -> i64 (return (call-extern c_u32_id 1)))\n"
+    "(def trap_null_cb ((cb (c-fn ((a i64) (b i64)) -> i64))) -> i64 (return (call-fn-ptr cb 1 2)))\n"
+    "(def trap_ext_i32 ((v i64)) -> i64 (return (call-extern c_add_i32 v 1)))\n"
+    "(def trap_ext_u32 ((v i64)) -> i64 (return (call-extern c_u32_id v)))\n"
+    ";; Round-3 regression suite: Opus C1 (ip8 evil-cb witness), H1/H2 (t4/t6/sp1/ip1/ip2/ip3/l2), Sol H3 (stack cbs)\n"
+    "(struct-layout CbBox (f (c-fn ((x i64)) -> i64)))\n"
+    "(extern-c c_id_i64 \"host_id_i64\" ((x i64)) -> i64)\n"
+    "(extern-c c_sink7  \"host_sink7\"  ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (s (slice u8 mut))) -> i64)\n"
+    "(def r3_ip8 ((b (ptr CbBox)) (x i64)) -> i64\n"
+    "  (let* ((g (c-fn ((x i64)) -> i64) (field-get CbBox f b))\n"
+    "         (r1 i64 (call-fn-ptr g x)))\n"
+    "    (if (= r1 0) (return 0))\n"
+    "    (return (+ r1 (call-fn-ptr g (+ x 1))))))\n"
+    "(def r3_t4 ((cb (c-fn ((x i64)) -> i64)) (x i64)) -> i64\n"
+    "  (return (+ (call-fn-ptr cb x) (call-fn-ptr cb 7))))\n"
+    "(def r3_t6 ((b (ptr CbBox)) (x i64)) -> i64\n"
+    "  (let ((cb (c-fn ((x i64)) -> i64) (field-get CbBox f b)))\n"
+    "    (return (+ (call-fn-ptr cb x) (call-fn-ptr cb (+ x 1))))))\n"
+    "(def r3_sp1 ((cb (c-fn ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64)) -> i64)) (x i64)) -> i64\n"
+    "  (let* ((a i64 (* x 3)) (b i64 (+ a 5)))\n"
+    "    (return (call-fn-ptr cb a b x 1 2 3 4 5 6 7))))\n"
+    "(def- r3_leaf_ext ((x i64)) -> i64 (return (call-extern c_id_i64 x)))\n"
+    "(def- r3_leaf_cb ((cb (c-fn ((x i64)) -> i64)) (x i64)) -> i64 (return (call-fn-ptr cb x)))\n"
+    "(def- r3_leaf_sink7 ((s (slice u8 mut))) -> i64 (return (call-extern c_sink7 1 2 3 4 5 6 s)))\n"
+    "(def- r3_leaf_getcb ((b (ptr CbBox))) -> (c-fn ((x i64)) -> i64) (return (field-get CbBox f b)))\n"
+    "(def r3_ip3 ((x i64)) -> i64 (return (+ 1 (call-leaf r3_leaf_ext x))))\n"
+    "(def r3_ip1 ((cb (c-fn ((x i64)) -> i64)) (x i64)) -> i64 (return (call-leaf r3_leaf_cb cb x)))\n"
+    "(def r3_ip2 ((x i64)) -> i64 (local-buf tmp 16) (put! tmp 0 x) (return (call-leaf r3_leaf_sink7 tmp)))\n"
+    "(def r3_l2 ((cb (c-fn ((x i64)) -> i64)) (x i64)) -> i64\n"
+    "  (let ((acc i64 0) (i i64 0))\n"
+    "    (while (< i 3) (set! acc (+ acc (call-fn-ptr cb (+ x i)))) (set! i (+ i 1)))\n"
+    "    (return acc)))\n"
+    "(def r3_call_local_cb ((b (ptr CbBox)) (x i64)) -> i64\n"
+    "  (let ((cb (c-fn ((x i64)) -> i64) (call-leaf r3_leaf_getcb b)))\n"
+    "    (return (call-fn-ptr cb x))))\n"
+    "(def r3_stk_cb7 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (cb (c-fn ((x i64)) -> i64))) -> i64\n"
+    "  (return (call-fn-ptr cb (+ a0 a5))))\n"
+    "(def r3_stk_cb9 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (cb (c-fn ((x i64)) -> i64))) -> i64\n"
+    "  (return (call-fn-ptr cb (+ a0 a7))))\n"))
+
+;; ---------------------------------------------------------------------------
+;; Suite C Source: Apple ARM64 Mach-O64 4-Byte Packed i32/u32 Stack Args (>8 args)
+;; ---------------------------------------------------------------------------
+
+(def- src-apple-pack-mod () -> str
+  (cat
+    "(extern-c apple_mix11 \"host_apple_mix11\"\n"
+    "  ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)\n"
+    "   (a8 i32) (a9 u32) (a10 i64)) -> i64)\n"
+    "(def call_apple_dir ((x i64) (y i64) (z i64)) -> i64\n"
+    "  (return (call-extern apple_mix11 1 2 3 4 5 6 7 8 x y z)))\n"
+    "(def call_apple_ind ((cb (c-fn ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)\n"
+    "                                (a8 i32) (a9 u32) (a10 i64)) -> i64)) (x i64) (y i64) (z i64)) -> i64\n"
+    "  (return (call-fn-ptr cb 1 2 3 4 5 6 7 8 x y z)))\n"))
+
+;; ---------------------------------------------------------------------------
+;; C11 Host Drivers (Shared Pure Logic for x86-64 Hosted & AArch64 Freestanding)
+;; ---------------------------------------------------------------------------
+
+(def- src-c11-shared-body () -> str
+  (cat
+    "struct meta { int32_t code; uint32_t flags; };\n"
+    "struct inner { uint32_t tag; int32_t delta; uint64_t count; float scale; double wt; };\n"
+    "struct node {\n"
+    "  int64_t val; struct meta meta; struct inner *inner; const struct inner *ro_inner;\n"
+    "  uint8_t *bytes; int32_t *nums; float *f32s; double *f64s; uint32_t *u32lock;\n"
+    "  struct node *next; void *udata;\n"
+    "};\n"
+    "static int run_pure_checks(void) {\n"
+    "  if (sizeof(struct meta) != meta_SIZEOF || offsetof(struct meta, flags) != meta_OFF_flags) return 1;\n"
+    "  if (sizeof(struct inner) != inner_SIZEOF || offsetof(struct inner, wt) != inner_OFF_wt) return 2;\n"
+    "  if (sizeof(struct node) != node_SIZEOF || offsetof(struct node, udata) != node_OFF_udata) return 3;\n"
+    "  struct inner inn1 = { 100u, -20, 500ULL, 1.5f, 3.5 };\n"
+    "  struct inner inn2 = { 77u, -3, 40ULL, 0.0f, 0.0 };\n"
+    "  uint8_t bytes[4] = { 10, 20, 30, 40 };\n"
+    "  int32_t nums[4] = { 100, -50, 300, 400 };\n"
+    "  float f32s[4] = { 0.0f, 1.5f, 0.0f, 0.0f };\n"
+    "  double f64s[4] = { 0.0, 3.5, 0.0, 0.0 };\n"
+    "  uint32_t lk = 10u;\n"
+    "  struct node n2 = { 200, { 9, 1 }, &inn2, &inn2, bytes, nums, f32s, f64s, &lk, NULL, &inn2 };\n"
+    "  struct node n1 = { 100, { 5, 2 }, &inn1, &inn1, bytes, nums, f32s, f64s, &lk, &n2, &inn2 };\n"
+    "  int64_t r = node_update_all(&n1, 1, -77, (int64_t)0x40100000ULL, (int64_t)0xbff4000000000000ULL);\n"
+    "  if (r != 542) return 4;\n"
+    "  if (inn1.delta != -77 || inn1.count != 510ULL || n1.meta.code != 6) return 5;\n"
+    "  if (bytes[1] != 23 || nums[1] != -55 || lk != 17u) return 6;\n"
+    "  if (inn1.scale != 2.25f || f32s[1] != 2.25f) return 7;\n"
+    "  if (inn1.wt != -1.25 || f64s[1] != -1.25) return 8;\n"
+    "  if (list_sum_nested(&n1) != 770) return 9;\n"
+    "  if (list_find_node(&n1, 200) != &n2) return 10;\n"
+    "  if (list_find_node(&n1, 999) != NULL) return 11;\n"
+    "  struct inner arr[3] = { {1, -11, 100, 0.0f, 0.0}, {2, -22, 200, 0.0f, 0.0}, {3, -33, 300, 0.0f, 0.0} };\n"
+    "  if (inner_arr_sum(arr, 1, 2) != (-22 + 300)) return 12;\n"
+    "  if (trap_cast_misalign(NULL) != NULL) return 13;\n"
+    "  return 0;\n"
+    "}\n"))
+
+(def- src-c11-ext-shared () -> str
+  (cat
+    "struct inner { uint32_t tag; int32_t delta; uint64_t count; };\n"
+    "struct ops {\n"
+    "  int64_t (*transform)(int64_t, int64_t);\n"
+    "  void (*notify)(struct inner *, int32_t);\n"
+    "  int32_t (*negate)(int32_t);\n"
+    "  int64_t (*sum10_cb)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);\n"
+    "};\n"
+    "struct engine { const struct ops *ops; struct inner *inner; struct engine *next; int64_t ctx; };\n"
+    "static int64_t g_log_sum = 0;\n"
+    "static int64_t cb_transform(int64_t x, int64_t y) { return x * 3 + y; }\n"
+    "static int64_t cb_plus7(int64_t y) { return y + 7; }\n"
+    "static int64_t (*cb_make_inner(int64_t x))(int64_t) { return (x == 9) ? cb_plus7 : NULL; }\n"
+    "int32_t host_add_i32(int32_t a, int32_t b) { return a + b; }\n"
+    "uint32_t host_u32_id(uint32_t v) { return (v == 1u) ? 0xFFFFFFFFu : v; }\n"
+    "int64_t host_sum10(int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4,\n"
+    "                   int64_t a5, int64_t a6, int64_t a7, int64_t a8, int64_t a9) {\n"
+    "  return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9;\n"
+    "}\n"
+    "void host_log_slice(const uint8_t *buf, int64_t len, int64_t tag) {\n"
+    "  if (buf && len >= 2) g_log_sum = (int64_t)buf[0] + (int64_t)buf[1] + len + tag;\n"
+    "}\n"
+    "struct engine *host_pick_eng(struct engine *e, int64_t hop) {\n"
+    "  while (e && hop > 0) { e = e->next; hop--; }\n"
+    "  return e;\n"
+    "}\n"
+    "void host_init_inner(struct inner *p, int64_t seed) {\n"
+    "  p->tag = 1u; p->delta = -2; p->count = (uint64_t)(seed + 23);\n"
+    "}\n"
+    "int64_t (*host_get_cb(int64_t kind))(int64_t, int64_t) {\n"
+    "  return (kind == 1) ? cb_transform : NULL;\n"
+    "}\n"
+    "int64_t host_read_u32p(const uint32_t *p) { return (int64_t)(*p); }\n"
+    "static void cb_notify(struct inner *inn, int32_t d) { inn->count += (uint64_t)(100 + d); }\n"
+    "static int32_t cb_negate(int32_t v) { return -v; }\n"
+    "static int64_t cb_sum10(int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4,\n"
+    "                        int64_t a5, int64_t a6, int64_t a7, int64_t a8, int64_t a9) {\n"
+    "  return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9;\n"
+    "}\n"
+    "struct cbbox { int64_t (*f)(int64_t); };\n"
+    "static volatile int g_evil_hit = 0;\n"
+    "static int64_t cb_evil_sentinel(int64_t x) { g_evil_hit = 1; return -999999 - x; }\n"
+    "static int64_t cb_ret_evil_addr(int64_t x) { return (x == 10) ? (int64_t)(uintptr_t)&cb_evil_sentinel : (x + 100); }\n"
+    "static int64_t cb_mul2_p1(int64_t x) { return x * 2 + 1; }\n"
+    "int64_t host_id_i64(int64_t x) { return x + 40; }\n"
+    "int64_t host_sink7(int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, uint8_t *p, int64_t n) {\n"
+    "  return a0 + a1 + a2 + a3 + a4 + a5 + (int64_t)p[0] + n;\n"
+    "}\n"
+    "static int run_ext_checks(void) {\n"
+    "  struct ops ops = { cb_transform, cb_notify, cb_negate, cb_sum10 };\n"
+    "  struct inner inn2 = { 5u, 0, 1000ULL };\n"
+    "  struct engine e2 = { &ops, &inn2, NULL, 11 };\n"
+    "  struct engine e1 = { NULL, NULL, &e2, 2 };\n"
+    "  g_log_sum = 0;\n"
+    "  int64_t r = run_engine(&e1, 4, 5);\n"
+    "  if (r != 2114) return 21;\n"
+    "  if (g_log_sum != (65 + 66 + 8 + 99)) return 22;\n"
+    "  if (apply_param_cb(cb_transform, 10, 7) != 37) return 23;\n"
+    "  if (tail_ext_i64(100, 200) != 352) return 24;\n"
+    "  if (tail_ext_u64(50) != 95ULL) return 25;\n"
+    "  if (tail_ext_ptr(&e1) != &e2) return 26;\n"
+    "  int64_t (*rcb)(int64_t, int64_t) = tail_ext_cfn(1);\n"
+    "  if (rcb != cb_transform || rcb(5, 2) != 17) return 27;\n"
+    "  /* mixed_leaf_ext_cb: s1=4+5=9, s2=9*3+11=38, res=38+11=49 */\n"
+    "  if (mixed_leaf_ext_cb(&e2, 4, 5) != 49) return 28;\n"
+    "  /* nested_cfn_echo: Sol M3 + Neon M1 real typed C11/C++20 caller */\n"
+    "  int64_t (*f7)(int64_t) = nested_cfn_echo(cb_make_inner, 9);\n"
+    "  if (f7 != cb_plus7 || f7(35) != 42) return 29;\n"
+    "  /* Opus M5: u32 return MUST zero-extend 0xFFFFFFFF -> 4294967295LL (never -1LL) */\n"
+    "  if (ret_u32_hi() != 4294967295LL) return 30;\n"
+    "  /* Sol M2: aligned slice -> (ptr u32) works */\n"
+    "  uint32_t al_val = 0x12345678u;\n"
+    "  if (slice_as_u32p((const uint8_t *)&al_val, 4) != 0x12345678LL) return 31;\n"
+    "  /* Opus C1 (ip8): callback returning &cb_evil_sentinel MUST NOT hijack 2nd call-fn-ptr! */\n"
+    "  struct cbbox b_evil = { cb_ret_evil_addr };\n"
+    "  g_evil_hit = 0;\n"
+    "  int64_t ip8_r = r3_ip8(&b_evil, 10);\n"
+    "  int64_t ip8_exp = (int64_t)(uintptr_t)&cb_evil_sentinel + 111LL;\n"
+    "  if (g_evil_hit != 0 || ip8_r != ip8_exp) return 32;\n"
+    "  /* Opus H1/H2 + Neon H3 + Sol H3 live checks */\n"
+    "  struct cbbox b_m2 = { cb_mul2_p1 };\n"
+    "  if (r3_t4(cb_mul2_p1, 5) != 26) return 33;\n"
+    "  if (r3_t6(&b_m2, 5) != 24) return 34;\n"
+    "  if (r3_sp1(cb_sum10, 4) != 61) return 35;\n"
+    "  if (r3_ip3(5) != 46) return 36;\n"
+    "  if (r3_ip1(cb_mul2_p1, 6) != 13) return 37;\n"
+    "  if (r3_ip2(100) != 137) return 38;\n"
+    "  if (r3_l2(cb_mul2_p1, 3) != 27) return 39;\n"
+    "  if (r3_call_local_cb(&b_m2, 8) != 17) return 40;\n"
+    "  if (r3_stk_cb7(1, 2, 3, 4, 5, 6, cb_mul2_p1) != 15) return 41;\n"
+    "  if (r3_stk_cb9(1, 2, 3, 4, 5, 6, 7, 8, cb_mul2_p1) != 19) return 42;\n"
+    "  return 0;\n"
+    "}\n"))
+
+(def- src-x64-pure-driver () -> str
+  (cat
+    "#define _POSIX_C_SOURCE 200809L\n"
+    "#include <signal.h>\n#include <stdint.h>\n#include <stddef.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
+    "#include \"sp_pure.h\"\n"
+    (src-c11-shared-body)
+    "static int expect_trap(void (*fn)(void)) {\n"
+    "  pid_t pid = fork(); if (pid == 0) { fn(); _exit(0); }\n"
+    "  int st = 0; if (waitpid(pid, &st, 0) < 0) return 0;\n"
+    "  return WIFSIGNALED(st) && WTERMSIG(st) == SIGILL;\n"
+    "}\n"
+    "static void t_null_n(void) { (void)trap_null_node(NULL); }\n"
+    "static void t_null_i(void) { struct node n = {0}; (void)trap_null_inner(&n); }\n"
+    "static void t_neg_i(void) { struct inner a[2] = {{0}}; (void)trap_arr_idx(a, -1); }\n"
+    "static void t_ovf_i(void) { struct inner a[2] = {{0}}; (void)trap_arr_idx(a, INT64_MAX / 2); }\n"
+    "static void t_i32_hi(void) { struct inner a = {0}; (void)trap_put_i32(&a, 2147483648LL); }\n"
+    "static void t_i32_lo(void) { struct inner a = {0}; (void)trap_put_i32(&a, -2147483649LL); }\n"
+    "static void t_f32_neg(void) { struct inner a = {0}; (void)trap_put_f32(&a, -1); }\n"
+    "static void t_f32_hi(void) { struct inner a = {0}; (void)trap_put_f32(&a, 0x100000000LL); }\n"
+    "static void t_pa_null(void) { (void)trap_ptr_add_null(NULL); }\n"
+    "static void t_pf_null(void) { (void)trap_ptr_field_null(NULL); }\n"
+    "static void t_pa_ovf(void) { struct inner a = {0}; (void)trap_ptr_add_ovf(&a, INT64_MAX / 8); }\n"
+    "static void t_pf_ovf(void) { struct node n = {0}; (void)trap_ptr_field_ovf(&n, INT64_MAX / 8); }\n"
+    "static void t_carry_v(void) { (void)trap_ptr_add_ovf((const struct inner *)(uintptr_t)0xFFFFFFFFFFFFFF00ULL, 8); }\n"
+    "static void t_carry_i(void) { (void)trap_carry_add_imm((const struct inner *)(uintptr_t)0xFFFFFFFFFFFFFF00ULL); }\n"
+    "static void t_carry_f(void) { (void)trap_carry_field((const struct inner *)(uintptr_t)0xFFFFFFFFFFFFFF00ULL, 8); }\n"
+    "static void t_misalign(void) { uint8_t b[64] = {0}; (void)trap_cast_misalign((void *)(b + 1)); }\n"
+    "int main(void) {\n"
+    "  int rc = run_pure_checks(); if (rc != 0) return rc;\n"
+    "  if (!expect_trap(t_null_n)) return 30;\n"
+    "  if (!expect_trap(t_null_i)) return 31;\n"
+    "  if (!expect_trap(t_neg_i)) return 32;\n"
+    "  if (!expect_trap(t_ovf_i)) return 33;\n"
+    "  if (!expect_trap(t_i32_hi)) return 34;\n"
+    "  if (!expect_trap(t_i32_lo)) return 35;\n"
+    "  if (!expect_trap(t_f32_neg)) return 36;\n"
+    "  if (!expect_trap(t_f32_hi)) return 37;\n"
+    "  if (!expect_trap(t_pa_null)) return 38;\n"
+    "  if (!expect_trap(t_pf_null)) return 39;\n"
+    "  if (!expect_trap(t_pa_ovf)) return 40;\n"
+    "  if (!expect_trap(t_pf_ovf)) return 41;\n"
+    "  if (!expect_trap(t_misalign)) return 42;\n"
+    "  if (!expect_trap(t_carry_v)) return 43;\n"
+    "  if (!expect_trap(t_carry_i)) return 44;\n"
+    "  if (!expect_trap(t_carry_f)) return 45;\n"
+    "  return 0;\n"
+    "}\n"))
+
+(def- src-x64-ext-driver () -> str
+  (cat
+    "#define _POSIX_C_SOURCE 200809L\n"
+    "#include <signal.h>\n#include <stdint.h>\n#include <stddef.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
+    "#include \"sp_ext.h\"\n"
+    (src-c11-ext-shared)
+    "static int expect_trap(void (*fn)(void)) {\n"
+    "  pid_t pid = fork(); if (pid == 0) { fn(); _exit(0); }\n"
+    "  int st = 0; if (waitpid(pid, &st, 0) < 0) return 0;\n"
+    "  return WIFSIGNALED(st) && WTERMSIG(st) == SIGILL;\n"
+    "}\n"
+    "static void t_null_cb(void) { (void)trap_null_cb(NULL); }\n"
+    "static void t_ext_i32(void) { (void)trap_ext_i32(2147483648LL); }\n"
+    "static void t_ext_u32_hi(void) { (void)trap_ext_u32(4294967296LL); }\n"
+    "static void t_ext_u32_neg(void) { (void)trap_ext_u32(-1LL); }\n"
+    "static void t_slice_misal(void) { uint8_t b[16] = {0}; (void)slice_as_u32p(b + 1, 8); }\n"
+    "int main(void) {\n"
+    "  int rc = run_ext_checks(); if (rc != 0) return rc;\n"
+    "  if (!expect_trap(t_null_cb)) return 40;\n"
+    "  if (!expect_trap(t_ext_i32)) return 41;\n"
+    "  if (!expect_trap(t_ext_u32_hi)) return 42;\n"
+    "  if (!expect_trap(t_ext_u32_neg)) return 43;\n"
+    "  if (!expect_trap(t_slice_misal)) return 44;\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; C++20 live caller exercising nested `c-fn` returning `c-fn` header prototype (Sol M3 + Neon M1).
+(def- src-cpp20-nested-driver () -> str
+  (cat
+    "#include <cstdint>\n#include <cstddef>\n#include \"sp_ext.h\"\n"
+    "static int64_t cpp_plus9(int64_t y) { return y + 9; }\n"
+    "static int64_t (*cpp_factory(int64_t x))(int64_t) { return (x == 3) ? cpp_plus9 : nullptr; }\n"
+    "extern \"C\" {\n"
+    "  int32_t host_add_i32(int32_t a, int32_t b) { return a + b; }\n"
+    "  uint32_t host_u32_id(uint32_t v) { return v; }\n"
+    "  int64_t host_sum10(int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4,\n"
+    "                     int64_t a5, int64_t a6, int64_t a7, int64_t a8, int64_t a9) {\n"
+    "    return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9;\n"
+    "  }\n"
+    "  void host_log_slice(const uint8_t *, int64_t, int64_t) {}\n"
+    "  struct engine *host_pick_eng(struct engine *e, int64_t) { return e; }\n"
+    "  void host_init_inner(struct inner *, int64_t) {}\n"
+    "  int64_t (*host_get_cb(int64_t))(int64_t, int64_t) { return nullptr; }\n"
+    "  int64_t host_read_u32p(const uint32_t *p) { return static_cast<int64_t>(*p); }\n"
+    "  int64_t host_id_i64(int64_t x) { return x; }\n"
+    "  int64_t host_sink7(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t) { return 0; }\n"
+    "}\n"
+    "int main() {\n"
+    "  int64_t (*fn)(int64_t) = nested_cfn_echo(cpp_factory, 3);\n"
+    "  return (fn == cpp_plus9 && fn(33) == 42) ? 0 : 1;\n"
+    "}\n"))
+
+;; Freestanding Linux AArch64 `_start` wrapper (reads trap selector from `TRAP_CASE` macro).
+(def- src-a64-exit-helper () -> str
+  (cat
+    "void *memcpy(void *d, const void *s, size_t n) {\n"
+    "  uint8_t *dp = (uint8_t *)d; const uint8_t *sp = (const uint8_t *)s;\n"
+    "  for (size_t i = 0; i < n; i++) dp[i] = sp[i];\n  return d;\n}\n"
+    "void *memset(void *d, int v, size_t n) {\n"
+    "  uint8_t *dp = (uint8_t *)d; for (size_t i = 0; i < n; i++) dp[i] = (uint8_t)v;\n  return d;\n}\n"
+    "static void a64_exit(int code) {\n"
+    "  register long x0 __asm__(\"x0\") = code;\n"
+    "  register long x8 __asm__(\"x8\") = 94;\n"
+    "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8) : \"memory\");\n"
+    "  __builtin_unreachable();\n"
+    "}\n"))
+
+(def- src-a64-pure-driver () -> str
+  (cat
+    "#include <stdint.h>\n#include <stddef.h>\n#include \"sp_pure.h\"\n"
+    (src-c11-shared-body)
+    (src-a64-exit-helper)
+    "void _start(void) {\n  (void)run_pure_checks;\n"
+    "#if TRAP_CASE == 0\n  a64_exit(run_pure_checks());\n"
+    "#elif TRAP_CASE == 1\n  (void)trap_null_node(NULL); a64_exit(0);\n"
+    "#elif TRAP_CASE == 2\n  struct node n = {0}; (void)trap_null_inner(&n); a64_exit(0);\n"
+    "#elif TRAP_CASE == 3\n  struct inner a[2] = {{0}}; (void)trap_arr_idx(a, -1); a64_exit(0);\n"
+    "#elif TRAP_CASE == 4\n  struct inner a = {0}; (void)trap_put_i32(&a, 2147483648LL); a64_exit(0);\n"
+    "#elif TRAP_CASE == 5\n  (void)trap_ptr_add_null(NULL); a64_exit(0);\n"
+    "#elif TRAP_CASE == 6\n  struct inner a = {0}; (void)trap_ptr_add_ovf(&a, INT64_MAX / 8); a64_exit(0);\n"
+    "#elif TRAP_CASE == 7\n  uint8_t b[64] = {0}; (void)trap_cast_misalign((void *)(b + 1)); a64_exit(0);\n"
+    "#elif TRAP_CASE == 8\n  (void)trap_ptr_add_ovf((const struct inner *)(uintptr_t)0xFFFFFFFFFFFFFF00ULL, 8); a64_exit(0);\n"
+    "#elif TRAP_CASE == 9\n  (void)trap_carry_add_imm((const struct inner *)(uintptr_t)0xFFFFFFFFFFFFFF00ULL); a64_exit(0);\n"
+    "#elif TRAP_CASE == 10\n  (void)trap_carry_field((const struct inner *)(uintptr_t)0xFFFFFFFFFFFFFF00ULL, 8); a64_exit(0);\n"
+    "#endif\n}\n"))
+
+(def- src-a64-ext-driver () -> str
+  (cat
+    "#include <stdint.h>\n#include <stddef.h>\n#include \"sp_ext.h\"\n"
+    (src-c11-ext-shared)
+    (src-a64-exit-helper)
+    "void _start(void) {\n  (void)run_ext_checks;\n"
+    "#if TRAP_CASE == 0\n  a64_exit(run_ext_checks());\n"
+    "#elif TRAP_CASE == 1\n  (void)trap_null_cb(NULL); a64_exit(0);\n"
+    "#elif TRAP_CASE == 2\n  (void)trap_ext_i32(2147483648LL); a64_exit(0);\n"
+    "#elif TRAP_CASE == 3\n  (void)trap_ext_u32(4294967296LL); a64_exit(0);\n"
+    "#elif TRAP_CASE == 4\n  uint8_t b[16] = {0}; (void)slice_as_u32p(b + 1, 8); a64_exit(0);\n"
+    "#endif\n}\n"))
+
+;; Run one optimization level (`-O1`, `-O2`, `-Os`) on x86-64-none (struct-ptr + extern-c/callback + strict-unpriv negatives!).
+(def- run-x64-opt ((alien str) (irv str) (gcc (? str)) (gxx (? str)) (d str) (f-pure str) (f-ext str) (opt str)) -> i64 (!io !fs !exec)
+  (let* ((tag (sub opt 1 (len opt)))
+         (op (cat d "/pure_x64_" tag ".o")) (hp (cat d "/sp_pure.h")) (mp (cat d "/pure_x64_" tag ".mir"))
+         (oe (cat d "/ext_x64_" tag ".o")) (he (cat d "/sp_ext.h")) (me (cat d "/ext_x64_" tag ".mir"))
+         (cp (cat d "/drv_x64_pure.c")) (ce (cat d "/drv_x64_ext.c")) (cpp (cat d "/drv_x64_cpp20.cc"))
+         (ep (cat d "/exe_x64_pure_" tag)) (ee (cat d "/exe_x64_ext_" tag)) (ecpp (cat d "/exe_x64_cpp20")))
+    ;; Sol H1 gate: plain --verify-ir WITHOUT --allow-extern-c MUST reject raw struct-ptr module!
+    (sp-fail (cat "x86-64-none " opt " plain --verify-ir REJECTS raw struct-ptr without --allow-extern-c") "--allow-extern-c"
+      (list alien "--target" "x86-64-none" opt "--caps" "none" "--file" f-pure
+            "--out-obj" (cat d "/pure_rej.o") "--verify-ir" "--ir-verify-bin" irv))
+    (sp-ok (cat "x86-64-none " opt " struct-ptr compile + --verify-ir (--allow-extern-c)")
+      (list alien "--target" "x86-64-none" opt "--caps" "none" "--allow-extern-c" "--file" f-pure
+            "--out-obj" op "--emit-header" hp "--emit-mir" mp "--verify-ir" "--ir-verify-bin" irv))
+    ;; Sol H1 MIR gate: plain --strict-unpriv MUST reject struct-ptr MIR directly!
+    (sp-fail (cat "x86-64-none " opt " plain --strict-unpriv REJECTS memory-loaded struct-ptr MIR") "memory-loaded pointer"
+      (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" mp))
+    (sp-ok (cat "x86-64-none " opt " extern-c/callback/tail/mixed compile + --verify-ir (--allow-extern-c)")
+      (list alien "--target" "x86-64-none" opt "--caps" "none" "--allow-extern-c" "--file" f-ext
+            "--out-obj" oe "--emit-header" he "--emit-mir" me "--verify-ir" "--ir-verify-bin" irv))
+    (sp-fail (cat "x86-64-none " opt " plain --strict-unpriv REJECTS extern-c/callback MIR") "cross-unit"
+      (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" me))
+    (let* ((sk1 (if (equal opt "-O2")
+                  (if (stringp gxx)
+                    (progn
+                      (sp-ok "x86-64 pure --emit-header C++20 syntax check"
+                        (list gxx "-Wall" "-Wextra" "-Werror" "-std=c++20" "-fsyntax-only" hp))
+                      (write-file cpp (src-cpp20-nested-driver))
+                      (sp-ok "x86-64 nested c-fn returning c-fn C++20 live link (-std=c++20 -Wall -Wextra -Werror)"
+                        (list gxx "-Wall" "-Wextra" "-Werror" "-std=c++20" "-I" d cpp oe "-o" ecpp))
+                      (sp-ok "x86-64 nested c-fn returning c-fn C++20 live exec" (list ecpp))
+                      0)
+                    (progn (sp-skip "x86-64 C++20 header & nested c-fn live checks" "missing g++") 1))
+                  0))
+           (sk2 (if (stringp gcc)
+                  (progn
+                    (write-file cp (src-x64-pure-driver))
+                    (write-file ce (src-x64-ext-driver))
+                    (sp-ok (cat "x86-64 " opt " C11 link struct-ptr host (-Wall -Wextra -Werror -std=c11 -pedantic)")
+                      (list gcc "-Wall" "-Wextra" "-Werror" "-std=c11" "-pedantic" opt "-I" d cp op "-o" ep))
+                    (sp-ok (cat "x86-64 " opt " live C11 exec struct-ptr + 16 traps (incl. Opus M4/M5 & alignment)") (list ep))
+                    (sp-ok (cat "x86-64 " opt " C11 link extern-c/tail/mixed/nested/r3 host (-std=c11 -pedantic -Werror)")
+                      (list gcc "-Wall" "-Wextra" "-Werror" "-std=c11" "-pedantic" opt "-I" d ce oe "-o" ee))
+                    (sp-ok (cat "x86-64 " opt " live C11 exec extern-c + r3 ip8/stack-cb + 5 traps") (list ee))
+                    0)
+                  (progn (sp-skip (cat "x86-64 " opt " live C11 link & exec") "missing gcc") 1))))
+      (fx+ sk1 sk2))))
+
+;; Compile, link with ld.lld, and run one AArch64 freestanding C11 trap case asserting SIGTRAP (-5 / 133).
+(def- run-a64-trap ((label str) (clang str) (lld str) (qemu str) (d str) (c-src str) (obj str) (tcase i64)) -> bool (!io !fs !exec)
+  (let* ((co (cat d "/a64_t" (str tcase) ".o")) (elf (cat d "/a64_t" (str tcase) ".elf")))
+    (sp-ok (cat label " clang compile")
+      (list clang "--target=aarch64-none-elf" "-ffreestanding" "-nostdlib" "-Wall" "-Wextra" "-Werror" "-std=c11"
+            "-O2" (cat "-DTRAP_CASE=" (str tcase)) "-I" d "-c" c-src "-o" co))
+    (sp-ok (cat label " ld.lld link") (list lld "-static" "-e" "_start" co obj "-o" elf))
+    (let* ((r (sys-exec (list "/bin/sh" "-c" "ulimit -c 0; \"$1\" \"$2\"" "_" qemu elf) "")) (rc (at r 0)))
+      (sp-check (cat label " SIGTRAP (rc=" (str rc) ")") (or (fx= rc -5) (fx= rc 133))))))
+
+;; Run one optimization level (`-O1`, `-O2`, `-Os`) on aarch64-none (gracefully skips only host link/QEMU if tools absent).
+(def- run-a64-opt ((alien str) (irv str) (clang (? str)) (lld (? str)) (qemu (? str)) (d str) (f-pure str) (f-ext str) (opt str)) -> i64 (!io !fs !exec)
+  (let* ((tag (sub opt 1 (len opt)))
+         (op (cat d "/pure_a64_" tag ".o")) (hp (cat d "/sp_pure.h")) (mp (cat d "/pure_a64_" tag ".mir"))
+         (oe (cat d "/ext_a64_" tag ".o")) (he (cat d "/sp_ext.h")) (me (cat d "/ext_a64_" tag ".mir"))
+         (cp (cat d "/drv_a64_pure.c")) (ce (cat d "/drv_a64_ext.c"))
+         (cop (cat d "/drv_a64_pure_" tag ".o")) (coe (cat d "/drv_a64_ext_" tag ".o"))
+         (ep (cat d "/exe_a64_pure_" tag ".elf")) (ee (cat d "/exe_a64_ext_" tag ".elf")))
+    (sp-ok (cat "aarch64-none " opt " struct-ptr compile + --verify-ir (--allow-extern-c)")
+      (list alien "--target" "aarch64-none" opt "--caps" "none" "--allow-extern-c" "--file" f-pure
+            "--out-obj" op "--emit-header" hp "--emit-mir" mp "--verify-ir" "--ir-verify-bin" irv))
+    (sp-fail (cat "aarch64-none " opt " plain --strict-unpriv REJECTS memory-loaded struct-ptr MIR") "memory-loaded pointer"
+      (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" mp))
+    (sp-ok (cat "aarch64-none " opt " extern-c/callback/tail/mixed compile + --verify-ir (--allow-extern-c)")
+      (list alien "--target" "aarch64-none" opt "--caps" "none" "--allow-extern-c" "--file" f-ext
+            "--out-obj" oe "--emit-header" he "--emit-mir" me "--verify-ir" "--ir-verify-bin" irv))
+    (audit-elf64-a64-regs (cat "aarch64-none " opt " pure") op)
+    (audit-elf64-a64-regs (cat "aarch64-none " opt " extcall") oe)
+    (sp-fail (cat "aarch64-none " opt " plain --strict-unpriv REJECTS extern-c/callback MIR") "cross-unit"
+      (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" me))
+    (if (and (stringp clang) (stringp lld) (stringp qemu))
+      (progn
+        (write-file cp (src-a64-pure-driver))
+        (write-file ce (src-a64-ext-driver))
+        (sp-ok (cat "aarch64-none " opt " C11 host pure compile (-std=c11 -Werror)")
+          (list clang "--target=aarch64-none-elf" "-ffreestanding" "-nostdlib" "-Wall" "-Wextra" "-Werror" "-std=c11"
+                opt "-DTRAP_CASE=0" "-I" d "-c" cp "-o" cop))
+        (sp-ok (cat "aarch64-none " opt " ld.lld link pure") (list lld "-static" "-e" "_start" cop op "-o" ep))
+        (sp-ok (cat "aarch64-none " opt " live qemu-aarch64 exec struct-ptr") (list qemu ep))
+        (sp-ok (cat "aarch64-none " opt " C11 host extcall compile (-std=c11 -Werror)")
+          (list clang "--target=aarch64-none-elf" "-ffreestanding" "-nostdlib" "-Wall" "-Wextra" "-Werror" "-std=c11"
+                opt "-DTRAP_CASE=0" "-I" d "-c" ce "-o" coe))
+        (sp-ok (cat "aarch64-none " opt " ld.lld link extcall") (list lld "-static" "-e" "_start" coe oe "-o" ee))
+        (sp-ok (cat "aarch64-none " opt " live qemu-aarch64 exec extern-c + r3 ip8/stack-cb + u32ret") (list qemu ee))
+        (if (equal opt "-O2")
+          (progn
+            (run-a64-trap "aarch64 -O2 trap: NULL struct ptr" clang lld qemu d cp op 1)
+            (run-a64-trap "aarch64 -O2 trap: NULL nested inner ptr" clang lld qemu d cp op 2)
+            (run-a64-trap "aarch64 -O2 trap: negative struct-arr idx" clang lld qemu d cp op 3)
+            (run-a64-trap "aarch64 -O2 trap: out-of-range i32 store" clang lld qemu d cp op 4)
+            (run-a64-trap "aarch64 -O2 trap: ptr-add NULL (Opus M5)" clang lld qemu d cp op 5)
+            (run-a64-trap "aarch64 -O2 trap: ptr-add overflow (Opus M5)" clang lld qemu d cp op 6)
+            (run-a64-trap "aarch64 -O2 trap: misaligned ptr-cast (Sol M2)" clang lld qemu d cp op 7)
+            (run-a64-trap "aarch64 -O2 trap: ptr-add carry-var (Opus M4)" clang lld qemu d cp op 8)
+            (run-a64-trap "aarch64 -O2 trap: ptr-add carry-imm (Opus M4)" clang lld qemu d cp op 9)
+            (run-a64-trap "aarch64 -O2 trap: ptr-field carry (Opus M4)" clang lld qemu d cp op 10)
+            (run-a64-trap "aarch64 -O2 trap: NULL c-fn callback" clang lld qemu d ce oe 1)
+            (run-a64-trap "aarch64 -O2 trap: out-of-range i32 extern-c arg" clang lld qemu d ce oe 2)
+            (run-a64-trap "aarch64 -O2 trap: out-of-range u32 extern-c arg (Opus M5)" clang lld qemu d ce oe 3)
+            (run-a64-trap "aarch64 -O2 trap: misaligned slice->u32 ptr (Sol M2)" clang lld qemu d ce oe 4))
+          t)
+        0)
+      (progn (sp-skip (cat "aarch64-none " opt " live C11 link & qemu-aarch64 exec") "missing clang/ld.lld/qemu-aarch64") 1))))
+
+;; Verify Apple ARM64 Mach-O64 disassembly packs spilled `i32`/`u32` stack args at `[sp]` and `[sp, #4]` + `i64` at `[sp, #8]`.
+(def- check-apple-pack-disasm ((label str) (objdump str) (obj str)) -> bool (!io !exec)
+  (let* ((dis (sp-ok (cat label " llvm-objdump -d") (list objdump "-d" obj)))
+         (idx-ind (string-find dis "<_call_apple_ind>" 0))
+         (part-dir (if (fx> idx-ind 0) (sub dis 0 idx-ind) dis))
+         (part-ind (if (fx> idx-ind 0) (sub dis idx-ind (len dis)) ""))
+         (dir-ok (and (s/contains part-dir "stur\tw") (s/contains part-dir "[sp]")
+                      (s/contains part-dir "[sp, #0x4]") (s/contains part-dir "stur\tx")
+                      (s/contains part-dir "[sp, #0x8]") (not (s/contains part-dir "[sp, #0x10]"))))
+         (ind-ok (and (s/contains part-ind "stur\tw") (s/contains part-ind "[sp]")
+                      (s/contains part-ind "[sp, #0x4]") (s/contains part-ind "stur\tx")
+                      (s/contains part-ind "[sp, #0x8]") (not (s/contains part-ind "[sp, #0x10]")))))
+    (sp-check (cat label " direct call-extern packs i32/u32 to [sp], [sp,#4], i64 to [sp,#8]") dir-ok)
+    (sp-check (cat label " indirect c-fn packs i32/u32 to [sp], [sp,#4], i64 to [sp,#8]") ind-ok)))
+
+;; Run Apple ARM64 Mach-O64 structural, --verify-ir, and clang-matched 4-byte stack-arg packing checks (Sol/Neon/Opus H2).
+(def- run-apple-suite ((alien str) (irv str) (clang (? str)) (objdump (? str)) (d str) (f-pure str) (f-ext str)) -> i64 (!io !fs !exec)
+  (let* ((mp (cat d "/apple_pure.o")) (me (cat d "/apple_ext.o")) (md (cat d "/darwin_ext.o"))
+         (fpk (cat d "/apple_pack.aln")) (op1 (cat d "/ap_o1.o")) (op2 (cat d "/ap_o2.o"))
+         (ops (cat d "/ap_os.o")) (opd (cat d "/ap_dar.o")) (cc (cat d "/ap_callee.c")) (cco (cat d "/ap_callee.o")))
+    (sp-ok "aarch64-apple-none -O2 struct-ptr Mach-O64 + --verify-ir"
+      (list alien "--target" "aarch64-apple-none" "-O2" "--allow-extern-c" "--file" f-pure
+            "--out-obj" mp "--verify-ir" "--ir-verify-bin" irv))
+    (sp-ok "aarch64-apple-none -O1 extern-c/callback/r3 Mach-O64 + --verify-ir"
+      (list alien "--target" "aarch64-apple-none" "-O1" "--allow-extern-c" "--file" f-ext
+            "--out-obj" (cat d "/apple_ext_o1.o") "--verify-ir" "--ir-verify-bin" irv))
+    (sp-ok "aarch64-apple-none -O2 extern-c/callback/r3 Mach-O64 + --verify-ir"
+      (list alien "--target" "aarch64-apple-none" "-O2" "--allow-extern-c" "--file" f-ext
+            "--out-obj" me "--verify-ir" "--ir-verify-bin" irv))
+    (sp-ok "aarch64-apple-none -Os extern-c/callback/r3 Mach-O64 + --verify-ir"
+      (list alien "--target" "aarch64-apple-none" "-Os" "--allow-extern-c" "--file" f-ext
+            "--out-obj" (cat d "/apple_ext_os.o") "--verify-ir" "--ir-verify-bin" irv))
+    (sp-ok "--alien-s aarch64-apple-darwin -O1 extern-c/callback/r3 Mach-O64 + --verify-ir"
+      (list alien "--alien-s" "--target" "aarch64-apple-darwin" "-O1" "--allow-extern-c" "--file" f-ext
+            "--out-obj" (cat d "/darwin_ext_o1.o") "--verify-ir" "--ir-verify-bin" irv))
+    (sp-ok "--alien-s aarch64-apple-darwin -O2 extern-c/callback/r3 Mach-O64 + --verify-ir"
+      (list alien "--alien-s" "--target" "aarch64-apple-darwin" "-O2" "--allow-extern-c" "--file" f-ext
+            "--out-obj" (cat d "/darwin_ext_o2.o") "--verify-ir" "--ir-verify-bin" irv))
+    (sp-ok "--alien-s aarch64-apple-darwin -Os extern-c/callback/r3 Mach-O64 + --verify-ir"
+      (list alien "--alien-s" "--target" "aarch64-apple-darwin" "-Os" "--allow-extern-c" "--file" f-ext
+            "--out-obj" md "--verify-ir" "--ir-verify-bin" irv))
+    (let ((be (read-file me)))
+      (sp-check "aarch64-apple-none ext Mach-O64 contains _host_add_i32, _host_sum10, _host_pick_eng"
+        (and (fx= (rd-u32 be 0) 4277009103) (s/contains be "_host_add_i32")
+             (s/contains be "_host_sum10") (s/contains be "_host_pick_eng"))))
+    ;; Sol H2 + Neon H2 + Opus H2: verify 4-byte packed i32/u32 stack args at -O1, -O2, -Os, and darwin vs clang!
+    (write-file fpk (src-apple-pack-mod))
+    (sp-ok "aarch64-apple-none -O1 packed i32/u32 stack-args + --verify-ir"
+      (list alien "--target" "aarch64-apple-none" "-O1" "--allow-extern-c" "--file" fpk "--out-obj" op1 "--verify-ir" "--ir-verify-bin" irv))
+    (sp-ok "aarch64-apple-none -O2 packed i32/u32 stack-args + --verify-ir"
+      (list alien "--target" "aarch64-apple-none" "-O2" "--allow-extern-c" "--file" fpk "--out-obj" op2 "--verify-ir" "--ir-verify-bin" irv))
+    (sp-ok "aarch64-apple-none -Os packed i32/u32 stack-args + --verify-ir"
+      (list alien "--target" "aarch64-apple-none" "-Os" "--allow-extern-c" "--file" fpk "--out-obj" ops "--verify-ir" "--ir-verify-bin" irv))
+    (sp-ok "aarch64-apple-darwin -O2 packed i32/u32 stack-args + --verify-ir"
+      (list alien "--alien-s" "--target" "aarch64-apple-darwin" "-O2" "--allow-extern-c" "--file" fpk "--out-obj" opd "--verify-ir" "--ir-verify-bin" irv))
+    (let* ((sk1 (if (stringp objdump)
+                  (progn
+                    (check-apple-pack-disasm "Apple Mach-O64 -O1" objdump op1)
+                    (check-apple-pack-disasm "Apple Mach-O64 -O2" objdump op2)
+                    (check-apple-pack-disasm "Apple Mach-O64 -Os" objdump ops)
+                    (check-apple-pack-disasm "Apple Darwin -O2" objdump opd)
+                    0)
+                  (progn (sp-skip "Apple Mach-O64 packed-arg disassembly checks" "missing llvm-objdump") 1)))
+           (sk2 (if (and (stringp clang) (stringp objdump))
+                  (progn
+                    (write-file cc
+                      (cat "long long host_apple_mix11(long long a0, long long a1, long long a2, long long a3,\n"
+                           "  long long a4, long long a5, long long a6, long long a7, int a8, unsigned int a9, long long a10) {\n"
+                           "  return a0+a1+a2+a3+a4+a5+a6+a7 + (long long)a8*10 + (long long)a9*100 + a10*1000;\n}\n"))
+                    (sp-ok "clang --target=arm64-apple-macos13 callee compile"
+                      (list clang "--target=arm64-apple-macos13" "-ffreestanding" "-O2" "-c" cc "-o" cco))
+                    (let ((cdis (sp-ok "clang arm64-apple-macos13 callee llvm-objdump -d" (list objdump "-d" cco))))
+                      (sp-check "clang arm64-apple-macos13 callee reads [sp] 32-bit pair + [sp,#8] 64-bit"
+                        (and (or (s/contains cdis "ldp\tw") (s/contains cdis "ldpsw"))
+                             (s/contains cdis "[sp]") (s/contains cdis "[sp, #0x8]"))))
+                    0)
+                  (progn (sp-skip "clang arm64-apple-macos13 ABI cross-check" "missing clang/llvm-objdump") 1))))
+      (fx+ sk1 sk2))))
+
+;; Verify Round-3 plain --strict-unpriv parity (Sol H1 id_node, Neon H1 pure-slice dynamic offsets, Opus M3 read_node/launder).
+(def- run-plain-unpriv-parity ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
+  (let ((f-id (cat d "/r3_id_node.aln")) (f-rd (cat d "/r3_read_node.aln")) (f-sl (cat d "/r3_pure_slice.aln")))
+    (write-file f-id "(struct-layout Node (val i64))\n(def id_node ((n (ptr Node))) -> (ptr Node) (return n))\n")
+    (write-file f-rd "(struct-layout Node (val i64))\n(def read_node ((n (ptr Node))) -> i64 (return (field-get Node val n)))\n")
+    (write-file f-sl
+      (cat "(struct-layout Hdr (v u64))\n"
+           "(def parse_hdr ((pkt (slice u8))) -> i64\n"
+           "  (if (< (len pkt) 16) (return -1))\n"
+           "  (let ((off i64 (field-get Hdr v pkt 0)))\n"
+           "    (if (or (< off 0) (> off (- (len pkt) 8))) (return -2))\n"
+           "    (return (field-get Hdr v pkt off))))\n"))
+    ;; Sol H1: pointer-identity leaf passes plain --verify-ir on x86-64, AArch64, and Apple!
+    (sp-ok "Sol H1: x86-64-none plain --verify-ir ALLOWS pointer-identity id_node"
+      (list alien "--target" "x86-64-none" "-O2" "--file" f-id "--out-obj" (cat d "/id_x64.o") "--verify-ir" "--ir-verify-bin" irv))
+    (sp-ok "Sol H1: aarch64-none plain --verify-ir ALLOWS pointer-identity id_node"
+      (list alien "--target" "aarch64-none" "-O2" "--file" f-id "--out-obj" (cat d "/id_a64.o") "--verify-ir" "--ir-verify-bin" irv))
+    (sp-ok "Sol H1: aarch64-apple-none plain --verify-ir ALLOWS pointer-identity id_node"
+      (list alien "--target" "aarch64-apple-none" "-O2" "--file" f-id "--out-obj" (cat d "/id_ap.o") "--verify-ir" "--ir-verify-bin" irv))
+    ;; Opus M3: single-level struct-ptr deref REJECTED by plain --verify-ir (kills strictraw mutant)!
+    (sp-fail "Opus M3: x86-64-none plain --verify-ir REJECTS read_node without --allow-extern-c" "--allow-extern-c"
+      (list alien "--target" "x86-64-none" "-O2" "--file" f-rd "--out-obj" (cat d "/rd_x64.o") "--verify-ir" "--ir-verify-bin" irv))
+    (sp-fail "Opus M3: aarch64-none plain --verify-ir REJECTS read_node without --allow-extern-c" "--allow-extern-c"
+      (list alien "--target" "aarch64-none" "-O2" "--file" f-rd "--out-obj" (cat d "/rd_a64.o") "--verify-ir" "--ir-verify-bin" irv))
+    ;; Neon H1: pure-slice bounds-checked dynamic offset passes plain --verify-ir on x86-64 & AArch64!
+    (sp-ok "Neon H1: x86-64-none -O2 plain --verify-ir ALLOWS pure-slice dynamic offset parse_hdr"
+      (list alien "--target" "x86-64-none" "-O2" "--file" f-sl "--out-obj" (cat d "/sl_x64.o") "--verify-ir" "--ir-verify-bin" irv))
+    (sp-ok "Neon H1: aarch64-none -O2 plain --verify-ir ALLOWS pure-slice dynamic offset parse_hdr"
+      (list alien "--target" "aarch64-none" "-O2" "--file" f-sl "--out-obj" (cat d "/sl_a64.o") "--verify-ir" "--ir-verify-bin" irv))
+    t))
+
+;; Run fail-closed negative security & type-safety matrix.
+(def- run-neg-loop ((alien str) (d str) (cases (list (list str))) (i i64)) -> bool (!io !fs !exec)
+  (if (null cases) t
+    (let* ((c (car cases))
+           (lbl (str (nth 0 c))) (need (str (nth 1 c))) (flag (str (nth 2 c))) (src (str (nth 3 c)))
+           (sf (cat d "/neg_" (str i) ".aln")) (of (cat d "/neg_" (str i) ".o"))
+           (argv (if (fx> (len flag) 0)
+                   (list alien "--target" "x86-64-none" flag "--file" sf "--out-obj" of)
+                   (list alien "--target" "x86-64-none" "--file" sf "--out-obj" of))))
+      (write-file sf src)
+      (sp-fail lbl need argv)
+      (run-neg-loop alien d (cdr cases) (fx+ i 1)))))
+
+(def- run-neg-suite ((alien str) (d str)) -> bool (!io !fs !exec)
+  (let ((bin-f (cat d "/neg_bin.aln")))
+    (write-file bin-f "(extern-c h \"c_h\" () -> i64)\n(def f () -> i64 (return (call-extern h)))\n")
+    (sp-fail "neg: extern-c rejected with --out-bin" "--out-obj"
+      (list alien "--target" "x86-64-none" "--allow-extern-c" "--file" bin-f "--out-bin" (cat d "/neg.bin")))
+    (sp-fail "neg: extern-c rejected with --out-elf" "--out-obj"
+      (list alien "--target" "x86-64-none" "--allow-extern-c" "--file" bin-f "--out-elf" (cat d "/neg.elf")))
+    (run-neg-loop alien d
+      (list
+        (list "neg: extern-c rejected without --allow-extern-c" "--allow-extern-c" ""
+              "(extern-c h \"c_h\" () -> i64)\n(def f () -> i64 (return (call-extern h)))\n")
+        (list "neg: call-fn-ptr rejected without --allow-extern-c" "--allow-extern-c" ""
+              "(def f ((cb (c-fn () -> i64))) -> i64 (return (call-fn-ptr cb)))\n")
+        (list "neg: call-extern forbidden in (attrs isr)" "isr" "--allow-extern-c"
+              "(extern-c h \"c_h\" () -> i64)\n(def f () -> i64 (attrs isr) (return (call-extern h)))\n")
+        (list "neg: call-fn-ptr forbidden in (attrs isr)" "isr" "--allow-extern-c"
+              "(def f ((cb (c-fn () -> i64))) -> i64 (attrs isr) (return (call-fn-ptr cb)))\n")
+        (list "neg: reserved rt_ extern-c C symbol rejected" "reserved" "--allow-extern-c"
+              "(extern-c h \"rt_alloc\" () -> i64)\n(def f () -> i64 (return (call-extern h)))\n")
+        (list "neg: reserved _rt_ extern-c C symbol rejected (Neon L1)" "reserved" "--allow-extern-c"
+              "(extern-c h \"_rt_alloc\" () -> i64)\n(def f () -> i64 (return (call-extern h)))\n")
+        (list "neg: reserved xfn_ extern-c C symbol rejected" "reserved" "--allow-extern-c"
+              "(extern-c h \"xfn_evil\" () -> i64)\n(def f () -> i64 (return (call-extern h)))\n")
+        (list "neg: void extern-c rejected in expr position" "void" "--allow-extern-c"
+              "(extern-c h \"c_v\" () -> void)\n(def f () -> i64 (return (call-extern h)))\n")
+        (list "neg: void c-fn rejected in expr position" "void" "--allow-extern-c"
+              "(def f ((cb (c-fn () -> void))) -> i64 (return (call-fn-ptr cb)))\n")
+        ;; Opus H1: all 5 pointer/c-fn forging witnesses + slice field-put! + two-hop void struct-with-ptr casts!
+        (list "neg (Opus H1): ro_to_mut via local-buf field-get ptr rejected" "cannot read pointer" "--allow-extern-c"
+              "(struct-layout Node (x i64))\n(struct-layout BoxN (p (ptr Node mut)))\n(def ro_to_mut ((ro (ptr Node)) (v i64)) -> i64 (local-buf tmp 8) (put-u64! tmp 0 (ptr-addr ro)) (field-put! Node x (field-get BoxN p tmp 0) v) (return 0))\n")
+        (list "neg (Opus H1): forge_write via local-buf field-get ptr rejected" "cannot read pointer" "--allow-extern-c"
+              "(struct-layout BoxU (p (ptr u64 mut)))\n(def forge_write ((addr i64)) -> i64 (local-buf tmp 8) (put-u64! tmp 0 addr) (ptr-put-u64! (field-get BoxU p tmp 0) 0 42) (return 0))\n")
+        (list "neg (Opus H1): slice_forge via read-only slice field-get ptr rejected" "cannot read pointer" "--allow-extern-c"
+              "(struct-layout BoxU (p (ptr u64 mut)))\n(def slice_forge ((s (slice u8))) -> i64 (ptr-put-u64! (field-get BoxU p s 0) 0 99) (return 0))\n")
+        (list "neg (Opus H1): cast_forge typed-to-typed ptr-cast rejected" "requires one side to be c-ptr" "--allow-extern-c"
+              "(struct-layout Node (next (ptr Node mut)))\n(def cast_forge ((n (ptr Node mut))) -> i64 (let ((q (ptr u64 mut) (ptr-cast n (ptr u64 mut)))) (ptr-put-u64! q 0 123) (return 0)))\n")
+        (list "neg (Opus H1): call_forge via local-buf field-get c-fn rejected" "cannot read pointer" "--allow-extern-c"
+              "(struct-layout BoxF (cb (c-fn () -> i64)))\n(def call_forge ((addr i64)) -> i64 (local-buf tmp 8) (put-u64! tmp 0 addr) (return (call-fn-ptr (field-get BoxF cb tmp 0))))\n")
+        (list "neg (Opus H1): slice/local-buf field-put! ptr field rejected" "cannot write pointer" "--allow-extern-c"
+              "(struct-layout BoxU (p (ptr u64 mut)))\n(def f ((q (ptr u64 mut))) -> i64 (local-buf tmp 8) (field-put! BoxU p tmp 0 q) (return 0))\n")
+        (list "neg (Opus H1): ptr-cast void -> struct-with-ptr without --allow-extern-c rejected" "--allow-extern-c" ""
+              "(struct-layout BoxU (p (ptr u64 mut)))\n(def f ((vp c-ptr)) -> i64 (let ((b (ptr BoxU mut) (ptr-cast vp (ptr BoxU mut)))) (return (ptr-addr (field-get BoxU p b)))))\n")
+        (list "neg (Opus H1): ptr-cast struct-with-ptr mut -> c-ptr without --allow-extern-c rejected" "--allow-extern-c" ""
+              "(struct-layout BoxU (p (ptr u64 mut)))\n(def f ((b (ptr BoxU mut))) -> i64 (return (ptr-addr (ptr-cast b c-ptr))))\n")
+        (list "neg: ro -> mut ptr-cast escalation rejected" "cannot cast read-only" ""
+              "(struct-layout S (x i64))\n(def f ((p (ptr void))) -> i64 (let ((q (ptr S mut) (ptr-cast p (ptr S mut)))) (return (field-get S x q))))\n")
+        (list "neg: ro -> mut let ptr escalation rejected" "ptr ... mut" ""
+              "(struct-layout S (x i64))\n(def f ((p (ptr S))) -> i64 (let ((q (ptr S mut) p)) (return (field-get S x q))))\n")
+        (list "neg: field-put! on read-only struct ptr rejected" "mut" ""
+              "(struct-layout S (x i64))\n(def f ((p (ptr S))) -> i64 (field-put! S x p 1) (return 0))\n")
+        (list "neg: wrong struct type in field-get rejected" "expects (ptr a)" ""
+              "(struct-layout a (x i64))\n(struct-layout b (x i64))\n(def f ((p (ptr b))) -> i64 (return (field-get a x p)))\n")
+        (list "neg: unknown forward struct pointer target rejected" "unknown pointer target" ""
+              "(struct-layout A (p (ptr NoSuch)))\n(def f ((a (ptr A))) -> i64 (return 0))\n")
+        (list "neg: ptr-add on opaque c-ptr rejected" "opaque c-ptr" ""
+              "(def f ((p c-ptr)) -> i64 (return (ptr-addr (ptr-add p 1))))\n")
+        ;; Sol M2: ptr-field on :packed struct field with align > 1 rejected!
+        (list "neg (Sol M2): ptr-field into :packed u32 field rejected" "aligned typed pointer" "--allow-extern-c"
+              "(struct-layout :packed Pk (a u8) (b u32))\n(def f ((p (ptr Pk))) -> (ptr u32) (return (ptr-field Pk b p)))\n")
+        ;; Neon M2: local-buf in stack-spilled extern-c arg slot (word index >= 6) rejected!
+        (list "neg (Neon M2): local-buf in spilled extern-c ptr arg slot rejected" "stack-spilled" "--allow-extern-c"
+              "(struct-layout S (x i64))\n(extern-c h \"c_h\" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (p (ptr S mut))) -> i64)\n(def f () -> i64 (local-buf lb 8) (return (call-extern h 1 2 3 4 5 6 lb)))\n")
+        (list "neg (Neon M2): local-buf in spilled extern-c slice arg slot rejected" "stack-spilled" "--allow-extern-c"
+              "(extern-c h \"c_h\" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (s (slice u8 mut))) -> i64)\n(def f () -> i64 (local-buf lb 8) (return (call-extern h 1 2 3 4 5 6 lb)))\n")
+        ;; Opus L1/L2: same mutable slice or local-buf passed twice rejected (kills alias_sl mutant)!
+        (list "neg (Opus L1): same mutable slice passed twice to extern-c rejected" "same slice twice" "--allow-extern-c"
+              "(extern-c h \"c_h\" ((a (slice u8 mut)) (b (slice u8 mut))) -> void)\n(def f ((s (slice u8 mut))) -> i64 (call-extern h s s) (return 0))\n")
+        (list "neg (Opus L2): same local-buf passed as slice mut + ptr mut rejected" "same slice twice" "--allow-extern-c"
+              "(struct-layout S (x i64))\n(extern-c h \"c_h\" ((s (slice u8 mut)) (p (ptr S mut))) -> i64)\n(def f () -> i64 (local-buf lb 8) (return (call-extern h lb lb)))\n"))
+      0)))
+
+;; Entry point: execute all x86-64, AArch64 (qemu-aarch64), Apple Mach-O64, plain-unpriv parity, and negative suites.
+(def main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (sp-bin "ALIEN_BIN" "build/alien"))
+         (irv (sp-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
+         (gcc (sh/which "gcc"))
+         (gxx (sh/which "g++"))
+         (clang (sp-find-a64-clang))
+         (objdump (sp-find-llvm-objdump))
+         (lld (sh/which "ld.lld"))
+         (qemu (sp-find-qemu)))
+    (sh/with-temp-dir "alien_s_structptr_ext_"
+      (lambda ((d str)) -> i64
+        (let ((f-pure (cat d "/pure.aln")) (f-ext (cat d "/ext.aln")))
+          (write-file f-pure (src-struct-ptr-pure))
+          (write-file f-ext (src-extcall-mod))
+          (let* ((s1 (run-x64-opt alien irv gcc gxx d f-pure f-ext "-O1"))
+                 (s2 (run-x64-opt alien irv gcc gxx d f-pure f-ext "-O2"))
+                 (s3 (run-x64-opt alien irv gcc gxx d f-pure f-ext "-Os"))
+                 (s4 (run-a64-opt alien irv clang lld qemu d f-pure f-ext "-O1"))
+                 (s5 (run-a64-opt alien irv clang lld qemu d f-pure f-ext "-O2"))
+                 (s6 (run-a64-opt alien irv clang lld qemu d f-pure f-ext "-Os"))
+                 (s7 (run-apple-suite alien irv clang objdump d f-pure f-ext))
+                 (sk (fx+ (fx+ (fx+ s1 s2) (fx+ s3 s4)) (fx+ (fx+ s5 s6) s7))))
+            (run-plain-unpriv-parity alien irv d)
+            (run-neg-suite alien d)
+            (print (cat "[PASS] ALL P2 Typed Alien-S struct-ptr + extern-c/callback tests passed (" (str sk) " skips)!"))
+            0))))))
+
+(main)

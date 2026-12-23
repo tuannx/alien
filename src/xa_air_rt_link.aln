@@ -875,15 +875,19 @@
                   (equal hd "xa-s-ptr-atomic-load") (equal hd "xa-s-ptr-atomic-store")
                   (equal hd "xa-s-ptr-atomic-cas") (equal hd "xa-s-ptr-atomic-xadd")
                   (equal hd "xa-s-ptr-atomic-xbor") (equal hd "xa-s-ptr-atomic-xband")
-                  (equal hd "xa-s-ptr-load-w") (equal hd "xa-s-ptr-put-w"))
+                  (equal hd "xa-s-ptr-load-w") (equal hd "xa-s-ptr-put-w")
+                  (equal hd "xa-s-ptr-load-ex") (equal hd "xa-s-ptr-put-ex")
+                  (equal hd "xa-s-ptr-step") (equal hd "xa-s-call-ext"))
               (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (cdr (cdr form)) rem) target bclo-tbl
                 (cons "rt_prim_oob" acc)))
-             ((or (equal hd "xa-s-load-w") (equal hd "xa-s-put-w"))
+             ((or (equal hd "xa-s-load-w") (equal hd "xa-s-put-w")
+                  (equal hd "xa-s-load-signed-w") (equal hd "xa-s-put-signed-w"))
               (let ((mode (xa-air-rt-kw-str (nth 3 form)))
                     (w (nth 1 form))
                     (args-rem (cdr (cdr (cdr (cdr form))))))
                 (xa-air-rt-raw-scan-body (xa-obj-wasm-bs args-rem rem) target bclo-tbl
-                  (if (and (equal mode "none") (or (equal hd "xa-s-load-w") (= w 8)))
+                  (if (and (equal mode "none")
+                           (or (equal hd "xa-s-load-w") (equal hd "xa-s-load-signed-w") (= w 8)))
                     acc
                     (cons "rt_prim_oob" acc)))))
              ((or (equal hd "xa-s-call-leaf") (equal hd "xa-s-call-leaf-sync"))
@@ -1951,20 +1955,21 @@
     (t (error "Alien-S: struct-layout field type must be u8, u16, u32, u64, or i64"))))
 ;; Rounds non-negative byte offset up to the next multiple of power-of-two alignment `align`.
 (def xa-air-rt-s-align-up (off align) (let ((rem (mod off align))) (if (= rem 0) off (+ off (- align rem)))))
-;; Parses struct-layout fields into `(total-size max-align field-map)`, enforcing natural or packed alignment.
-(def- xa-air-rt-s-parse-fields (fs packed-p off maxa fmap)
+;; Parses struct-layout fields into `(total-size max-align field-map packed-p has-ptr-p)`.
+(def- xa-air-rt-s-parse-fields (fs packed-p off maxa fmap has-ptr stbl)
   (if (null fs)
     (let ((tot (if packed-p off (xa-air-rt-s-align-up off maxa))))
-      (if (> tot 65536) (error "Alien-S: struct-layout exceeds 65536-byte limit") (list tot maxa fmap)))
+      (if (> tot 65536) (error "Alien-S: struct-layout exceeds 65536-byte limit") (list tot maxa fmap packed-p has-ptr)))
     (let* ((f (car fs))
-           (ok (if (xa-air-rt-s-form-p f 2) t (error "Alien-S: expected (field type) in struct-layout")))
+           (_ok (if (xa-air-rt-s-form-p f 2) t (error "Alien-S: expected (field type) in struct-layout")))
            (fnm (xa-air-rt-s-name (car f)))
-           (dup (if (null (xa-sb-get fnm fmap)) t (error (cat "Alien-S: duplicate struct field " fnm))))
-           (w (xa-air-rt-s-field-width (nth 1 f)))
-           (fa (if packed-p 1 w))
+           (_dup (if (null (xa-sb-get fnm fmap)) t (error (cat "Alien-S: duplicate struct field " fnm))))
+           (fi (xa-air-rt-s-parse-field-ty (nth 1 f) stbl))
+           (fty (nth 0 fi)) (w (nth 1 fi)) (fa (if packed-p 1 (nth 2 fi)))
+           (fhp (xa-air-rt-s-fty-has-ptr-p fty stbl))
            (aoff (xa-air-rt-s-align-up off fa))
            (nmaxa (if (> fa maxa) fa maxa)))
-      (xa-air-rt-s-parse-fields (cdr fs) packed-p (+ aoff w) nmaxa (xa-sb-put fnm (list aoff w) fmap)))))
+      (xa-air-rt-s-parse-fields (cdr fs) packed-p (+ aoff w) nmaxa (xa-sb-put fnm (list aoff w fty) fmap) (or has-ptr fhp) stbl))))
 ;; Parses one `(struct-layout [:packed] Name (field ty) ...)` form and inserts it into `stbl`.
 (def xa-air-rt-s-parse-struct (form stbl)
   (let* ((rest (cdr form))
@@ -1974,7 +1979,7 @@
       (error "Alien-S: expected (struct-layout [:packed] Name (field ty) ...)")
       (let* ((snm (xa-air-rt-s-name (car after)))
              (dup (if (null (xa-sb-get snm stbl)) t (error (cat "Alien-S: duplicate struct-layout " snm))))
-             (desc (xa-air-rt-s-parse-fields (cdr after) packed-p 0 1 (map))))
+             (desc (xa-air-rt-s-parse-fields (cdr after) packed-p 0 1 (map) nil stbl)))
         (xa-sb-put snm desc stbl)))))
 ;; Returns true if `s` starts with prefix `pfx`.
 (def xa-air-rt-s-pfx-p (s pfx) (let ((n (len pfx))) (and (fx>= (len s) n) (equal (substring s 0 n) pfx))))
@@ -1987,9 +1992,10 @@
       (error (cat "Alien-S: reserved leaf name " nm))
       nm)))
 
-;; Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, volatile wipe, or atomic synchronization.
+;; Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, volatile wipe, FFI, or atomic synchronization.
 (def- xa-air-rt-s-io-op-p (op)
   (or (eq op 'fence-acq) (eq op 'fence-rel) (eq op 'fence-seq) (eq op 'secure-wipe!)
+      (eq op 'call-extern) (eq op 'call-fn-ptr)
       (eq op 'mmio-load-u8) (eq op 'mmio-load-u16)
       (eq op 'mmio-load-u32) (eq op 'mmio-load-u64) (eq op 'mmio-put-u8!) (eq op 'mmio-put-u16!)
       (eq op 'mmio-put-u32!) (eq op 'mmio-put-u64!) (eq op 'atomic-load-acq-u64) (eq op 'atomic-store-rel-u64!)
@@ -2077,3 +2083,892 @@
     (if (fx> (car vr) 6)
       (cons (list "abi" (list '(fs-stack) (cons 'params (cdr vr)) (list 'rets rty))) base)
       base)))
+
+;;; ============================================================================
+;;; Typed Alien-S P2: Struct Pointer Dereferencing, i32/f32/f64, extern-c & c-fn
+;;; ============================================================================
+
+;; ---- 1. Extended Typed Alien-S Type Predicates & Parsers ----
+
+;; True when `ty` is one of the primitive GPR-resident scalar memory element types (`u8`..`f64`).
+(def xa-air-rt-s-prim-elem-p (ty)
+  (xa-air-rt-in-list-p ty '(u8 u16 u32 i32 u64 i64 f32 f64)))
+
+;; Byte width of a primitive memory element type (`u8`=1, `u16`=2, `u32`/`i32`/`f32`=4, `u64`/`i64`/`f64`=8), or 0.
+(def xa-air-rt-s-prim-width (ty)
+  (cond
+    ((eq ty 'u8) 1)
+    ((eq ty 'u16) 2)
+    ((or (eq ty 'u32) (eq ty 'i32) (eq ty 'f32)) 4)
+    ((or (eq ty 'u64) (eq ty 'i64) (eq ty 'f64)) 8)
+    (t 0)))
+
+;; True when `ty` is a normalized `('c-fn param-kinds ret-kind)` type AST.
+(def xa-air-rt-s-cfn-ty-p (ty) (and (pairp ty) (eq (car ty) 'c-fn)))
+
+;; True when `ty` is a normalized `('ptr elem mut)` type AST.
+(def xa-air-rt-s-ptr-ast-p (ty) (and (pairp ty) (eq (car ty) 'ptr)))
+
+;; True when lexical binding `b` is a `c-fn` parameter or local (`('c-fn base param-kinds ret-kind ['local])`).
+(def xa-air-rt-s-cfn-b-p (b) (and (pairp b) (eq (car b) 'c-fn)))
+
+;; True when `ty` is a valid `(ptr <elem> [mut])` or `c-ptr` syntax (allowing prims, `void`, or struct symbol).
+;; Returns `(cons elem-sym mut-p)` or `nil`.
+(def xa-air-rt-s-ptr-ty-info-ex (ty)
+  (cond
+    ((eq ty 'c-ptr) (cons 'void t))
+    ((and (pairp ty) (xa-air-proper-list-p ty) (eq (car ty) 'ptr) (pairp (cdr ty)) (symbolp (nth 1 ty)))
+     (let* ((el (nth 1 ty))
+            (n (xa-list-len ty))
+            (el-ok (or (xa-air-rt-s-prim-elem-p el) (eq el 'void)
+                       (and (not (null el)) (not (eq el t)) (not (eq el 'mut)) (not (eq el 'slice))
+                            (not (eq el 'ptr)) (not (eq el 'c-fn)) (not (eq el 'c-ptr))))))
+       (cond
+         ((not el-ok) nil)
+         ((fx= n 2) (cons el nil))
+         ((and (fx= n 3) (eq (nth 2 ty) 'mut)) (cons el t))
+         (t nil))))
+    (t nil)))
+
+;; Validate C-ABI parameter list `((name ty) ...)` for `(extern-c ...)` or `(c-fn ...)` into `(cons kinds words)`.
+(def- xa-air-rt-s-parse-cabi-params (ps depth acc words)
+  (if (null ps)
+    (if (fx> words 16)
+      (error "Alien-S: extern-c/c-fn exceeds 16 flattened ABI parameter words")
+      (cons (reverse acc) words))
+    (let ((p (car ps)))
+      (if (not (xa-air-rt-s-form-p p 2))
+        (error "Alien-S: expected (name type) in extern-c/c-fn parameter list")
+        (let* ((_nm (xa-air-rt-s-name (car p)))
+               (ty (nth 1 p))
+               (pi (xa-air-rt-s-ptr-ty-info-ex ty)))
+          (cond
+            ((or (eq ty 'i64) (eq ty 'u64) (eq ty 'i32) (eq ty 'u32))
+             (xa-air-rt-s-parse-cabi-params (cdr ps) depth (cons ty acc) (fx+ words 1)))
+            ((equal ty '(slice u8))
+             (xa-air-rt-s-parse-cabi-params (cdr ps) depth (cons 'slice-ro acc) (fx+ words 2)))
+            ((equal ty '(slice u8 mut))
+             (xa-air-rt-s-parse-cabi-params (cdr ps) depth (cons 'slice-mut acc) (fx+ words 2)))
+            ((not (null pi))
+             (xa-air-rt-s-parse-cabi-params (cdr ps) depth (cons (list 'ptr (car pi) (cdr pi)) acc) (fx+ words 1)))
+            ((and (pairp ty) (eq (car ty) 'c-fn) (fx< depth 2))
+             (xa-air-rt-s-parse-cabi-params (cdr ps) depth
+               (cons (xa-air-rt-s-parse-cfn-ty ty (fx+ depth 1)) acc) (fx+ words 1)))
+            (t (error (cat "Alien-S: unsupported extern-c/c-fn parameter type: " (format-sexp ty))))))))))
+
+;; Parse C-ABI return type (`void`, `i64`, `u64`, `i32`, `u32`, `(ptr ...)`, `c-ptr`, `(c-fn ...)`) at `depth`.
+(def- xa-air-rt-s-parse-cabi-ret (ty depth)
+  (let ((pi (xa-air-rt-s-ptr-ty-info-ex ty)))
+    (cond
+      ((or (eq ty 'void) (eq ty 'i64) (eq ty 'u64) (eq ty 'i32) (eq ty 'u32)) ty)
+      ((not (null pi)) (list 'ptr (car pi) (cdr pi)))
+      ((and (pairp ty) (eq (car ty) 'c-fn) (fx< depth 2)) (xa-air-rt-s-parse-cfn-ty ty (fx+ depth 1)))
+      (t (error (cat "Alien-S: unsupported extern-c/c-fn return type: " (format-sexp ty)))))))
+
+;; Parse `(c-fn ((p0 ty0) ...) -> ret-ty)` into `('c-fn param-kinds ret-kind)` (depth-bounded, never cyclic).
+(def xa-air-rt-s-parse-cfn-ty (ty depth)
+  (if (not (and (xa-air-rt-s-form-p ty 4) (eq (car ty) 'c-fn)
+                (xa-air-proper-list-p (nth 1 ty)) (eq (nth 2 ty) '->)))
+    (error "Alien-S: expected (c-fn ((p0 ty0) ...) -> ret-ty)")
+    (let* ((pr (xa-air-rt-s-parse-cabi-params (nth 1 ty) depth nil 0))
+           (rk (xa-air-rt-s-parse-cabi-ret (nth 3 ty) depth)))
+      (list 'c-fn (car pr) rk))))
+
+;; Parse a Typed Alien-S value type (`i64`/`u64`, `(ptr ...)`, `c-ptr`, `(c-fn ...)`) for leaf return or `let` local.
+;; Returns normalized type (`'i64`, `('ptr elem mut)`, `('c-fn ...)`) or `nil` if not a value type.
+(def xa-air-rt-s-parse-val-ty (ty)
+  (let ((pi (xa-air-rt-s-ptr-ty-info-ex ty)))
+    (cond
+      ((xa-air-rt-s-int-ty-p ty) 'i64)
+      ((xa-air-rt-s-fp-type-p ty) ty)
+      ((not (null pi)) (list 'ptr (car pi) (cdr pi)))
+      ((and (pairp ty) (eq (car ty) 'c-fn)) (xa-air-rt-s-parse-cfn-ty ty 0))
+      (t nil))))
+
+;; Parse one `struct-layout` field type `ty` using already-defined `stbl`; returns `(list norm-fty size align)`.
+(def xa-air-rt-s-parse-field-ty (ty stbl)
+  (let ((pi (xa-air-rt-s-ptr-ty-info-ex ty)))
+    (cond
+      ((xa-air-rt-s-prim-elem-p ty)
+       (let ((w (xa-air-rt-s-prim-width ty))) (list ty w w)))
+      ((not (null pi))
+       (list (list 'ptr (car pi) (cdr pi)) 8 8))
+      ((and (pairp ty) (eq (car ty) 'c-fn))
+       (list (xa-air-rt-s-parse-cfn-ty ty 0) 8 8))
+      ((and (symbolp ty) (not (null ty)) (not (null (xa-sb-get (symbol-to-string ty) stbl))))
+       (let ((sd (cdr (xa-sb-get (symbol-to-string ty) stbl))))
+         (list (list 'struct ty) (nth 0 sd) (nth 1 sd))))
+      (t (error (cat "Alien-S: invalid struct-layout field type: " (format-sexp ty)))))))
+
+;; Validate that every `('ptr elem mut)` inside type AST `ty` names a primitive, `void`, or a struct in `stbl`.
+(def- xa-air-rt-s-check-ty-refs (ty stbl ctx)
+  (cond
+    ((xa-air-rt-s-ptr-ast-p ty)
+     (let ((el (nth 1 ty)))
+       (if (or (xa-air-rt-s-prim-elem-p el) (eq el 'void)
+               (and (symbolp el) (not (null (xa-sb-get (symbol-to-string el) stbl)))))
+         t
+         (error (cat "Alien-S: unknown pointer target struct " (symbol-to-string el) " in " ctx)))))
+    ((xa-air-rt-s-cfn-ty-p ty)
+     (progn (xa-air-rt-s-check-ty-list-refs (nth 1 ty) stbl ctx)
+            (xa-air-rt-s-check-ty-refs (nth 2 ty) stbl ctx)))
+    (t t)))
+
+;; Validate every type AST in `tys` against `stbl`.
+(def xa-air-rt-s-check-ty-list-refs (tys stbl ctx)
+  (if (null tys)
+    t
+    (progn (xa-air-rt-s-check-ty-refs (car tys) stbl ctx)
+           (xa-air-rt-s-check-ty-list-refs (cdr tys) stbl ctx))))
+
+;; True when normalized struct field type `fty` is or transitively contains a pointer or `c-fn` field.
+(def xa-air-rt-s-fty-has-ptr-p (fty stbl)
+  (cond
+    ((or (xa-air-rt-s-ptr-ast-p fty) (xa-air-rt-s-cfn-ty-p fty)) t)
+    ((and (pairp fty) (eq (car fty) 'struct) (symbolp (nth 1 fty)))
+     (let ((se (xa-sb-get (symbol-to-string (nth 1 fty)) stbl)))
+       (and (not (null se)) (fx>= (xa-list-len (cdr se)) 5) (nth 4 (cdr se)))))
+    (t nil)))
+
+;; True when pointer element symbol `el` names a struct in `stbl` that contains pointer or `c-fn` fields.
+(def- xa-air-rt-s-elem-has-ptr-p (el stbl)
+  (if (or (xa-air-rt-s-prim-elem-p el) (eq el 'void) (not (symbolp el)) (null stbl))
+    nil
+    (let ((se (xa-sb-get (symbol-to-string el) stbl)))
+      (and (not (null se)) (fx>= (xa-list-len (cdr se)) 5) (nth 4 (cdr se))))))
+
+;; Return natural byte alignment of pointer element `elem` (`void`/`u8` -> 1, `u16` -> 2, `u32`/`i32`/`f32` -> 4,
+;; `u64`/`i64`/`f64` -> 8, struct -> `max-align` which is 1 for `:packed` structs).
+(def- xa-air-rt-s-elem-align (elem env)
+  (let ((pw (xa-air-rt-s-prim-width elem)))
+    (cond
+      ((fx> pw 0) pw)
+      ((eq elem 'void) 1)
+      (t (nth 1 (xa-air-rt-s-lookup-struct elem env))))))
+
+;; True when string `s` is a valid C identifier `[A-Za-z_][A-Za-z0-9_]*` free of reserved runtime/internal prefixes.
+(def- xa-air-rt-s-c-ident-chars-p (s i n)
+  (if (fx>= i n)
+    t
+    (let ((c (char-code-at s i)))
+      (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+              (and (fx>= c 48) (fx<= c 57)) (fx= c 95))
+        (xa-air-rt-s-c-ident-chars-p s (fx+ i 1) n)
+        nil))))
+
+;; Validate a C linker symbol name for Typed Alien-S `(extern-c ...)`, rejecting reserved namespaces.
+(def xa-air-rt-s-check-ext-csym (s)
+  (cond
+    ((or (not (stringp s)) (fx= (len s) 0)
+         (let ((c0 (char-code-at s 0)))
+           (not (or (and (fx>= c0 65) (fx<= c0 90)) (and (fx>= c0 97) (fx<= c0 122)) (fx= c0 95))))
+         (not (xa-air-rt-s-c-ident-chars-p s 1 (len s))))
+     (error (cat "Alien-S: extern-c C symbol must be a valid C identifier: " (format-sexp s))))
+    ((or (xa-air-rt-s-pfx-p s "rt_") (xa-air-rt-s-pfx-p s "_rt_") (xa-air-rt-s-pfx-p s "__rt_")
+         (xa-air-rt-s-pfx-p s "xa_") (xa-air-rt-s-pfx-p s "_xa_") (xa-air-rt-s-pfx-p s "__xa_")
+         (xa-air-rt-s-pfx-p s "xfn_") (xa-air-rt-s-pfx-p s "_xfn_") (xa-air-rt-s-pfx-p s "xfn:")
+         (xa-air-rt-s-pfx-p s "m4b_") (xa-air-rt-s-pfx-p s "acr_")
+         (xa-air-rt-s-pfx-p s "alien_") (xa-air-rt-s-pfx-p s "_alien_") (xa-air-rt-s-pfx-p s "__alien_")
+         (xa-air-rt-s-pfx-p s "xclo_") (xa-air-rt-s-pfx-p s "xstr_") (xa-air-rt-s-pfx-p s "xsym_")
+         (xa-air-rt-s-pfx-p s "xbig_") (xa-air-rt-s-pfx-p s "xen_") (xa-air-rt-s-pfx-p s "xq_")
+         (xa-air-rt-s-pfx-p s "xjtbl_") (xa-air-rt-s-pfx-p s "xglb_") (xa-air-rt-s-pfx-p s "xbx_"))
+     (error (cat "Alien-S: extern-c C symbol uses reserved runtime/internal prefix: " s)))
+    (t s)))
+
+;; Parse top-level `(extern-c alien-name "c_sym" ((p0 ty0) ...) -> ret-ty)` into `(list anm csym kinds rty)`.
+(def xa-air-rt-s-parse-extern-c (form)
+  (if (not (and (xa-air-rt-s-form-p form 6) (eq (car form) 'extern-c)
+                (xa-air-proper-list-p (nth 3 form)) (eq (nth 4 form) '->)))
+    (error "Alien-S: expected (extern-c name \"c_sym\" ((p0 ty0) ...) -> ret-ty)")
+    (let* ((anm (xa-air-rt-s-mod-fn-name (nth 1 form)))
+           (csym (xa-air-rt-s-check-ext-csym (nth 2 form)))
+           (pr (xa-air-rt-s-parse-cabi-params (nth 3 form) 0 nil 0))
+           (rty (xa-air-rt-s-parse-cabi-ret (nth 5 form) 0)))
+      (list anm csym (car pr) rty))))
+
+;; True when value type `actual` is assignable to `want` (permits `mut -> ro` narrowing and `'null-ptr` -> ptr/c-fn).
+(def xa-air-rt-s-val-ty-compat-p (actual want)
+  (cond
+    ((equal actual want) t)
+    ((and (eq actual 'null-ptr) (or (xa-air-rt-s-ptr-ast-p want) (xa-air-rt-s-cfn-ty-p want))) t)
+    ((and (xa-air-rt-s-ptr-ast-p actual) (xa-air-rt-s-ptr-ast-p want)
+          (eq (nth 1 actual) (nth 1 want)) (nth 2 actual) (not (nth 2 want)))
+     t)
+    (t nil)))
+
+;; Check that expression `x` produces a value compatible with normalized `want` type, returning its routine-DSL AST.
+(def xa-air-rt-s-expr-val (x want env fs)
+  (let* ((typed (xa-air-rt-s-expr-type x env fs)) (actual (car typed)))
+    (cond
+      ((xa-air-rt-s-val-ty-compat-p actual want) (cdr typed))
+      ((and (xa-air-rt-s-ptr-ast-p want) (nth 2 want) (xa-air-rt-s-ptr-ast-p actual) (not (nth 2 actual)))
+       (error "Alien-S: requires a (ptr ... mut) value (cannot pass read-only pointer to mut)"))
+      (t (error (cat "Alien-S: type mismatch: expected " (format-sexp want) ", got " (format-sexp actual)))))))
+
+;; Return byte size of pointer element `elem` (primitive scalar or declared struct-layout), or fail closed on `void`.
+(def xa-air-rt-s-elem-size (elem env)
+  (let ((pw (xa-air-rt-s-prim-width elem)))
+    (cond
+      ((fx> pw 0) pw)
+      ((eq elem 'void) (error "Alien-S: cannot compute element size of opaque c-ptr/(ptr void); use ptr-cast"))
+      (t (nth 0 (xa-air-rt-s-lookup-struct elem env))))))
+
+;; ---- 2. Extended Pointer, Struct-Field, extern-c, and c-fn Expansion ----
+
+;; Expand `(null-ptr)` (polymorphic) or `(null-ptr ty)` (typed) into `(cons ty 0)`.
+(def xa-air-rt-s-expand-null-ptr (x env)
+  (cond
+    ((xa-air-rt-s-form-p x 1) (cons 'null-ptr 0))
+    ((xa-air-rt-s-form-p x 2)
+     (let ((vt (xa-air-rt-s-parse-val-ty (nth 1 x))))
+       (if (or (xa-air-rt-s-ptr-ast-p vt) (xa-air-rt-s-cfn-ty-p vt))
+         (let ((stbl (xa-sb-get-val "xa-s-structs" env)))
+           (if (not (null stbl)) (xa-air-rt-s-check-ty-refs vt stbl "null-ptr") t)
+           (cons vt 0))
+         (error "Alien-S: null-ptr expects a (ptr ...), c-ptr, or (c-fn ...) type"))))
+    (t (error "Alien-S: expected (null-ptr) or (null-ptr type)"))))
+
+;; Expand `(ptr-add p-expr idx-expr)` returning `(cons ptr-ty (list 'xa-s-ptr-step elem-sz 0 base-ast idx-ast))`.
+(def xa-air-rt-s-expand-ptr-add (x env fs)
+  (let* ((pt (xa-air-rt-s-expr-type (nth 1 x) env fs))
+         (pty (car pt))
+         (_pok (if (xa-air-rt-s-ptr-ast-p pty) t (error "Alien-S: ptr-add expects a (ptr ...) expression")))
+         (esz (xa-air-rt-s-elem-size (nth 1 pty) env))
+         (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
+    (cons pty (list 'xa-s-ptr-step (cons esz 0) (cdr pt) idx))))
+
+;; Expand `(ptr-field Struct field p-expr [idx-expr])` returning `(ptr <field-target> [mut])` pointing to `&p[idx].field`.
+;; Rejects forming naturally-aligned typed pointers (align > 1) into `:packed` or unaligned fields.
+(def xa-air-rt-s-expand-ptr-field (x env fs)
+  (let* ((n (xa-list-len x))
+         (snm (nth 1 x))
+         (sd (xa-air-rt-s-lookup-struct snm env))
+         (fld (xa-air-rt-s-lookup-field snm (nth 2 x) env))
+         (off (nth 0 fld))
+         (fty (if (fx>= (xa-list-len fld) 3) (nth 2 fld) (error "Alien-S: internal missing field type")))
+         (pt (xa-air-rt-s-expr-type (nth 3 x) env fs))
+         (pty (car pt))
+         (_pok (if (and (xa-air-rt-s-ptr-ast-p pty) (eq (nth 1 pty) snm)) t
+                 (error (cat "Alien-S: ptr-field expects (ptr " (symbol-to-string snm) "), got " (format-sexp pty)))))
+         (idx (if (fx= n 5) (xa-air-rt-s-expr (nth 4 x) 'i64 env fs) 0))
+         (tgt-el (cond
+                   ((and (pairp fty) (eq (car fty) 'struct)) (nth 1 fty))
+                   ((xa-air-rt-s-prim-elem-p fty) fty)
+                   (t (error "Alien-S: ptr-field requires a scalar or embedded struct field"))))
+         (packed-p (and (fx>= (xa-list-len sd) 4) (nth 3 sd)))
+         (al (xa-air-rt-s-elem-align tgt-el env))
+         (_alok (if (and (fx> al 1) (or packed-p (not (= (mod off al) 0)) (not (= (mod (nth 0 sd) al) 0))))
+                  (error "Alien-S: ptr-field cannot form aligned typed pointer to unaligned/:packed struct field; use field-get/field-put!")
+                  t))
+         (res-ty (list 'ptr tgt-el (nth 2 pty))))
+    (cons res-ty (list 'xa-s-ptr-step (cons (nth 0 sd) off) (cdr pt) idx))))
+
+;; Expand `(ptr-cast p-expr target-ty)` restricted strictly to `void`/`c-ptr` hops (never typed->typed or `ro->mut`),
+;; gating pointer-bearing struct casts behind `--allow-extern-c`, and enforcing target natural alignment from `void`.
+(def xa-air-rt-s-expand-ptr-cast (x env fs)
+  (let* ((pt (xa-air-rt-s-expr-type (nth 1 x) env fs))
+         (src-ty (car pt))
+         (dst-ty (xa-air-rt-s-parse-val-ty (nth 2 x)))
+         (stbl (xa-sb-get-val "xa-s-structs" env))
+         (allow-ext (xa-sb-get-val "xa-s-allow-ext" env)))
+    (cond
+      ((not (xa-air-rt-s-ptr-ast-p src-ty))
+       (error "Alien-S: ptr-cast source must be a (ptr ...) or c-ptr expression"))
+      ((not (xa-air-rt-s-ptr-ast-p dst-ty))
+       (error "Alien-S: ptr-cast target must be a (ptr ...) or c-ptr type"))
+      ((and (nth 2 dst-ty) (not (nth 2 src-ty)))
+       (error "Alien-S: ptr-cast cannot cast read-only pointer to mut"))
+      ((and (not (eq (nth 1 src-ty) 'void)) (not (eq (nth 1 dst-ty) 'void)))
+       (error "Alien-S: ptr-cast requires one side to be c-ptr or (ptr void [mut]) (never typed-to-typed)"))
+      (t
+       (if (not (null stbl)) (xa-air-rt-s-check-ty-refs dst-ty stbl "ptr-cast") t)
+       (let ((src-el (nth 1 src-ty)) (dst-el (nth 1 dst-ty)))
+         (cond
+           ((and (eq src-el 'void) (not (eq dst-el 'void)) (xa-air-rt-s-elem-has-ptr-p dst-el stbl) (not allow-ext))
+            (error "Alien-S: ptr-cast from c-ptr/(ptr void) to struct containing pointers requires --allow-extern-c"))
+           ((and (eq dst-el 'void) (nth 2 dst-ty) (not (eq src-el 'void)) (xa-air-rt-s-elem-has-ptr-p src-el stbl) (not allow-ext))
+            (error "Alien-S: mutable ptr-cast from struct containing pointers to c-ptr/(ptr void mut) requires --allow-extern-c"))
+           ((and (eq src-el 'void) (not (eq dst-el 'void)))
+            (let ((al (xa-air-rt-s-elem-align dst-el env)))
+              (cons dst-ty (if (fx> al 1) (list 'xa-s-ptr-align-chk al (cdr pt)) (cdr pt)))))
+           (t (cons dst-ty (cdr pt)))))))))
+
+;; Map a struct field type `fty` to `(list res-ty width signed-p)` for `field-get` / `field-put!`.
+(def- xa-air-rt-s-field-access-info (fty)
+  (cond
+    ((and (pairp fty) (eq (car fty) 'struct))
+     (error "Alien-S: cannot load/store embedded struct by value; use ptr-field"))
+    ((xa-air-rt-s-ptr-ast-p fty) (list fty 8 nil))
+    ((xa-air-rt-s-cfn-ty-p fty) (list fty 8 nil))
+    ((eq fty 'i32) (list 'i64 4 t))
+    ((xa-air-rt-s-prim-elem-p fty) (list 'i64 (xa-air-rt-s-prim-width fty) nil))
+    (t (error "Alien-S: unsupported field type in field-get/field-put!"))))
+
+;; True when `x` names a slice binding or `(bytes ...)` literal (distinguishing slice vs ptr `field-get`/`field-put!`).
+(def- xa-air-rt-s-is-slice-target-p (x env)
+  (cond
+    ((and (pairp x) (eq (car x) 'bytes)) t)
+    ((and (symbolp x) (not (null x)) (not (eq x t)))
+     (let ((e (xa-sb-get (symbol-to-string x) env)))
+       (and (not (null e)) (xa-air-rt-s-slice-b-p (cdr e)))))
+    (t nil)))
+
+;; Expand `(field-get Struct field target [idx-or-off])` for both `(slice u8 [mut])` and `(ptr Struct [mut])` targets.
+(def xa-air-rt-s-expand-field-get (x env fs)
+  (let* ((n (xa-list-len x))
+         (snm (nth 1 x))
+         (sd (xa-air-rt-s-lookup-struct snm env))
+         (fld (xa-air-rt-s-lookup-field snm (nth 2 x) env))
+         (off (nth 0 fld))
+         (fty (if (fx>= (xa-list-len fld) 3) (nth 2 fld) 'u64))
+         (ai (xa-air-rt-s-field-access-info fty))
+         (res-ty (nth 0 ai))
+         (w (nth 1 ai))
+         (sgn (nth 2 ai))
+         (tgt (nth 3 x)))
+    (cond
+      ((xa-air-rt-s-is-slice-target-p tgt env)
+       (cond
+         ((or (xa-air-rt-s-ptr-ast-p fty) (xa-air-rt-s-cfn-ty-p fty))
+          (error "Alien-S: slice/local-buf field-get cannot read pointer or c-fn field (forbids pointer forging from raw bytes)"))
+         ((not (fx= n 5))
+          (error "Alien-S: slice field-get expects (field-get Struct field slice off)"))
+         (t
+          (let* ((sl (xa-air-rt-s-slice tgt env))
+                 (idx (xa-air-rt-s-expr (nth 4 x) 'i64 env fs))
+                 (mode (xa-air-rt-s-check-mode (nth 4 x) sl (+ off w) env fs)))
+            (cons res-ty
+              (cond
+                (sgn (list 'xa-s-load-signed-w w off mode (car sl) (nth 1 sl) idx))
+                ((eq mode 'none) (xa-air-rt-s-emit-elided-load w off sl (nth 4 x) idx env fs))
+                (t (list 'xa-s-load-w w off mode (car sl) (nth 1 sl) idx))))))))
+      ((not (or (fx= n 4) (fx= n 5)))
+       (error "Alien-S: pointer field-get expects (field-get Struct field ptr [idx])"))
+      (t
+       (let* ((pt (xa-air-rt-s-expr-type tgt env fs))
+              (pty (car pt))
+              (_pok (if (and (xa-air-rt-s-ptr-ast-p pty) (eq (nth 1 pty) snm)) t
+                      (error (cat "Alien-S: field-get expects (ptr " (symbol-to-string snm) "), got " (format-sexp pty)))))
+              (idx (if (fx= n 5) (xa-air-rt-s-expr (nth 4 x) 'i64 env fs) 0)))
+         (cons res-ty (list 'xa-s-ptr-load-ex (list w sgn (nth 0 sd) off) (cdr pt) idx)))))))
+
+;; Expand `(field-put! Struct field target [idx-or-off] val)` for both `(slice u8 mut)` and `(ptr Struct mut)`.
+(def xa-air-rt-s-expand-field-put (x env fs brk)
+  (let* ((n (xa-list-len x))
+         (snm (nth 1 x))
+         (sd (xa-air-rt-s-lookup-struct snm env))
+         (fld (xa-air-rt-s-lookup-field snm (nth 2 x) env))
+         (off (nth 0 fld))
+         (fty (if (fx>= (xa-list-len fld) 3) (nth 2 fld) 'u64))
+         (ai (xa-air-rt-s-field-access-info fty))
+         (val-ty (nth 0 ai))
+         (w (nth 1 ai))
+         (sgn (nth 2 ai))
+         (tgt (nth 3 x)))
+    (cond
+      ((xa-air-rt-s-is-slice-target-p tgt env)
+       (cond
+         ((or (xa-air-rt-s-ptr-ast-p fty) (xa-air-rt-s-cfn-ty-p fty))
+          (error "Alien-S: slice/local-buf field-put! cannot write pointer or c-fn field (use a typed struct pointer)"))
+         ((not (fx= n 6))
+          (error "Alien-S: slice field-put! expects (field-put! Struct field slice off val)"))
+         (t
+          (let* ((sl (xa-air-rt-s-mut-slice tgt env))
+                 (idx (xa-air-rt-s-expr (nth 4 x) 'i64 env fs))
+                 (fs1 (xa-air-rt-s-after-read (nth 4 x) env fs fs))
+                 (val (xa-air-rt-s-expr-val (nth 5 x) val-ty env fs1))
+                 (fs2 (xa-air-rt-s-after-read (nth 5 x) env fs1 fs1))
+                 (mode (xa-air-rt-s-check-mode (nth 4 x) sl (+ off w) env fs1)))
+            (list (cond
+                    (sgn (list 'xa-s-put-signed-w w off mode (car sl) (nth 1 sl) idx val))
+                    ((eq mode 'none) (xa-air-rt-s-emit-elided-store w off sl (nth 4 x) idx (nth 5 x) val env fs1))
+                    (t (list 'xa-s-put-w w off mode (car sl) (nth 1 sl) idx val)))
+                  (xa-air-rt-s-after-access sl (nth 4 x) (+ off w) env fs2 fs2) nil brk)))))
+      ((not (or (fx= n 5) (fx= n 6)))
+       (error "Alien-S: pointer field-put! expects (field-put! Struct field ptr [idx] val)"))
+      (t
+       (let* ((pt (xa-air-rt-s-expr-type tgt env fs))
+              (pty (car pt))
+              (_pok (cond
+                      ((not (and (xa-air-rt-s-ptr-ast-p pty) (eq (nth 1 pty) snm)))
+                       (error (cat "Alien-S: field-put! expects (ptr " (symbol-to-string snm) " mut), got " (format-sexp pty))))
+                      ((not (nth 2 pty))
+                       (error "Alien-S: field-put! requires a (ptr ... mut) target"))
+                      (t t)))
+              (idx-src (if (fx= n 6) (nth 4 x) 0))
+              (val-src (if (fx= n 6) (nth 5 x) (nth 4 x)))
+              (idx (if (fx= n 6) (xa-air-rt-s-expr idx-src 'i64 env fs) 0))
+              (fs1 (if (fx= n 6) (xa-air-rt-s-after-read idx-src env fs fs) fs))
+              (val (xa-air-rt-s-expr-val val-src val-ty env fs1))
+              (fs2 (xa-air-rt-s-after-read val-src env fs1 fs1)))
+         (list (list 'xa-s-ptr-put-ex (list w sgn (nth 0 sd) off) (cdr pt) idx val) fs2 nil brk))))))
+
+;; Expand a scalar pointer load (`ptr-load-*` / `load-i32` / `load-f32` / `load-f64`) accepting ANY pointer expression.
+(def xa-air-rt-s-expand-ptr-load (op want x env fs)
+  (let* ((pt (xa-air-rt-s-expr-type (nth 1 x) env fs))
+         (pty (car pt))
+         (_ok (cond
+                ((not (xa-air-rt-s-ptr-ast-p pty))
+                 (error (cat "Alien-S: " (symbol-to-string op) " expects a (ptr " (symbol-to-string want) ") expression")))
+                ((not (eq (nth 1 pty) want))
+                 (error (cat "Alien-S: " (symbol-to-string op) " requires (ptr " (symbol-to-string want)
+                             "), got (ptr " (symbol-to-string (nth 1 pty)) ")")))
+                (t t)))
+         (w (xa-air-rt-s-prim-width want))
+         (sgn (eq want 'i32))
+         (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
+    (cons 'i64 (list 'xa-s-ptr-load-ex (list w sgn w 0) (cdr pt) idx))))
+
+;; Expand a scalar pointer store (`ptr-put-*!` / `put-i32!` / `put-f32!` / `put-f64!`) accepting ANY mut ptr expression.
+(def xa-air-rt-s-expand-ptr-put (op want x env fs brk)
+  (let* ((pt (xa-air-rt-s-expr-type (nth 1 x) env fs))
+         (pty (car pt))
+         (_ok (cond
+                ((not (xa-air-rt-s-ptr-ast-p pty))
+                 (error (cat "Alien-S: " (symbol-to-string op) " requires a (ptr ... mut) expression")))
+                ((not (nth 2 pty))
+                 (error "Alien-S: pointer store requires a (ptr ... mut) target"))
+                ((not (eq (nth 1 pty) want))
+                 (error (cat "Alien-S: " (symbol-to-string op) " requires (ptr " (symbol-to-string want)
+                             " mut), got (ptr " (symbol-to-string (nth 1 pty)) " mut)")))
+                (t t)))
+         (w (xa-air-rt-s-prim-width want))
+         (sgn (eq want 'i32))
+         (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
+         (fs1 (xa-air-rt-s-after-read (nth 2 x) env fs fs))
+         (val (xa-air-rt-s-expr (nth 3 x) 'i64 env fs1))
+         (fs2 (xa-air-rt-s-after-read (nth 3 x) env fs1 fs1)))
+    (list (list 'xa-s-ptr-put-ex (list w sgn w 0) (cdr pt) idx val) fs2 nil brk)))
+
+;; True when slice binding `sl` originates from a stack `(local-buf ...)` allocation.
+(def- xa-air-rt-s-lbuf-slice-p (sl)
+  (or (and (fx>= (xa-list-len sl) 6) (stringp (nth 5 sl)) (xa-air-rt-s-pfx-p (nth 5 sl) "lb:"))
+      (and (fx>= (xa-list-len sl) 5) (stringp (nth 4 sl)) (xa-air-rt-s-pfx-p (nth 4 sl) "lb:"))))
+
+;; Typecheck and lower arguments for `(call-extern ...)` / `(call-fn-ptr ...)`, returning `(cons arg-asts arg-tags)`.
+;; Rejects `local-buf` in stack-spilled ABI word slots (`widx >= 6`), enforces slice-vs-ptr aliasing, and checks alignment.
+(def- xa-air-rt-s-ext-call-args (args kinds env fs seen-sl widx acc tags)
+  (cond
+    ((and (null args) (null kinds)) (cons (reverse acc) (reverse tags)))
+    ((or (null args) (null kinds)) (error "Alien-S: extern-c/callback argument count mismatch"))
+    (t
+     (let ((a (car args)) (k (car kinds)))
+       (cond
+         ((or (eq k 'i64) (eq k 'u64) (eq k 'i32) (eq k 'u32))
+          (xa-air-rt-s-ext-call-args (cdr args) (cdr kinds) env fs seen-sl (fx+ widx 1)
+            (cons (xa-air-rt-s-expr a 'i64 env fs) acc) (cons k tags)))
+         ((or (eq k 'slice-ro) (eq k 'slice-mut))
+          (let* ((sl (if (eq k 'slice-mut) (xa-air-rt-s-mut-slice a env) (xa-air-rt-s-slice a env)))
+                 (_lb (if (and (xa-air-rt-s-lbuf-slice-p sl) (fx>= widx 6))
+                        (error "Alien-S: local-buf cannot be passed in a stack-spilled extern-c/callback argument slot (word index >= 6)") t))
+                 (snm (cond ((and (fx>= (xa-list-len sl) 6) (stringp (nth 5 sl))) (nth 5 sl))
+                            ((and (fx>= (xa-list-len sl) 5) (stringp (nth 4 sl))) (nth 4 sl))
+                            ((symbolp a) (xa-air-rt-s-name a)) (t "")))
+                 (prev (if (fx= (len snm) 0) nil (xa-sb-get snm seen-sl)))
+                 (is-mut (eq k 'slice-mut))
+                 (_al (if (and (not (null prev)) (or is-mut (cdr prev)))
+                        (error (cat "Alien-S: extern-c/callback passes same slice twice with mutable access: " snm)) t))
+                 (seen1 (if (fx= (len snm) 0) seen-sl
+                          (xa-sb-put snm (or is-mut (and (not (null prev)) (cdr prev))) seen-sl))))
+            (xa-air-rt-s-ext-call-args (cdr args) (cdr kinds) env fs seen1 (fx+ widx 2)
+              (cons (nth 1 sl) (cons (nth 3 sl) acc)) (cons 'i64 (cons 'i64 tags)))))
+         ((xa-air-rt-s-ptr-ast-p k)
+          (if (xa-air-rt-s-is-slice-target-p a env)
+            (let* ((is-mut (nth 2 k))
+                   (sl (if is-mut (xa-air-rt-s-mut-slice a env) (xa-air-rt-s-slice a env)))
+                   (_lb (if (and (xa-air-rt-s-lbuf-slice-p sl) (fx>= widx 6))
+                          (error "Alien-S: local-buf cannot be passed in a stack-spilled extern-c/callback argument slot (word index >= 6)") t))
+                   (snm (cond ((and (fx>= (xa-list-len sl) 6) (stringp (nth 5 sl))) (nth 5 sl))
+                              ((and (fx>= (xa-list-len sl) 5) (stringp (nth 4 sl))) (nth 4 sl))
+                              ((symbolp a) (xa-air-rt-s-name a)) (t "")))
+                   (prev (if (fx= (len snm) 0) nil (xa-sb-get snm seen-sl)))
+                   (_als (if (and (not (null prev)) (or is-mut (cdr prev)))
+                           (error (cat "Alien-S: extern-c/callback passes same slice twice with mutable access: " snm)) t))
+                   (seen1 (if (fx= (len snm) 0) seen-sl
+                            (xa-sb-put snm (or is-mut (and (not (null prev)) (cdr prev))) seen-sl)))
+                   (el (nth 1 k))
+                   (need (if (eq el 'void) 1 (xa-air-rt-s-elem-size el env)))
+                   (lnm (symbol-to-string (nth 1 sl)))
+                   (_ok (if (xa-air-rt-s-prove fs (xa-air-rt-s-zero) lnm (- 0 need)) t
+                          (error "Alien-S: slice passed as extern-c (ptr ...) must prove len >= sizeof(T)")))
+                   (al (if (eq el 'void) 1 (xa-air-rt-s-elem-align el env)))
+                   (al-ok (or (fx<= al 1) (xa-air-rt-s-prove fs (cat "xa-s-al" (cat (str al) (cat "-" lnm))) (xa-air-rt-s-zero) 0)))
+                   (arg-e (if al-ok (nth 3 sl) (list 'xa-s-ptr-align-chk al (nth 3 sl)))))
+              (xa-air-rt-s-ext-call-args (cdr args) (cdr kinds) env fs seen1 (fx+ widx 1)
+                (cons arg-e acc) (cons 'i64 tags)))
+            (let ((e (xa-air-rt-s-expr-val a k env fs)))
+              (xa-air-rt-s-ext-call-args (cdr args) (cdr kinds) env fs seen-sl (fx+ widx 1)
+                (cons e acc) (cons 'i64 tags)))))
+         ((xa-air-rt-s-cfn-ty-p k)
+          (let ((e (xa-air-rt-s-expr-val a k env fs)))
+            (xa-air-rt-s-ext-call-args (cdr args) (cdr kinds) env fs seen-sl (fx+ widx 1)
+              (cons e acc) (cons 'i64 tags))))
+         (t (error "Alien-S: internal invalid extern-c/callback parameter kind")))))))
+
+;; Normalize an `extern-c`/`c-fn` return kind to Typed Alien-S expression type (`'void`, `'i64`, `('ptr ...)`, `('c-fn ...)`).
+(def- xa-air-rt-s-ext-ret-expr-ty (rty)
+  (cond ((or (eq rty 'i64) (eq rty 'u64) (eq rty 'i32) (eq rty 'u32)) 'i64) (t rty)))
+
+;; Expand `(call-extern callee args...)` in expression (`stmt-p = nil`) or statement (`stmt-p = t`) position.
+(def xa-air-rt-s-expand-call-extern (callee args env fs stmt-p)
+  (cond
+    ((not (xa-sb-get-val "xa-s-allow-ext" env))
+     (error "Alien-S: (call-extern ...) requires --allow-extern-c"))
+    ((xa-sb-get-val "xa-s-isr" env)
+     (error "Alien-S: (call-extern ...) is forbidden in (attrs isr) leaves"))
+    (t
+     (let* ((cnm (xa-air-rt-s-name callee))
+            (etbl (xa-sb-get-val "xa-s-exts" env))
+            (e (if (null etbl) nil (xa-sb-get cnm etbl))))
+       (if (null e)
+         (error (cat "Alien-S: unknown extern-c callee " cnm))
+         (let* ((info (cdr e)) (csym (nth 0 info)) (kinds (nth 1 info)) (rty (nth 2 info))
+                (_void (if (and (not stmt-p) (eq rty 'void))
+                         (error (cat "Alien-S: void extern-c " cnm " cannot be used as an expression")) t))
+                (ar (xa-air-rt-s-ext-call-args args kinds env fs (map) 0 nil nil))
+                (rtag (cond ((eq rty 'void) 'void) ((eq rty 'i32) 'i32) ((eq rty 'u32) 'u32) (t 'i64)))
+                (ast (cons 'xa-s-call-ext (cons (list csym rtag (cdr ar)) (car ar)))))
+           (if stmt-p ast (cons (xa-air-rt-s-ext-ret-expr-ty rty) ast))))))))
+
+;; Expand `(call-fn-ptr fn-expr args...)` in expression (`stmt-p = nil`) or statement (`stmt-p = t`) position.
+(def xa-air-rt-s-expand-call-fn-ptr (fn-expr args env fs stmt-p)
+  (cond
+    ((not (xa-sb-get-val "xa-s-allow-ext" env))
+     (error "Alien-S: (call-fn-ptr ...) requires --allow-extern-c"))
+    ((xa-sb-get-val "xa-s-isr" env)
+     (error "Alien-S: (call-fn-ptr ...) is forbidden in (attrs isr) leaves"))
+    (t
+     (let* ((ft (xa-air-rt-s-expr-type fn-expr env fs))
+            (fty (car ft))
+            (_fok (if (xa-air-rt-s-cfn-ty-p fty) t
+                    (error (cat "Alien-S: call-fn-ptr expects a (c-fn ...) expression, got " (format-sexp fty)))))
+            (kinds (nth 1 fty)) (rty (nth 2 fty))
+            (_void (if (and (not stmt-p) (eq rty 'void))
+                     (error "Alien-S: void c-fn callback cannot be used as an expression") t))
+            (ar (xa-air-rt-s-ext-call-args args kinds env fs (map) 0 nil nil))
+            (rtag (cond ((eq rty 'void) 'void) ((eq rty 'i32) 'i32) ((eq rty 'u32) 'u32) (t 'i64)))
+            (ast (cons 'xa-s-call-ext (cons (list nil rtag (cdr ar)) (cons (cdr ft) (car ar))))))
+       (if stmt-p ast (cons (xa-air-rt-s-ext-ret-expr-ty rty) ast))))))
+
+;; ---- 3. AIR-L Lowering for Signed Loads/Stores, Extended Ptr Access, Ptr Step, & extern-c/c-fn ----
+
+;; Emit a signed 32-bit range guard `-2147483648 <= val <= 2147483647` via `(l.ugt (l.add val 2147483648) 4294967295)`.
+;; Returns `(cons extra-specs st1)`.
+(def- xa-air-rt-s-i32-vspecs (val st)
+  (if (and (eq (xa-air-v-op-tag val) 'imm-i)
+           (let ((k (xa-air-v-op-arg1 val))) (and (numberp k) (not (f64p k)) (>= k -2147483648) (<= k 2147483647))))
+    (cons nil st)
+    (let ((sh (xa-air-rt-emit1 "sg_" "i64" "l.add" (list val (xa-air-iop 2147483648)) st)))
+      (cons (list (list "l.ugt" (car (car sh)) (xa-air-iop 4294967295))) (cdr sh)))))
+
+;; Checked signed slice/field load (`i32` -> `l.sext i64 (l.load i32 ...)`).
+(def xa-air-rt-s-load-signed-w (w off mode ptr len idx st)
+  (let* ((_ok (if (and (numberp off) (>= off 0) (<= (+ off w) 65544)) t
+                (error (cat "xa-air-rt: invalid Alien-S signed field offset " (str off)))))
+         (specs (xa-air-rt-s-idx-specs mode len idx (+ off w)))
+         (st1 (if (null specs) st (xa-air-rt-s-guarded specs st)))
+         (ad (xa-air-rt-s-addr ptr idx off st1))
+         (mty (xa-air-rt-s-width-ty w))
+         (ld (xa-air-rt-emit1 "ld_" mty "l.load" (list (xa-air-top mty) (car (car ad)) (cdr (car ad))) (cdr ad))))
+    (xa-air-rt-emit1 "sx_" "i64" "l.sext" (list (xa-air-top "i64") (car (car ld))) (cdr ld))))
+
+;; Checked signed slice/field store (`i32` -> signed 32-bit range guard + `l.trunc i32` + `l.store i32`).
+(def xa-air-rt-s-put-signed-w (w off mode ptr len idx val st)
+  (let* ((_ok (if (and (numberp off) (>= off 0) (<= (+ off w) 65544)) t
+                (error (cat "xa-air-rt: invalid Alien-S signed field offset " (str off)))))
+         (ispecs (xa-air-rt-s-idx-specs mode len idx (+ off w)))
+         (vr (xa-air-rt-s-i32-vspecs val st))
+         (specs (xa-append-fast ispecs (car vr)))
+         (st1 (if (null specs) (cdr vr) (xa-air-rt-s-guarded specs (cdr vr))))
+         (ad (xa-air-rt-s-addr ptr idx off st1))
+         (mty (xa-air-rt-s-width-ty w))
+         (tv (xa-air-rt-emit1 "cv_" mty "l.trunc" (list (xa-air-top mty) val) (cdr ad))))
+    (xa-air-rt-emit0 "l.store" (list (xa-air-top mty) (car (car ad)) (cdr (car ad)) (car (car tv))) (cdr tv))))
+
+;; Guard `base != 0`, `0 <= idx <= max-idx`, unsigned address carry (`base + boff + span - 1 >=_u base`), and `extra-specs`.
+(def- xa-air-rt-s-ptr-ex-addr (elem-sz off span base idx extra-specs st)
+  (let* ((max-idx (if (<= elem-sz 0) 0 (/ (- 9223372036854775807 (+ off span)) elem-sz)))
+         (imm-p (eq (xa-air-v-op-tag idx) 'imm-i))
+         (imm-k (if imm-p (xa-air-v-op-arg1 idx) 0))
+         (imm-ok (and imm-p (>= imm-k 0) (<= imm-k max-idx)))
+         (idx-specs (cond
+                      (imm-ok nil)
+                      (imm-p (list (list "l.eq" (xa-air-iop 0) (xa-air-iop 0))))
+                      (t (list (list "l.ugt" idx (xa-air-iop max-idx))))))
+         (specs (cons (list "l.eq" base (xa-air-iop 0)) (xa-append-fast idx-specs extra-specs)))
+         (st1 (xa-air-rt-s-guarded specs st))
+         (sh (xa-air-opt-u64-pow2-exp elem-sz)))
+    (cond
+      (imm-p
+       (let* ((boff (if imm-ok (* imm-k elem-sz) 0))
+              (last-k (+ boff (+ off (- span 1))))
+              (st2 (if (<= last-k 0) st1
+                     (let ((er (xa-air-rt-emit1 "pe_" "i64" "l.add" (list base (xa-air-iop last-k)) st1)))
+                       (xa-air-rt-s-guarded (list (list "l.ult" (car (car er)) base)) (cdr er)))))
+              (pr (xa-air-rt-emit1 "pt_" "ptr" "l.i64.to.ptr" (list base) st2)))
+         (xa-air-rt-s-addr (car (car pr)) (xa-air-iop boff) off (cdr pr))))
+      (t
+       (let* ((po (cond
+                    ((= elem-sz 1) (cons (cons idx "i64") st1))
+                    ((>= sh 1) (xa-air-rt-emit1 "po_" "i64" "l.shl" (list idx (xa-air-iop sh)) st1))
+                    (t (xa-air-rt-emit1 "po_" "i64" "l.mul" (list idx (xa-air-iop elem-sz)) st1))))
+              (tail-k (+ off (- span 1)))
+              (bo (if (= tail-k 0) po (xa-air-rt-emit1 "pb_" "i64" "l.add" (list (car (car po)) (xa-air-iop tail-k)) (cdr po))))
+              (er (xa-air-rt-emit1 "pe_" "i64" "l.add" (list base (car (car bo))) (cdr bo)))
+              (st2 (xa-air-rt-s-guarded (list (list "l.ult" (car (car er)) base)) (cdr er)))
+              (pr (xa-air-rt-emit1 "pt_" "ptr" "l.i64.to.ptr" (list base) st2)))
+         (xa-air-rt-s-addr (car (car pr)) (car (car po)) off (cdr pr)))))))
+
+;; Single-eval null+overflow-checked pointer load for scalar/struct fields (`extra = (w signed-p elem-sz off)`).
+(def xa-air-rt-s-ptr-load-ex (extra base idx st)
+  (let* ((w (nth 0 extra)) (sgn (nth 1 extra)) (esz (nth 2 extra)) (off (nth 3 extra))
+         (ad (xa-air-rt-s-ptr-ex-addr esz off w base idx nil st))
+         (mty (xa-air-rt-s-width-ty w))
+         (ld (xa-air-rt-emit1 "ld_" mty "l.load" (list (xa-air-top mty) (car (car ad)) (cdr (car ad))) (cdr ad))))
+    (cond
+      ((= w 8) ld)
+      (sgn (xa-air-rt-emit1 "sx_" "i64" "l.sext" (list (xa-air-top "i64") (car (car ld))) (cdr ld)))
+      (t (xa-air-rt-emit1 "cv_" "i64" "l.zext" (list (xa-air-top "i64") (car (car ld))) (cdr ld))))))
+
+;; Single-eval null+overflow+range-checked pointer store (`extra = (w signed-p elem-sz off)`).
+(def xa-air-rt-s-ptr-put-ex (extra base idx val st)
+  (let* ((w (nth 0 extra)) (sgn (nth 1 extra)) (esz (nth 2 extra)) (off (nth 3 extra))
+         (vr (cond
+               (sgn (xa-air-rt-s-i32-vspecs val st))
+               ((= w 8) (cons nil st))
+               (t (let ((vmax (cond ((= w 1) 255) ((= w 2) 65535) (t 4294967295))))
+                    (cons (if (xa-air-rt-s-imm-fits-p val vmax) nil (list (list "l.ugt" val (xa-air-iop vmax)))) st)))))
+         (ad (xa-air-rt-s-ptr-ex-addr esz off w base idx (car vr) (cdr vr)))
+         (mty (xa-air-rt-s-width-ty w)))
+    (if (= w 8)
+      (xa-air-rt-emit0 "l.store" (list (xa-air-top mty) (car (car ad)) (cdr (car ad)) val) (cdr ad))
+      (let ((tv (xa-air-rt-emit1 "cv_" mty "l.trunc" (list (xa-air-top mty) val) (cdr ad))))
+        (xa-air-rt-emit0 "l.store" (list (xa-air-top mty) (car (car ad)) (cdr (car ad)) (car (car tv))) (cdr tv))))))
+
+;; Lower `(ptr-add p idx)` / `(ptr-field S f p [idx])`: guard `base != 0`, no index overflow, and no 64-bit address carry.
+(def xa-air-rt-s-ptr-step-lower (extra base idx st)
+  (let* ((esz (car extra)) (off (cdr extra))
+         (max-idx (/ (- 9223372036854775807 off) esz))
+         (imm-p (eq (xa-air-v-op-tag idx) 'imm-i))
+         (imm-k (if imm-p (xa-air-v-op-arg1 idx) 0))
+         (imm-ok (and imm-p (>= imm-k 0) (<= imm-k max-idx)))
+         (idx-specs (cond
+                      (imm-ok nil)
+                      (imm-p (list (list "l.eq" (xa-air-iop 0) (xa-air-iop 0))))
+                      (t (list (list "l.ugt" idx (xa-air-iop max-idx))))))
+         (st1 (xa-air-rt-s-guarded (cons (list "l.eq" base (xa-air-iop 0)) idx-specs) st))
+         (sh (xa-air-opt-u64-pow2-exp esz)))
+    (cond
+      (imm-p
+       (let ((tot (+ (if imm-ok (* imm-k esz) 0) off)))
+         (if (= tot 0)
+           (cons (cons base "i64") st1)
+           (let* ((r1 (xa-air-rt-emit1 "ps_" "i64" "l.add" (list base (xa-air-iop tot)) st1))
+                  (st2 (xa-air-rt-s-guarded (list (list "l.ult" (car (car r1)) base)) (cdr r1))))
+             (cons (car r1) st2)))))
+      (t
+       (let* ((sr (cond
+                    ((= esz 1) (cons (cons idx "i64") st1))
+                    ((>= sh 1) (xa-air-rt-emit1 "ps_" "i64" "l.shl" (list idx (xa-air-iop sh)) st1))
+                    (t (xa-air-rt-emit1 "ps_" "i64" "l.mul" (list idx (xa-air-iop esz)) st1))))
+              (bo (if (= off 0) sr (xa-air-rt-emit1 "ps_" "i64" "l.add" (list (car (car sr)) (xa-air-iop off)) (cdr sr))))
+              (a1 (xa-air-rt-emit1 "ps_" "i64" "l.add" (list base (car (car bo))) (cdr bo)))
+              (st2 (xa-air-rt-s-guarded (list (list "l.ult" (car (car a1)) base)) (cdr a1))))
+         (cons (car a1) st2))))))
+
+;; Lower `(xa-s-ptr-align-chk al val)`: trap `bounds` if `(val & (al - 1)) != 0` (NULL=0 is trivially aligned).
+(def- xa-air-rt-s-ptr-align-chk-lower (al val st)
+  (let* ((m (xa-air-rt-emit1 "al_" "i64" "l.and" (list val (xa-air-iop (- al 1))) st))
+         (st1 (xa-air-rt-s-guarded (list (list "l.ne" (car (car m)) (xa-air-iop 0))) (cdr m))))
+    (cons (cons val "i64") st1)))
+
+;; Convert Alien-S extern-c argument tags to canonical C-ABI FFI type strings (`"i32"`, `"u32"`, `"i64"`) for Apple packing.
+(def- xa-air-rt-s-atags-to-strs (tags acc)
+  (if (null tags)
+    (reverse acc)
+    (let ((tg (car tags)))
+      (xa-air-rt-s-atags-to-strs (cdr tags)
+        (cons (cond ((eq tg 'i32) "i32") ((eq tg 'u32) "u32") (t "i64")) acc)))))
+
+;; Emit `i32`/`u32` argument range guards for `xa-s-call-ext` arguments.
+(def- xa-air-rt-s-ext-guard-args (ops tags specs st)
+  (if (or (null ops) (null tags))
+    (if (null specs) st (xa-air-rt-s-guarded (reverse specs) st))
+    (let ((op (car ops)) (tg (car tags)))
+      (cond
+        ((eq tg 'u32)
+         (let ((s1 (if (xa-air-rt-s-imm-fits-p op 4294967295) specs (cons (list "l.ugt" op (xa-air-iop 4294967295)) specs))))
+           (xa-air-rt-s-ext-guard-args (cdr ops) (cdr tags) s1 st)))
+        ((eq tg 'i32)
+         (let ((vr (xa-air-rt-s-i32-vspecs op st)))
+           (xa-air-rt-s-ext-guard-args (cdr ops) (cdr tags) (xa-append-fast (car vr) specs) (cdr vr))))
+        (t (xa-air-rt-s-ext-guard-args (cdr ops) (cdr tags) specs st))))))
+
+;; Lower `(xa-s-call-ext (csym-or-nil rtag arg-tags) [fn-base] args...)` to `call.ext.raw` (+ NULL check, ext-arg-tys, & i32/u32 ext).
+(def xa-air-rt-s-call-ext-lower (extra vals stmt-p st)
+  (let* ((csym (nth 0 extra)) (rtag (nth 1 extra)) (atags (nth 2 extra))
+         (all-ops (xa-air-wproof-term-idxs vals nil))
+         (fn-op0 (if (null csym) (car all-ops) (list 'imm-sym csym)))
+         (cops (if (null csym) (cdr all-ops) all-ops))
+         (st1 (if (null csym) (xa-air-rt-s-guarded (list (list "l.eq" fn-op0 (xa-air-iop 0))) st) st))
+         (fn-pair (if (and (null csym) (not (eq (xa-air-v-op-tag fn-op0) 'var)))
+                    (let ((mv (xa-air-rt-emit1 "fp_" "i64" "l.add" (list fn-op0 (xa-air-iop 0)) st1)))
+                      (cons (car (car mv)) (cdr mv)))
+                    (cons fn-op0 st1)))
+         (fn-op (car fn-pair))
+         (st2 (xa-air-rt-s-ext-guard-args cops atags nil (cdr fn-pair)))
+         (call-args (cons fn-op (cons (xa-air-iop 0) cops)))
+         (call-attrs (if (null atags) nil (list (list "ext-arg-tys" (xa-air-rt-s-atags-to-strs atags nil))))))
+    (cond
+      ((or stmt-p (eq rtag 'void))
+       (let ((st3 (xa-air-rt-emit0-attrs "call.ext.raw" call-args call-attrs st2)))
+         (if stmt-p st3 (cons (cons (xa-air-iop 0) "i64") st3))))
+      (t
+       (let ((cr (xa-air-rt-emit1-attrs "ce_" "i64" "call.ext.raw" call-args call-attrs st2)))
+         (cond
+           ((eq rtag 'i32)
+            (let ((tr (xa-air-rt-emit1 "ct_" "i32" "l.trunc" (list (xa-air-top "i32") (car (car cr))) (cdr cr))))
+              (xa-air-rt-emit1 "cx_" "i64" "l.sext" (list (xa-air-top "i64") (car (car tr))) (cdr tr))))
+           ((eq rtag 'u32)
+            (let ((tr (xa-air-rt-emit1 "ct_" "i32" "l.trunc" (list (xa-air-top "i32") (car (car cr))) (cdr cr))))
+              (xa-air-rt-emit1 "cx_" "i64" "l.zext" (list (xa-air-top "i64") (car (car tr))) (cdr tr))))
+           (t cr)))))))
+
+;; Expand `(ptr-null? e)` or `(ptr-addr e)` for any `(ptr ...)`, `c-ptr`, or `(c-fn ...)` expression.
+(def xa-air-rt-s-expand-ptr-null-addr (op arg env fs)
+  (if (xa-air-rt-s-is-slice-target-p arg env)
+    (error "Alien-S: expected a (ptr ...) parameter")
+    (let* ((pt (xa-air-rt-s-expr-type arg env fs)) (pty (car pt)))
+      (if (or (xa-air-rt-s-ptr-ast-p pty) (xa-air-rt-s-cfn-ty-p pty) (eq pty 'null-ptr))
+        (if (eq op 'ptr-null?) (cons 'bool (list '== (cdr pt) 0)) (cons 'i64 (cdr pt)))
+        (error "Alien-S: expected a (ptr ...) parameter")))))
+
+;; Expand `(if cond a b)` expression supporting scalars AND matching pointer / `c-fn` / `null-ptr` arms.
+(def xa-air-rt-s-expand-if-val (x env fs)
+  (let* ((c (xa-air-rt-s-expr (nth 1 x) 'bool env fs))
+         (ta (xa-air-rt-s-expr-type (nth 2 x) env (xa-air-rt-s-cond-facts (nth 1 x) t env fs)))
+         (tb (xa-air-rt-s-expr-type (nth 3 x) env (xa-air-rt-s-cond-facts (nth 1 x) nil env fs)))
+         (at (car ta)) (bt (car tb)) (a (cdr ta)) (b (cdr tb)))
+    (cond
+      ((and (eq at 'i64) (eq bt 'i64))
+       (cons 'i64
+         (if (and (not (null (xa-sb-get "xa-s-fns" env))) (xa-air-rt-s-bl-cond-p (nth 1 x) env)
+                  (or (and (xa-air-rt-s-form-p (nth 2 x) 3) (eq (car (nth 2 x)) '-) (equal (nth 1 (nth 2 x)) 0)
+                           (symbolp (nth 3 x)) (eq (nth 2 (nth 2 x)) (nth 3 x)))
+                      (and (xa-air-rt-s-form-p (nth 3 x) 3) (eq (car (nth 3 x)) '-) (equal (nth 1 (nth 3 x)) 0)
+                           (symbolp (nth 2 x)) (eq (nth 2 (nth 3 x)) (nth 2 x)))))
+           (list 'select c a b)
+           (xa-air-rt-s-if-value c a b))))
+      ((xa-air-rt-s-val-ty-compat-p at bt) (cons bt (list 'if c a b)))
+      ((xa-air-rt-s-val-ty-compat-p bt at) (cons at (list 'if c a b)))
+      (t (error (cat "Alien-S: incompatible if branch types: " (format-sexp at) " vs " (format-sexp bt)))))))
+
+;; Expand `load-i32`, `load-f32`, or `load-f64` on either a `(slice u8 [mut])` or `(ptr T [mut])` expression.
+(def xa-air-rt-s-expand-load-prim (op want x env fs)
+  (if (xa-air-rt-s-is-slice-target-p (nth 1 x) env)
+    (let* ((w (xa-air-rt-s-prim-width want))
+           (sl (xa-air-rt-s-slice (nth 1 x) env))
+           (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
+           (mode (xa-air-rt-s-check-mode (nth 2 x) sl w env fs)))
+      (cons 'i64
+        (cond
+          ((eq want 'i32) (list 'xa-s-load-signed-w 4 0 mode (car sl) (nth 1 sl) idx))
+          ((eq mode 'none) (xa-air-rt-s-emit-elided-load w 0 sl (nth 2 x) idx env fs))
+          (t (list 'xa-s-load-w w 0 mode (car sl) (nth 1 sl) idx)))))
+    (xa-air-rt-s-expand-ptr-load op want x env fs)))
+
+;; Expand `put-i32!`, `put-f32!`, or `put-f64!` on either a `(slice u8 mut)` or `(ptr T mut)` expression.
+(def xa-air-rt-s-expand-put-prim (op want x env fs brk)
+  (if (xa-air-rt-s-is-slice-target-p (nth 1 x) env)
+    (let* ((w (xa-air-rt-s-prim-width want))
+           (sl (xa-air-rt-s-mut-slice (nth 1 x) env))
+           (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
+           (fs1 (xa-air-rt-s-after-read (nth 2 x) env fs fs))
+           (val (xa-air-rt-s-expr (nth 3 x) 'i64 env fs1))
+           (fs2 (xa-air-rt-s-after-read (nth 3 x) env fs1 fs1))
+           (mode (xa-air-rt-s-check-mode (nth 2 x) sl w env fs1)))
+      (list (cond
+              ((eq want 'i32) (list 'xa-s-put-signed-w 4 0 mode (car sl) (nth 1 sl) idx val))
+              ((eq mode 'none) (xa-air-rt-s-emit-elided-store w 0 sl (nth 2 x) idx (nth 3 x) val env fs1))
+              (t (list 'xa-s-put-w w 0 mode (car sl) (nth 1 sl) idx val)))
+            (xa-air-rt-s-after-access sl (nth 2 x) w env fs2 fs2) nil brk))
+    (xa-air-rt-s-expand-ptr-put op want x env fs brk)))
+
+;; Parse and expand one `(name ty init)` `let`/`let*` binding supporting scalars, FP/v128, `(ptr ...)`, `c-ptr`, and `(c-fn ...)`.
+;; Returns `(list env-val init-ast is-scalar v2-ty)`.
+(def xa-air-rt-s-bind-local-val (b init-env fs)
+  (if (not (xa-air-rt-s-form-p b 3))
+    (error "Alien-S: expected (name type initializer)")
+    (let* ((vsym (car b)) (ty-src (nth 1 b)))
+      (if (and (xa-air-rt-s-let-ty-p ty-src) (not (xa-air-rt-s-int-ty-p ty-src)))
+        (let ((ir (xa-air-rt-s-expand-let-init ty-src (nth 2 b) init-env fs)))
+          (list (car ir) (cdr ir) nil (xa-air-rt-s-v2-ty (car ir))))
+        (let* ((vt (xa-air-rt-s-parse-val-ty ty-src))
+               (stbl (xa-sb-get-val "xa-s-structs" init-env))
+               (_ok (if (null vt) (error "Alien-S: expected (name i64|u64|f32|f64|v128|f32x4|u8x16|(ptr ...)|c-ptr|(c-fn ...) initializer)") t))
+               (_sr (if (not (null stbl)) (xa-air-rt-s-check-ty-refs vt stbl "let binding") t))
+               (init (xa-air-rt-s-expr-val (nth 2 b) vt init-env fs)))
+          (cond
+            ((eq vt 'i64) (list 'i64 init t 'i64))
+            ((xa-air-rt-s-ptr-ast-p vt) (list (list 'ptr nil (nth 2 vt) vsym (nth 1 vt) 'local) init nil 'i64))
+            (t (list (list 'c-fn vsym (nth 1 vt) (nth 2 vt) 'local) init nil 'i64))))))))
+
+;; Expand `(set! v rhs)` supporting scalar locals, FP/v128 locals, local `(ptr ...)` / `c-ptr`, and local `(c-fn ...)` variables.
+(def xa-air-rt-s-set-local-val (v rhs env fs brk)
+  (let ((b (xa-air-rt-s-binding v env)))
+    (cond
+      ((eq b 'i64)
+       (list (list 'set! v (xa-air-rt-s-expr rhs 'i64 env fs))
+             (xa-air-rt-s-assign (xa-air-rt-s-after-read rhs env fs fs) (symbol-to-string v) rhs env)
+             nil brk))
+      ((or (xa-air-rt-s-fp-type-p b) (xa-air-rt-s-v128-ty-p b))
+       (list (list 'set! v (xa-air-rt-s-expr rhs b env fs)) fs nil brk))
+      ((and (xa-air-rt-s-ptr-b-p b) (fx>= (xa-list-len b) 6) (eq (nth 5 b) 'local))
+       (let ((val (xa-air-rt-s-expr-val rhs (list 'ptr (nth 4 b) (nth 2 b)) env fs)))
+         (list (list 'set! v val) (xa-air-rt-s-after-read rhs env fs fs) nil brk)))
+      ((and (xa-air-rt-s-cfn-b-p b) (fx>= (xa-list-len b) 5) (eq (nth 4 b) 'local))
+       (let ((val (xa-air-rt-s-expr-val rhs (list 'c-fn (nth 2 b) (nth 3 b)) env fs)))
+         (list (list 'set! v val) (xa-air-rt-s-after-read rhs env fs fs) nil brk)))
+      ((or (xa-air-rt-s-ptr-b-p b) (xa-air-rt-s-cfn-b-p b))
+       (error "Alien-S: pointer parameters cannot be assigned"))
+      (t (error "Alien-S: slice parameters cannot be assigned")))))
+
+;; Dispatch P2 Typed Alien-S value-producing routine forms (`s-load-signed-w`, `s-ptr-load-ex`, `s-ptr-step`, `s-ptr-align-chk`, `s-call-ext`).
+(def xa-air-rt-s-finish-expr-p2 (kind extra vals st)
+  (cond
+    ((equal kind 's-load-signed-w)
+     (xa-air-rt-s-load-signed-w (nth 0 extra) (nth 1 extra) (nth 2 extra)
+       (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
+    ((equal kind 's-ptr-load-ex)
+     (xa-air-rt-s-ptr-load-ex extra (car (nth 0 vals)) (car (nth 1 vals)) st))
+    ((equal kind 's-ptr-step)
+     (xa-air-rt-s-ptr-step-lower extra (car (nth 0 vals)) (car (nth 1 vals)) st))
+    ((equal kind 's-ptr-align-chk)
+     (xa-air-rt-s-ptr-align-chk-lower extra (car (nth 0 vals)) st))
+    ((equal kind 's-call-ext)
+     (xa-air-rt-s-call-ext-lower extra vals nil st))
+    (t (error "xa-air-rt: unknown P2 expr call kind"))))
+
+;; Validate all struct-pointer targets across `stbl`, `ftbl`, and `etbl` in strict O(N) using unordered `map-fold` (zero map sorts).
+(def xa-air-rt-s-validate-mod-refs (stbl ftbl etbl)
+  (progn
+    (map-fold
+      (lambda (_a snm sd)
+        (map-fold
+          (lambda (_b fnm fld)
+            (let ((fty (if (fx>= (xa-list-len fld) 3) (nth 2 fld) nil)))
+              (xa-air-rt-s-check-ty-refs fty stbl (cat "struct-layout " (cat snm (cat "." fnm))))))
+          t (nth 2 sd)))
+      t stbl)
+    (map-fold
+      (lambda (_a nm info)
+        (let ((ctx (cat "def " nm)))
+          (xa-air-rt-s-check-ty-list-refs (nth 1 info) stbl ctx)
+          (if (not (eq (nth 2 info) 'void)) (xa-air-rt-s-check-ty-refs (nth 2 info) stbl ctx) t)))
+      t ftbl)
+    (map-fold
+      (lambda (_a nm info)
+        (let ((ctx (cat "extern-c " nm)))
+          (xa-air-rt-s-check-ty-list-refs (nth 1 info) stbl ctx)
+          (if (not (eq (nth 2 info) 'void)) (xa-air-rt-s-check-ty-refs (nth 2 info) stbl ctx) t)))
+      t etbl)))
