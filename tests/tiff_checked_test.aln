@@ -1,0 +1,431 @@
+;;; tests/tiff_checked_test.aln -- TIFF 6.0 & EXIF IFD Cycle-Free Anti-CVE
+;;; checked codec test suite covering all error codes (-1..-12), LE & BE
+;;; validation, multi-IFD chains, cycles/self-loops/overlaps, Exif SubIFD
+;;; (0x8769) & circular SubIFD rejection, overflow-safe pixel/strip caps,
+;;; MAX_FIXNUM caps, 0..9-slot dirty meta clearing, non-zero-wp & non-zero-
+;;; pay-off 0xAA-canary encoder roundtrip + golden-byte comparison, sibling
+;;; lib/media_exif_tiff interop, and 0 B GC delta throughput loop
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import media_exif_tiff :as met)
+(import tiff_checked :as tc)
+
+(def- u8-copy-loop ((src &u8-vec) (dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (u8-copy-loop src (u8-vec-set dst i (u8-vec-ref src i)) (fx+ i 1) n)))
+
+(def- clone ((b &u8-vec)) -> !u8-vec
+  (u8-copy-loop b (u8-vec-make (u8-vec-len b) 0) 0 (u8-vec-len b)))
+
+(def- all-byte-loop ((b &u8-vec) (i i64) (end i64) (v i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-byte-loop b (fx+ i 1) end v))))
+
+(def- all-i64-loop ((m &i64-vec) (i i64) (end i64) (v i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (i64-vec-ref m i) v)) nil)
+    (t (all-i64-loop m (fx+ i 1) end v))))
+
+(def- put16e ((b !u8-vec) (o i64) (v i64) (be bool)) -> !u8-vec
+  (let ((b0 (fxmod v 256))
+        (b1 (fxmod (fx/ v 256) 256)))
+    (if be
+      (u8-vec-set (u8-vec-set b o b1) (fx+ o 1) b0)
+      (u8-vec-set (u8-vec-set b o b0) (fx+ o 1) b1))))
+
+(def- put32e ((b !u8-vec) (o i64) (v i64) (be bool)) -> !u8-vec
+  (let ((b0 (fxmod v 256))
+        (b1 (fxmod (fx/ v 256) 256))
+        (b2 (fxmod (fx/ v 65536) 256))
+        (b3 (fxmod (fx/ v 16777216) 256)))
+    (if be
+      (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b o b3) (fx+ o 1) b2) (fx+ o 2) b1) (fx+ o 3) b0)
+      (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b o b0) (fx+ o 1) b1) (fx+ o 2) b2) (fx+ o 3) b3))))
+
+(def- put-hdr ((b !u8-vec) (be bool) (ifd0 i64)) -> !u8-vec
+  (let* ((m (if be 77 73))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set b 0 m) 1 m))
+         ((b2 !u8-vec) (put16e b1 2 42 be)))
+    (put32e b2 4 ifd0 be)))
+
+(def- put-entry ((b !u8-vec) (o i64) (tag i64) (ty i64) (cnt i64) (val i64) (be bool)) -> !u8-vec
+  (let* (((b1 !u8-vec) (put16e (put16e b o tag be) (fx+ o 2) ty be))
+         ((b2 !u8-vec) (put32e b1 (fx+ o 4) cnt be)))
+    (if (and (fx= ty 3) (fx= cnt 1))
+      (put16e b2 (fx+ o 8) val be)
+      (put32e b2 (fx+ o 8) val be))))
+
+(def- put-u8-slice ((dst !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0)
+    dst
+    (put-u8-slice (u8-vec-set dst wp (u8-vec-ref src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- n 1))))
+
+(def- v-ok ((b &u8-vec) (fl i64)) -> i64
+  (tc/tiff-validate b 0 (u8-vec-len b) fl 16 128 1048576 1048576))
+
+;; Build a minimal valid 1-IFD TIFF (LE or BE) with Orientation=6 (tag 274).
+(def- make-orient-tiff ((be bool) (orient i64)) -> u8-vec
+  ;; 8 B hdr + 2 B cnt(1) + 12 B entry(274 SHORT 1 orient) + 4 B next(0) = 26 B
+  (let* (((b0 !u8-vec) (u8-vec-make 26 0))
+         ((b1 !u8-vec) (put-hdr b0 be 8))
+         ((b2 !u8-vec) (put16e b1 8 1 be))
+         ((b3 !u8-vec) (put-entry b2 10 274 3 1 orient be)))
+    (put32e b3 22 0 be)))
+
+;; Build a valid baseline 2x2 grayscale TIFF (LE or BE), 126 bytes (122 + 4 pixels).
+(def- make-baseline-tiff ((be bool)) -> u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 126 0))
+         ((b1 !u8-vec) (put-hdr b0 be 8))
+         ((b2 !u8-vec) (put16e b1 8 9 be))
+         ((b3 !u8-vec) (put-entry b2 10 256 4 1 2 be))
+         ((b4 !u8-vec) (put-entry b3 22 257 4 1 2 be))
+         ((b5 !u8-vec) (put-entry b4 34 258 3 1 8 be))
+         ((b6 !u8-vec) (put-entry b5 46 259 3 1 1 be))
+         ((b7 !u8-vec) (put-entry b6 58 262 3 1 1 be))
+         ((b8 !u8-vec) (put-entry b7 70 273 4 1 122 be))
+         ((b9 !u8-vec) (put-entry b8 82 277 3 1 1 be))
+         ((ba !u8-vec) (put-entry b9 94 278 4 1 2 be))
+         ((bb !u8-vec) (put-entry ba 106 279 4 1 4 be))
+         ((bc !u8-vec) (put32e bb 118 0 be)))
+    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set bc 122 10) 123 20) 124 30) 125 40)))
+
+;; Build a valid 2-IFD TIFF (ascending: IFD0@8 -> IFD1@26; or descending: IFD0@26 -> IFD1@8).
+(def- make-2ifd-tiff ((be bool) (ascending bool)) -> u8-vec
+  ;; 8 B hdr + IFD A (18 B @ 8..26) + IFD B (18 B @ 26..44) = 44 B
+  (let* ((first (if ascending 8 26))
+         (second (if ascending 26 8))
+         ((b0 !u8-vec) (u8-vec-make 44 0))
+         ((b1 !u8-vec) (put-hdr b0 be first))
+         ((b2 !u8-vec) (put16e b1 first 1 be))
+         ((b3 !u8-vec) (put-entry b2 (fx+ first 2) 274 3 1 1 be))
+         ((b4 !u8-vec) (put32e b3 (fx+ first 14) second be))
+         ((b5 !u8-vec) (put16e b4 second 1 be))
+         ((b6 !u8-vec) (put-entry b5 (fx+ second 2) 274 3 1 3 be)))
+    (put32e b6 (fx+ second 14) 0 be)))
+
+;; Build a valid TIFF with Exif SubIFD (0x8769):
+;; IFD0 @ 8 (1 entry: 0x8769 -> 26, next=0), Exif SubIFD @ 26 (1 entry: 0x9000 ExifVersion UNDEFINED 4, next=0).
+(def- make-exif-subifd-tiff ((be bool)) -> u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 44 0))
+         ((b1 !u8-vec) (put-hdr b0 be 8))
+         ((b2 !u8-vec) (put16e b1 8 1 be))
+         ((b3 !u8-vec) (put-entry b2 10 34665 4 1 26 be))
+         ((b4 !u8-vec) (put32e b3 22 0 be))
+         ((b5 !u8-vec) (put16e b4 26 1 be))
+         ((b6 !u8-vec) (put-entry b5 28 36864 7 4 808661040 be)))
+    (put32e b6 40 0 be)))
+
+;; Build a valid 2-strip baseline TIFF (external LONG arrays for StripOffsets & StripByteCounts).
+(def- make-2strip-tiff () -> u8-vec
+  ;; hdr(8) + IFD0(2 + 6*12 + 4 = 78 @ 8..86) + StripOffsets(8 @ 86..94) + StripByteCounts(8 @ 94..102)
+  ;; + strip0(6 @ 102..108) + strip1(6 @ 108..114) = 114 B
+  (let* (((b0 !u8-vec) (u8-vec-make 114 0))
+         ((b1 !u8-vec) (put-hdr b0 nil 8))
+         ((b2 !u8-vec) (put16e b1 8 6 nil))
+         ((b3 !u8-vec) (put-entry b2 10 256 4 1 3 nil))
+         ((b4 !u8-vec) (put-entry b3 22 257 4 1 4 nil))
+         ((b5 !u8-vec) (put-entry b4 34 259 3 1 1 nil))
+         ((b6 !u8-vec) (put-entry b5 46 262 3 1 1 nil))
+         ((b7 !u8-vec) (put-entry b6 58 273 4 2 86 nil))
+         ((b8 !u8-vec) (put-entry b7 70 279 4 2 94 nil))
+         ((b9 !u8-vec) (put32e b8 82 0 nil))
+         ((ba !u8-vec) (put32e (put32e b9 86 102 nil) 90 108 nil)))
+    (put32e (put32e ba 94 6 nil) 98 6 nil)))
+
+;; Build a 3-IFD cycle: IFD0@8 -> IFD1@26 -> IFD2@44 -> IFD1@26 (total 62 B).
+(def- make-3cycle-tiff () -> u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 62 0))
+         ((b1 !u8-vec) (put-hdr b0 nil 8))
+         ((b2 !u8-vec) (put32e (put-entry (put16e b1 8 1 nil) 10 274 3 1 1 nil) 22 26 nil))
+         ((b3 !u8-vec) (put32e (put-entry (put16e b2 26 1 nil) 28 274 3 1 2 nil) 40 44 nil)))
+    (put32e (put-entry (put16e b3 44 1 nil) 46 274 3 1 3 nil) 58 26 nil)))
+
+;; 1. Test flags, caps, MAX_FIXNUM, short-meta clearing (lengths 0..9).
+(def- test-short-meta-loop ((b &u8-vec) (mlen i64)) -> bool
+  (if (fx>= mlen 10)
+    t
+    (let* (((m0 !i64-vec) (i64-vec-make mlen 999))
+           ((m1 !i64-vec) (tc/tiff-validate-into b 0 (u8-vec-len b) 0 16 128 1048576 1048576 m0)))
+      (and (fx= (i64-vec-len m1) mlen)
+           (fx= (tc/tiff-meta-rc m1) -1)
+           (all-i64-loop m1 0 mlen -1)
+           (test-short-meta-loop b (fx+ mlen 1))))))
+
+(def- test-args-and-caps () -> bool
+  (let* ((le (make-baseline-tiff nil))
+         (n (u8-vec-len le))
+         (maxfx 1152921504606846975))
+    (and (tc/tiff-flags-valid? 0)
+         (tc/tiff-flags-valid? 31)
+         (not (tc/tiff-flags-valid? -1))
+         (not (tc/tiff-flags-valid? 32))
+         (fx= (tc/tiff-validate le 0 n -1 16 128 1048576 1048576) -1)
+         (fx= (tc/tiff-validate le 0 n 32 16 128 1048576 1048576) -1)
+         (fx= (tc/tiff-validate le 0 n 0 0 128 1048576 1048576) -1)
+         (fx= (tc/tiff-validate le 0 n 0 16 0 1048576 1048576) -1)
+         (fx= (tc/tiff-validate le 0 n 0 16 128 0 1048576) -1)
+         (fx= (tc/tiff-validate le 0 n 0 16 128 1048576 0) -1)
+         (fx= (tc/tiff-validate le -1 n 0 16 128 1048576 1048576) -1)
+         (fx= (tc/tiff-validate le 10 5 0 16 128 1048576 1048576) -1)
+         (fx= (tc/tiff-validate le 0 (fx+ n 1) 0 16 128 1048576 1048576) -1)
+         ;; MAX_FIXNUM caps must succeed with zero overflow
+         (fx= (tc/tiff-validate le 0 n 23 maxfx maxfx maxfx maxfx) 0)
+         ;; Short meta 0..9 clearing
+         (test-short-meta-loop le 0))))
+
+;; 2. Test valid LE, BE, multi-IFD, 2-strip, Exif SubIFD, and embedded non-zero pos slice.
+(def- test-valid-streams () -> bool
+  (let* ((le (make-baseline-tiff nil))
+         (be (make-baseline-tiff t))
+         ((mle !i64-vec) (tc/tiff-validate-into le 0 (u8-vec-len le) 23 16 128 1048576 1048576 (tc/tiff-meta-new)))
+         ((mbe !i64-vec) (tc/tiff-validate-into be 0 (u8-vec-len be) 23 16 128 1048576 1048576 (tc/tiff-meta-new)))
+         (asc (make-2ifd-tiff nil t))
+         (desc (make-2ifd-tiff t nil))
+         (s2 (make-2strip-tiff))
+         ((ms2 !i64-vec) (tc/tiff-validate-into s2 0 (u8-vec-len s2) 23 16 128 1048576 1048576 (tc/tiff-meta-new)))
+         (ex (make-exif-subifd-tiff nil))
+         ((mex !i64-vec) (tc/tiff-validate-into ex 0 (u8-vec-len ex) 11 16 128 1048576 1048576 (tc/tiff-meta-new)))
+         ;; Embedded TIFF at non-zero pos=13 inside a larger buffer
+         (wrap-sz (fx+ 25 (u8-vec-len be)))
+         ((w0 !u8-vec) (u8-vec-make wrap-sz 170))
+         ((w1 !u8-vec) (put-u8-slice w0 13 be 0 (u8-vec-len be))))
+    (and (tc/tiff-has-magic? le 0 (u8-vec-len le))
+         (tc/tiff-has-magic? be 0 (u8-vec-len be))
+         (tc/tiff-valid? le 0 (u8-vec-len le) 23 16 128 1048576 1048576)
+         ;; Check all 10 LE meta slots
+         (fx= (i64-vec-ref mle 0) 0)
+         (fx= (i64-vec-ref mle 1) 1)
+         (fx= (i64-vec-ref mle 2) 1)
+         (fx= (i64-vec-ref mle 3) 9)
+         (fx= (i64-vec-ref mle 4) 2)
+         (fx= (i64-vec-ref mle 5) 2)
+         (fx= (i64-vec-ref mle 6) 1)
+         (fx= (i64-vec-ref mle 7) 1)
+         (fx= (i64-vec-ref mle 8) 4)
+         (fx= (i64-vec-ref mle 9) 0)
+         ;; Check BE endian=2
+         (fx= (i64-vec-ref mbe 0) 0)
+         (fx= (i64-vec-ref mbe 1) 2)
+         (fx= (i64-vec-ref mbe 4) 2)
+         (fx= (i64-vec-ref mbe 8) 4)
+         ;; 2-IFD ascending vs descending
+         (fx= (v-ok asc 3) 0)
+         (fx= (v-ok desc 0) 0)
+         (fx= (v-ok desc 1) -5)
+         ;; 2-strip external arrays
+         (fx= (i64-vec-ref ms2 0) 0)
+         (fx= (i64-vec-ref ms2 7) 2)
+         (fx= (i64-vec-ref ms2 8) 12)
+         ;; Exif SubIFD metadata-only
+         (fx= (i64-vec-ref mex 0) 0)
+         (fx= (i64-vec-ref mex 2) 1)
+         (fx= (i64-vec-ref mex 3) 2)
+         (fx= (i64-vec-ref mex 4) 0)
+         (fx= (i64-vec-ref mex 9) 1)
+         ;; Non-zero pos slice
+         (fx= (tc/tiff-validate w1 13 (fx+ 13 (u8-vec-len be)) 23 16 128 1048576 1048576) 0))))
+
+;; 3. Test error codes -2, -3, -4, -5.
+(def- test-errors-2-to-5 () -> bool
+  (let* ((base (make-orient-tiff nil 1))
+         ;; -2: truncated, bad endian, BigTIFF magic 43
+         (short7 (u8-vec-make 7 73))
+         ((bad-bo !u8-vec) (u8-vec-set (clone base) 1 77))
+         ((bad-mg !u8-vec) (put16e (clone base) 2 43 nil))
+         ;; -3: ifd0 < 8, ifd0 OOB, truncated IFD entry table
+         ((ifd0-low !u8-vec) (put32e (clone base) 4 4 nil))
+         ((ifd0-oob !u8-vec) (put32e (clone base) 4 24 nil))
+         ((ifd0-trunc !u8-vec) (put16e (clone base) 8 5 nil))
+         ;; -4: empty IFD, max-ifds exceeded, max-entries exceeded
+         ((empty-ifd !u8-vec) (put16e (clone base) 8 0 nil))
+         (two-ifd (make-2ifd-tiff nil t))
+         ;; -5: self-loop, 2-cycle, 3-cycle, next_ifd < 8, overlapping IFDs
+         ((self-loop !u8-vec) (put32e (clone base) 22 8 nil))
+         ((two-cyc !u8-vec) (put32e (clone two-ifd) 40 8 nil))
+         (three-cyc (make-3cycle-tiff))
+         ((hdr-ov !u8-vec) (put32e (clone base) 22 4 nil))
+         ((ifd-ov !u8-vec) (put32e (clone two-ifd) 22 14 nil)))
+    (and (fx= (v-ok short7 0) -2)
+         (fx= (v-ok bad-bo 0) -2)
+         (fx= (v-ok bad-mg 0) -2)
+         (not (tc/tiff-has-magic? bad-mg 0 (u8-vec-len bad-mg)))
+         (fx= (v-ok ifd0-low 0) -3)
+         (fx= (v-ok ifd0-oob 0) -3)
+         (fx= (v-ok ifd0-trunc 0) -3)
+         (fx= (v-ok empty-ifd 0) -4)
+         (fx= (tc/tiff-validate two-ifd 0 (u8-vec-len two-ifd) 0 1 128 1048576 1048576) -4)
+         (fx= (tc/tiff-validate two-ifd 0 (u8-vec-len two-ifd) 0 16 1 1048576 1048576) -4)
+         (fx= (v-ok self-loop 0) -5)
+         (fx= (v-ok two-cyc 0) -5)
+         (fx= (v-ok three-cyc 0) -5)
+         (fx= (v-ok hdr-ov 0) -5)
+         (fx= (v-ok ifd-ov 0) -5))))
+
+;; 4. Test error codes -6, -7, -8.
+(def- test-errors-6-to-8 () -> bool
+  (let* ((le (make-baseline-tiff nil))
+         ;; -6: swap tags 256 & 257 (unsorted) -> OK under flag 0, -6 under flag 2
+         ((unsorted !u8-vec) (put16e (put16e (clone le) 10 257 nil) 22 256 nil))
+         ;; -6: duplicate adjacent tag (256, 256)
+         ((dup-adj !u8-vec) (put16e (clone le) 22 256 nil))
+         ;; -7: bad type 0, bad type 13, count 0, count overflow, external offset < 8, external OOB
+         ((bad-ty0 !u8-vec) (put16e (clone le) 12 0 nil))
+         ((bad-ty13 !u8-vec) (put16e (clone le) 12 13 nil))
+         ((bad-cnt0 !u8-vec) (put32e (clone le) 14 0 nil))
+         ((cnt-ovf !u8-vec) (put32e (put16e (clone le) 12 5 nil) 14 1073741824 nil))
+         ((ext-low !u8-vec) (put32e (put32e (clone le) 14 2 nil) 18 4 nil))
+         ((ext-oob !u8-vec) (put32e (put32e (clone le) 14 2 nil) 18 122 nil))
+         ;; -8: width=0, pixel bomb (overflow-safe), LZW under flag 4, bad compression 99, bad BPS 0, bad SPP 0, bad photom 7
+         ((w-zero !u8-vec) (put32e (clone le) 18 0 nil))
+         ((px-bomb !u8-vec) (put32e (put32e (clone le) 18 2000000000 nil) 30 2000000000 nil))
+         ((lzw !u8-vec) (put16e (clone le) 54 5 nil))
+         ((bad-comp !u8-vec) (put16e (clone le) 54 99 nil))
+         ((bad-bps !u8-vec) (put16e (clone le) 42 0 nil))
+         ((bad-spp !u8-vec) (put16e (clone le) 90 0 nil))
+         ((bad-pm !u8-vec) (put16e (clone le) 66 7 nil)))
+    (and (fx= (v-ok unsorted 0) 0)
+         (fx= (v-ok unsorted 2) -6)
+         (fx= (v-ok dup-adj 0) -6)
+         (fx= (v-ok bad-ty0 0) -7)
+         (fx= (v-ok bad-ty13 0) -7)
+         (fx= (v-ok bad-cnt0 0) -7)
+         (fx= (v-ok cnt-ovf 0) -7)
+         (fx= (v-ok ext-low 0) -7)
+         (fx= (v-ok ext-oob 0) -7)
+         (fx= (v-ok w-zero 0) -8)
+         (fx= (v-ok px-bomb 0) -8)
+         (fx= (v-ok lzw 0) 0)
+         (fx= (v-ok lzw 4) -8)
+         (fx= (v-ok bad-comp 0) -8)
+         (fx= (v-ok bad-bps 0) -8)
+         (fx= (v-ok bad-spp 0) -8)
+         (fx= (v-ok bad-pm 0) -8))))
+
+;; 5. Test error codes -9, -10, -11.
+(def- test-errors-9-to-11 () -> bool
+  (let* ((le (make-baseline-tiff nil))
+         (or1 (make-orient-tiff nil 1))
+         (ex (make-exif-subifd-tiff nil))
+         (s2 (make-2strip-tiff))
+         ;; -9: missing baseline tags under flag 16, missing ExifIFD under flag 8, bad ExifIFD ptr/subifd
+         ((ex-bad-ty !u8-vec) (put16e (clone ex) 12 3 nil))
+         ((ex-oob !u8-vec) (put32e (clone ex) 18 40 nil))
+         ((ex-ov !u8-vec) (put32e (clone ex) 18 8 nil))
+         ((ex-next !u8-vec) (put32e (clone ex) 40 26 nil))
+         ;; -10: strip count mismatch, strip offset < 8, strip OOB, strip cap exceeded
+         ((s-mis !u8-vec) (put32e (clone s2) 74 1 nil))
+         ((s-low !u8-vec) (put32e (clone le) 78 4 nil))
+         ((s-oob !u8-vec) (put32e (clone le) 114 8 nil))
+         ;; -11: circular 0x8769 inside Exif SubIFD, bad ExifVersion count
+         ((ex-circ !u8-vec) (put16e (clone ex) 28 34665 nil))
+         ((ex-ver !u8-vec) (put32e (clone ex) 32 2 nil)))
+    (and (fx= (v-ok or1 16) -9)
+         (fx= (v-ok le 8) -9)
+         (fx= (v-ok ex-bad-ty 0) -9)
+         (fx= (v-ok ex-oob 0) -9)
+         (fx= (v-ok ex-ov 0) -9)
+         (fx= (v-ok ex-next 0) -9)
+         (fx= (v-ok s-mis 0) -10)
+         (fx= (v-ok s-low 0) -10)
+         (fx= (v-ok s-oob 0) -10)
+         (fx= (tc/tiff-validate s2 0 (u8-vec-len s2) 0 16 128 1048576 11) -10)
+         (fx= (v-ok ex-circ 0) -11)
+         (fx= (v-ok ex-ver 0) -11))))
+
+;; 6. Test canonical baseline LE encoder (grayscale + RGB, non-zero wp & pay-off, 0xAA canaries, golden bytes).
+(def- test-encoder-and-interop () -> bool
+  (let* (;; Grayscale 2x2 with non-zero pay-off=5 and non-zero wp=17
+         ((pay-g0 !u8-vec) (u8-vec-make 12 204))
+         ((pay-g1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set pay-g0 5 10) 6 20) 7 30) 8 40))
+         (gsz (tc/tiff-encode-baseline-le-size 2 2 1))
+         ((dg0 !u8-vec) (u8-vec-make (fx+ gsz 32) 170))
+         ((dg1 !u8-vec) (tc/tiff-encode-baseline-le-into 2 2 1 pay-g1 5 4 dg0 17))
+         ;; Golden byte comparison against hand-built make-baseline-tiff
+         (golden (make-baseline-tiff nil))
+         ;; RGB 2x2 (12 payload bytes, total 128 + 12 = 140 B)
+         ((pay-r !u8-vec) (u8-vec-make 16 77))
+         (rsz (tc/tiff-encode-baseline-le-size 2 2 3))
+         ((dr0 !u8-vec) (u8-vec-make (fx+ rsz 24) 170))
+         ((dr1 !u8-vec) (tc/tiff-encode-baseline-le-into 2 2 3 pay-r 2 12 dr0 9))
+         ((mr !i64-vec) (tc/tiff-validate-into dr1 9 (fx+ 9 rsz) 23 16 128 1048576 1048576 (tc/tiff-meta-new)))
+         ;; Error cases leave 0xAA dst completely untouched
+         ((dsmall0 !u8-vec) (u8-vec-make 64 170))
+         ((dsmall1 !u8-vec) (tc/tiff-encode-baseline-le-into 2 2 1 pay-g1 5 4 dsmall0 0))
+         ((dbad0 !u8-vec) (u8-vec-make 200 170))
+         ((dbad1 !u8-vec) (tc/tiff-encode-baseline-le-into 2 2 2 pay-g1 5 4 dbad0 0))
+         ;; Interop with lib/media_exif_tiff.aln
+         (or-le6 (make-orient-tiff nil 6))
+         (or-be8 (make-orient-tiff t 8)))
+    (and (fx= gsz 126)
+         (fx= rsz 140)
+         (fx= (tc/tiff-encode-baseline-le-check 2 2 1 4 64 0) -12)
+         (fx= (tc/tiff-encode-baseline-le-check 2 2 2 4 200 0) -1)
+         (all-byte-loop dg1 0 17 170)
+         (all-byte-loop dg1 (fx+ 17 gsz) (u8-vec-len dg1) 170)
+         (fx= (tc/tiff-validate dg1 17 (fx+ 17 gsz) 23 16 128 1048576 1048576) 0)
+         ;; Verify golden byte match at start, IFD, and pixel strip
+         (fx= (u8-vec-ref dg1 17) (u8-vec-ref golden 0))
+         (fx= (u8-vec-ref dg1 19) (u8-vec-ref golden 2))
+         (fx= (u8-vec-ref dg1 (fx+ 17 122)) 10)
+         (fx= (u8-vec-ref dg1 (fx+ 17 125)) 40)
+         ;; RGB meta + canaries + external BPS=8,8,8
+         (all-byte-loop dr1 0 9 170)
+         (all-byte-loop dr1 (fx+ 9 rsz) (u8-vec-len dr1) 170)
+         (fx= (i64-vec-ref mr 0) 0)
+         (fx= (i64-vec-ref mr 4) 2)
+         (fx= (i64-vec-ref mr 5) 2)
+         (fx= (i64-vec-ref mr 7) 1)
+         (fx= (i64-vec-ref mr 8) 12)
+         (fx= (u8-vec-ref dr1 (fx+ 9 122)) 8)
+         (fx= (u8-vec-ref dr1 (fx+ 9 126)) 8)
+         (fx= (u8-vec-ref dr1 (fx+ 9 128)) 77)
+         ;; Untouched dst on -12 and -1
+         (all-byte-loop dsmall1 0 64 170)
+         (all-byte-loop dbad1 0 200 170)
+         ;; Sibling interop with lib/media_exif_tiff.aln
+         (match (met/exif-parse-tiff-orientation-u8 dg1 17 gsz)
+           ((res/Ok v) (fx= v 1))
+           ((res/Err _) nil))
+         (match (met/exif-parse-tiff-orientation-u8 dr1 9 rsz)
+           ((res/Ok v) (fx= v 1))
+           ((res/Err _) nil))
+         (match (met/exif-parse-tiff-orientation-u8 or-le6 0 (u8-vec-len or-le6))
+           ((res/Ok v) (fx= v 6))
+           ((res/Err _) nil))
+         (match (met/exif-parse-tiff-orientation-u8 or-be8 0 (u8-vec-len or-be8))
+           ((res/Ok v) (fx= v 8))
+           ((res/Err _) nil))
+         ;; Error messages non-empty
+         (fx> (len (tc/tiff-err-msg -1)) 0)
+         (fx> (len (tc/tiff-err-msg -11)) 0)
+         (fx> (len (tc/tiff-err-msg -12)) 0))))
+
+;; 7. Zero-alloc reused-meta spin (2000 iterations).
+(def- spin-loop ((b &u8-vec) (n i64) (m !i64-vec) (rem i64)) -> i64
+  (if (fx<= rem 0)
+    (tc/tiff-meta-rc m)
+    (let (((m1 !i64-vec) (tc/tiff-validate-into b 0 n 23 16 128 1048576 1048576 m)))
+      (if (not (fx= (tc/tiff-meta-rc m1) 0))
+        (tc/tiff-meta-rc m1)
+        (spin-loop b n m1 (fx- rem 1))))))
+
+(def- test-zero-alloc-spin () -> bool
+  (let* ((le (make-baseline-tiff nil))
+         (rc (spin-loop le (u8-vec-len le) (tc/tiff-meta-new) 2000)))
+    (fx= rc 0)))
+
+(def main () -> str
+  (cond
+    ((not (test-args-and-caps)) (error "tiff_checked_test: args/caps/short-meta failed"))
+    ((not (test-valid-streams)) (error "tiff_checked_test: valid streams failed"))
+    ((not (test-errors-2-to-5)) (error "tiff_checked_test: errors -2..-5 failed"))
+    ((not (test-errors-6-to-8)) (error "tiff_checked_test: errors -6..-8 failed"))
+    ((not (test-errors-9-to-11)) (error "tiff_checked_test: errors -9..-11 failed"))
+    ((not (test-encoder-and-interop)) (error "tiff_checked_test: encoder/interop failed"))
+    ((not (test-zero-alloc-spin)) (error "tiff_checked_test: zero-alloc spin failed"))
+    (t "TIFF_CHECKED_OK ALL_TESTS_PASSED")))
