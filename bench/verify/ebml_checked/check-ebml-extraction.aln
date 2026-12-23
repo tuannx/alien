@@ -1,0 +1,93 @@
+#!/usr/bin/env alien-run
+;;; Regenerate or compare the mechanical alien-lean --typed extraction of
+;;; production lib/ebml_checked.aln, reading the single shared root manifest
+;;; bench/verify/ebml_checked/ebml_roots.txt.
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+
+;; Parse non-empty lines of bench/verify/ebml_checked/ebml_roots.txt into records.
+(def- parse-manifest-lines ((lines (list str)) (acc (list (list str)))) -> (list (list str))
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (if (fx= (len ln) 0)
+        (parse-manifest-lines (cdr lines) acc)
+        (parse-manifest-lines (cdr lines) (cons (s/split-str ln "|") acc))))))
+
+;; Load extraction targets from bench/verify/ebml_checked/ebml_roots.txt.
+(def- load-targets () -> (list (list str)) (!fs-ro !try)
+  (let ((path "bench/verify/ebml_checked/ebml_roots.txt"))
+    (if (not (sh/file-p path))
+      nil
+      (let ((raw (sh/read-file-or path "")))
+        (if (fx= (len raw) 0) nil (parse-manifest-lines (s/split-lines raw) nil))))))
+
+;; Read an existing file strictly (returns "" on missing, unreadable, or empty file).
+(def- read-nonempty-file ((path str)) -> str (!fs-ro !try)
+  (if (not (sh/file-p path)) "" (sh/read-file-or path "")))
+
+;; Compare one fresh non-empty extraction with the checked-in file.
+(def- compare-one ((name str) (path str) (out-path str) (update bool)) -> i64 (!io !fs !try)
+  (let ((fresh (read-nonempty-file out-path)))
+    (cond
+      ((fx= (len fresh) 0)
+       (progn (print-err (cat "[FAIL] " name ": freshly extracted Lean output missing or empty at " out-path)) 1))
+      (update
+       (if (sh/write-atomic path fresh 420)
+         (progn (print (cat "Updated " path)) 0)
+         (progn (print-err (cat "[FAIL] cannot write " path)) 1)))
+      (t
+       (let ((old (read-nonempty-file path)))
+         (cond
+           ((fx= (len old) 0)
+            (progn (print-err (cat "[FAIL] " path " is missing, unreadable, or empty")) 1))
+           ((equal old fresh)
+            (progn (print (cat "[PASS] " name " is byte-identical to a fresh alien-lean --typed extraction")) 0))
+           (else
+            (progn (print-err (cat "[FAIL] " path " is stale or hand-edited (rerun with --extract)")) 1))))))))
+
+;; Expand macros for entry-file with build/alien, extract roots with build/alien-lean --typed, then compare.
+(def- extract-one ((alien str) (lean str) (dir str) (tgt (list str)) (update bool)) -> i64 (!io !fs !exec !try)
+  (if (not (fx= (length tgt) 4))
+    (progn (print-err "[FAIL] malformed row in bench/verify/ebml_checked/ebml_roots.txt") 1)
+    (let* ((name (car tgt))
+           (expanded (sh/path-join dir (cat name ".expanded.aln")))
+           (out (sh/path-join dir (cat name ".lean")))
+           (r1 (sh/exec-cmd (list alien "--expand-macros" "--file" (nth 2 tgt) "--lib-dir" "lib" "--out" expanded) "")))
+      (if (not (fx= (at r1 0) 0))
+        (progn (print-err (cat "[FAIL] alien --expand-macros " (nth 2 tgt) ": " (at r1 1) (at r1 2))) 1)
+        (let ((r2 (sh/exec-cmd (list lean "--file" expanded "--roots" (nth 3 tgt) "--module" name
+                                     "--typed" "--import-prelude" "--out" out) "")))
+          (if (not (fx= (at r2 0) 0))
+            (progn (print-err (cat "[FAIL] alien-lean " name ": " (at r2 1) (at r2 2))) 1)
+            (compare-one name (nth 1 tgt) out update)))))))
+
+;; Run every manifest target, returning failure count.
+(def- extract-all ((alien str) (lean str) (dir str) (tgts (list (list str))) (update bool)) -> i64
+                  (!io !fs !exec !try)
+  (if (null tgts)
+    0
+    (fx+ (extract-one alien lean dir (car tgts) update) (extract-all alien lean dir (cdr tgts) update))))
+
+;; Main CLI entry point (`--check`, `--extract`, `--regenerate`, or `--update`).
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (update (or (equal args (list "--extract"))
+                     (equal args (list "--regenerate"))
+                     (equal args (list "--update"))))
+         (alien (sh/abs-path "build/alien"))
+         (lean (sh/abs-path "build/alien-lean"))
+         (tgts (load-targets)))
+    (cond
+      ((and (not update) (not (null args)) (not (equal args (list "--check"))))
+       (progn (print-err "usage: check-ebml-extraction.aln [--check|--extract|--regenerate|--update]") 2))
+      ((or (not (sh/file-p alien)) (not (sh/file-p lean)))
+       (progn (print-err "[FAIL] missing build/alien or build/alien-lean") 1))
+      ((null tgts)
+       (progn (print-err "[FAIL] empty or missing bench/verify/ebml_checked/ebml_roots.txt") 1))
+      (else
+       (let ((fails (sh/with-temp-dir "ebml-ext"
+                      (lambda ((dir str)) (extract-all alien lean dir tgts update)))))
+         (if (fx= fails 0) 0 1))))))

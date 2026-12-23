@@ -1,0 +1,749 @@
+;;; Pure, zero-alloc, bounded linear O(n) EBML v1 (RFC 8794) + Matroska / WebM
+;;; Container Anti-CVE Validator and Canonical Single-Track Encoder
+;;; (`--caps none --strict-types`, ZERO imports, 100% tail-recursive, non-mutual
+;;; DAG scanners, Wasm32 `--wasm-no-tail-call` safe).
+;;;
+;;; Error codes: 0=ok, -1=bad flags/caps/bounds/short meta, -2=missing/trunc magic
+;;; or ID VINT, -3=malformed ID VINT (RFC 8794 s5), -4=malformed/OOB Size VINT
+;;; (RFC 8794 s6), -5=forbidden unknown-size VINT, -6=invalid EBML Header body,
+;;; -7=missing Segment or malformed Info/Tracks/TrackEntry, -8=DocType policy
+;;; violation or malformed SimpleBlock/Block/lacing, -9=limit/policy exceeded
+;;; (max-elements/max-tracks/max-depth/FLAG-REQUIRE-TRACKS), -10=trailing bytes
+;;; under FLAG-FORBID-TRAILING, -11=malformed Cluster/child framing, -12=dst small.
+;;; Flags (0..31): 1=REQUIRE-WEBM, 2=REQUIRE-MATROSKA-OR-WEBM,
+;;; 4=FORBID-UNKNOWN-SIZE, 8=REQUIRE-TRACKS, 16=FORBID-TRAILING.
+;;; Meta (10 slots): [0]=rc, [1]=doc_type_kind (1=webm,2=matroska,3=other),
+;;; [2]=ebml_read_ver, [3]=doctype_read_ver, [4]=seg_data_off, [5]=seg_end_off,
+;;; [6]=track_count, [7]=cluster_count, [8]=block_count, [9]=element_count.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module ebml_checked
+  (export ebml-flags-valid? ebml-has-magic? ebml-meta-new ebml-meta-rc
+          ebml-vint-width ebml-read-vint-id-at ebml-read-vint-size-at
+          ebml-vint-size-len ebml-write-vint-size
+          ebml-validate-into ebml-validate ebml-valid?
+          ebml-encode-webm-single-block-size ebml-encode-webm-single-block-check
+          ebml-encode-webm-single-block-into ebml-err-msg)
+
+  ;; 1. Bounds, Buffer Access, Flags & 10-Slot Metadata Helpers
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64 (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out wp b) out))
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64 (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+  (def- inc-i64 ((m !i64-vec) (i i64)) -> !i64-vec (let ((v (+ (get-i64 m i) 1))) (put-i64 m i v)))
+  (def- div-pos ((num i64) (den i64)) -> i64 (if (<= den 0) 0 (/ num den)))
+  (def- mod-pos ((num i64) (den i64)) -> i64 (if (<= den 0) 0 (mod num den)))
+  (def ebml-flags-valid? ((flags i64)) -> bool (and (>= flags 0) (<= flags 31)))
+  (def- flag-set? ((flags i64) (bit i64)) -> bool (not (= (fxand flags bit) 0)))
+  (def ebml-meta-new () -> !i64-vec (i64-vec-make 10 -1))
+  (def ebml-meta-rc ((meta &i64-vec)) -> i64 (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) meta)
+      ((>= i (i64-vec-len meta)) meta)
+      (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta))) (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10) (clear-short-meta meta)
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
+        5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
+
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; 2. RFC 8794 VINT & Primitive Decoders
+  (def ebml-vint-width ((b0 i64)) -> i64
+    (cond
+      ((or (<= b0 0) (> b0 255)) 0) ((>= b0 128) 1) ((>= b0 64) 2) ((>= b0 32) 3)
+      ((>= b0 16) 4) ((>= b0 8) 5) ((>= b0 4) 6) ((>= b0 2) 7) (t 8)))
+  (def- vint-all1 ((w i64)) -> i64
+    (case w (1 127) (2 16383) (3 2097151) (4 268435455) (5 34359738367)
+      (6 4398046511103) (7 562949953421311) (8 72057594037927935) (else 0)))
+  (def- vint-id-min ((w i64)) -> i64 (case w (1 1) (2 127) (3 16383) (4 2097151) (else 0)))
+  (def- vint-data-mask ((w i64)) -> i64 (case w (1 127) (2 63) (3 31) (4 15) (5 7) (6 3) (7 1) (else 0)))
+  (def- vint-marker ((w i64)) -> i64 (case w (1 128) (2 64) (3 32) (4 16) (5 8) (6 4) (7 2) (else 1)))
+  (def- vint-signed-bias ((w i64)) -> i64
+    (case w (1 63) (2 8191) (3 1048575) (4 134217727) (5 17179869183)
+      (6 2199023255551) (7 281474976710655) (8 36028797018963967) (else 0)))
+
+  (def- read-be4 ((buf &u8-vec) (p i64) (acc i64)) -> i64
+    (+ (* (+ (* (+ (* (+ (* acc 256) (get-u8 buf p)) 256) (get-u8 buf (+ p 1))) 256)
+             (get-u8 buf (+ p 2))) 256) (get-u8 buf (+ p 3))))
+
+  (def- read-be ((buf &u8-vec) (p i64) (n i64) (acc i64)) -> i64
+    (case n
+      (0 acc)
+      (1 (+ (* acc 256) (get-u8 buf p)))
+      (2 (+ (* (+ (* acc 256) (get-u8 buf p)) 256) (get-u8 buf (+ p 1))))
+      (3 (+ (* (+ (* (+ (* acc 256) (get-u8 buf p)) 256) (get-u8 buf (+ p 1))) 256)
+            (get-u8 buf (+ p 2))))
+      (4 (read-be4 buf p acc))
+      (5 (+ (* (read-be4 buf p acc) 256) (get-u8 buf (+ p 4))))
+      (6 (+ (* (+ (* (read-be4 buf p acc) 256) (get-u8 buf (+ p 4))) 256) (get-u8 buf (+ p 5))))
+      (7 (+ (* (+ (* (+ (* (read-be4 buf p acc) 256) (get-u8 buf (+ p 4))) 256)
+                  (get-u8 buf (+ p 5))) 256) (get-u8 buf (+ p 6))))
+      (8 (read-be4 buf (+ p 4) (read-be4 buf p acc)))
+      (else acc)))
+
+  ;; Decode RFC 8794 s5 Element ID VINT: `raw_id * 8 + width` (>0), `-2` trunc, `-3` bad.
+  (def ebml-read-vint-id-at ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (not (check-bounds (u8-vec-len buf) pos end)) (>= pos end)) -2
+      (let* ((b0 (get-u8 buf pos))
+             (w (ebml-vint-width b0)))
+        (cond
+          ((or (<= w 0) (> w 4)) -3)
+          ((< (- end pos) w) -2)
+          (t
+           (let* ((rem (- w 1))
+                  (data (read-be buf (+ pos 1) rem (fxand b0 (vint-data-mask w))))
+                  (raw (read-be buf (+ pos 1) rem b0)))
+             (if (or (< data (vint-id-min w)) (>= data (vint-all1 w))) -3 (+ (* raw 8) w))))))))
+
+  ;; Packed RFC 8794 s6 Data Size VINT: `val * 16 + w` (>=1), `-100 - w` unknown, `-4` bad.
+  (def- read-size-packed ((buf &u8-vec) (pos i64) (end i64) (max-size-len i64)) -> i64
+    (if (or (not (check-bounds (u8-vec-len buf) pos end))
+            (>= pos end) (< max-size-len 1) (> max-size-len 8)) -4
+      (let* ((b0 (get-u8 buf pos))
+             (w (ebml-vint-width b0)))
+        (if (or (<= w 0) (> w max-size-len) (< (- end pos) w)) -4
+          (let ((val (read-be buf (+ pos 1) (- w 1) (fxand b0 (vint-data-mask w)))))
+            (if (= val (vint-all1 w)) (- -100 w) (+ (* val 16) w)))))))
+
+  ;; Decode RFC 8794 s6 Data Size VINT: size (>=0), `-100` unknown-size, or `-4` bad.
+  (def ebml-read-vint-size-at ((buf &u8-vec) (pos i64) (end i64) (max-size-len i64)) -> i64
+    (let ((r (read-size-packed buf pos end max-size-len)))
+      (cond ((= r -4) -4) ((< r -100) -100) (t (div-pos r 16)))))
+
+  (def- read-ebml-uint ((buf &u8-vec) (pos i64) (slen i64)) -> i64
+    (cond
+      ((or (< slen 0) (> slen 8)) -1)
+      ((= slen 0) 0)
+      ((and (= slen 8) (>= (get-u8 buf pos) 16)) -1)
+      (t (read-be buf pos slen 0))))
+
+  (def ebml-has-magic? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (check-bounds (u8-vec-len buf) pos end)
+         (>= (- end pos) 4)
+         (= (get-u8 buf pos) 26) (= (get-u8 buf (+ pos 1)) 69)
+         (= (get-u8 buf (+ pos 2)) 223) (= (get-u8 buf (+ pos 3)) 163)))
+
+  ;; 3. EBML Header & DocType Validation
+  (def- ascii-printable-loop ((buf &u8-vec) (pos i64) (i i64) (n i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (>= i n))
+      ((>= i n) t)
+      (t
+       (let ((c (get-u8 buf (+ pos i))))
+         (if (or (< c 32) (> c 126)) nil (ascii-printable-loop buf pos (+ i 1) n (- rem 1)))))))
+
+  (def- classify-doctype ((buf &u8-vec) (pos i64) (slen i64)) -> i64
+    (cond
+      ((<= slen 0) -6)
+      ((not (ascii-printable-loop buf pos 0 slen slen)) -6)
+      ((and (= slen 4) (= (read-be buf pos 4 0) 2003133037)) 1)
+      ((and (= slen 8) (= (read-be buf pos 4 0) 1835103346)
+            (= (read-be buf (+ pos 4) 4 0) 1869835105)) 2)
+      (t 3)))
+
+  (def- hdr-child-bit ((id i64)) -> i64
+    (case id (17030 1) (17143 2) (17138 4) (17139 8) (17026 16) (17031 32) (17029 64) (else 0)))
+
+  (def- hdr-child-bad? ((id i64) (v i64) (dk i64) (sz i64)) -> bool
+    (case id
+      (17030 (not (= v 1))) (17143 (not (= v 1))) (17138 (not (= v 4)))
+      (17139 (or (< v 1) (> v 8))) (17026 (< dk 0)) (17031 (<= v 0))
+      (17029 (<= v 0)) (191 (not (= sz 4))) (else nil)))
+
+  (def- scan-ebml-header-loop ((buf &u8-vec) (cur i64) (hend i64) (max-elems i64)
+                               (max-depth i64) (seen i64) (dt-kind i64) (erv i64)
+                               (dtv i64) (dtrv i64) (msl i64) (ec i64)
+                               (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur hend)
+       (if (or (not (flag-set? seen 16)) (<= dtv 0) (<= dtrv 0) (> dtrv dtv))
+         (meta-fail meta -6)
+         (meta-write meta 0 dt-kind erv dtrv msl hend 0 0 0 ec)))
+      ((<= rem 0) (meta-fail meta -6))
+      ((or (< max-depth 2) (>= ec max-elems)) (meta-fail meta -9))
+      (t
+       (let ((idr (ebml-read-vint-id-at buf cur hend)))
+         (if (< idr 0)
+           (meta-fail meta idr)
+           (let* ((id (div-pos idr 8))
+                  (sp (+ cur (fxand idr 7)))
+                  (szr (read-size-packed buf sp hend 8)))
+             (cond
+               ((< szr -100) (meta-fail meta -5))
+               ((< szr 0) (meta-fail meta -4))
+               (t
+                (let ((dp (+ sp (fxand szr 15)))
+                      (sz (div-pos szr 16)))
+                  (if (> sz (- hend dp))
+                    (meta-fail meta -6)
+                    (let* ((v (if (or (= id 17030) (= id 17143) (= id 17138)
+                                      (= id 17139) (= id 17031) (= id 17029))
+                                (read-ebml-uint buf dp sz) 0))
+                           (dk (if (= id 17026) (classify-doctype buf dp sz) dt-kind))
+                           (bit (hdr-child-bit id)))
+                      (if (or (and (> bit 0) (flag-set? seen bit)) (hdr-child-bad? id v dk sz))
+                        (meta-fail meta -6)
+                        (scan-ebml-header-loop buf (+ dp sz) hend max-elems max-depth
+                                               (fxor seen bit) dk
+                                               (if (= id 17143) v erv) (if (= id 17031) v dtv)
+                                               (if (= id 17029) v dtrv) (if (= id 17139) v msl)
+                                               (+ ec 1) meta (- rem 1))))))))))))))
+
+  ;; 4. SimpleBlock / Block Framing & Lacing (Modes 0/1/2/3)
+  (def- scan-xiph-lacing ((buf &u8-vec) (cur i64) (bend i64) (left i64)
+                          (sum i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= left 0) (if (<= sum (- bend cur)) 0 -8))
+      ((<= rem 0) -8)
+      ((>= cur bend) -8)
+      (t
+       (let ((b (get-u8 buf cur)))
+         (if (> b (- (- bend (+ cur 1)) sum)) -8
+           (scan-xiph-lacing buf (+ cur 1) bend (if (= b 255) left (- left 1))
+                             (+ sum b) (- rem 1)))))))
+
+  (def- ebml-lacing-step ((buf &u8-vec) (cur i64) (bend i64) (prev i64) (first bool)) -> i64
+    (let ((szr (read-size-packed buf cur bend 8)))
+      (if (< szr 0) -8
+        (let* ((val (div-pos szr 16))
+               (w (fxand szr 15))
+               (fsize (if first val (+ prev (- val (vint-signed-bias w))))))
+          (if (< fsize 0) -8 (+ (* fsize 16) w))))))
+
+  (def- scan-ebml-lacing ((buf &u8-vec) (cur i64) (bend i64) (left i64)
+                          (prev i64) (sum i64) (first bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= left 0) (if (<= sum (- bend cur)) 0 -8))
+      ((<= rem 0) -8)
+      ((>= cur bend) -8)
+      (t
+       (let ((st (ebml-lacing-step buf cur bend prev first)))
+         (if (< st 0) -8
+           (let ((fsize (div-pos st 16))
+                 (nxt (+ cur (fxand st 15))))
+             (if (> fsize (- (- bend nxt) sum)) -8
+               (scan-ebml-lacing buf nxt bend (- left 1) fsize (+ sum fsize) nil (- rem 1)))))))))
+
+  (def- validate-simpleblock-body ((buf &u8-vec) (bstart i64) (bend i64)
+                                   (max-block-bytes i64)) -> i64
+    (let ((blen (- bend bstart)))
+      (if (or (< blen 4) (> blen max-block-bytes)) -8
+        (let ((tn (ebml-read-vint-size-at buf bstart bend 8)))
+          (if (<= tn 0) -8
+            (let* ((tw (ebml-vint-width (get-u8 buf bstart)))
+                   (he (+ (+ bstart tw) 3)))
+              (if (> he bend) -8
+                (let ((lace (fxand (fxshr (get-u8 buf (+ (+ bstart tw) 2)) 1) 3)))
+                  (cond
+                    ((= lace 0) 0)
+                    ((>= he bend) -8)
+                    ((= lace 1)
+                     (scan-xiph-lacing buf (+ he 1) bend (get-u8 buf he) 0 (- bend (+ he 1))))
+                    ((= lace 2)
+                     (if (= (mod-pos (- bend (+ he 1)) (+ (get-u8 buf he) 1)) 0) 0 -8))
+                    (t (scan-ebml-lacing buf (+ he 1) bend (get-u8 buf he)
+                                         0 0 t (- bend (+ he 1)))))))))))))
+
+  ;; 5. Non-Mutual Acyclic Container Scanners (Info, TrackEntry, Tracks, BlockGroup, Cluster, Segment)
+  (def- info-child-bad? ((buf &u8-vec) (id i64) (dp i64) (sz i64)) -> bool
+    (case id
+      (2807729 (<= (read-ebml-uint buf dp sz) 0))
+      (17545 (and (not (= sz 0)) (not (= sz 4)) (not (= sz 8))))
+      (191 (not (= sz 4))) (else nil)))
+
+  (def- scan-info-loop ((buf &u8-vec) (cur i64) (iend i64) (msl i64)
+                        (max-elems i64) (max-depth i64)
+                        (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur iend) meta)
+      ((<= rem 0) (meta-fail meta -11))
+      ((or (< max-depth 3) (>= (get-i64 meta 9) max-elems)) (meta-fail meta -9))
+      (t
+       (let ((idr (ebml-read-vint-id-at buf cur iend)))
+         (if (< idr 0)
+           (meta-fail meta idr)
+           (let* ((id (div-pos idr 8))
+                  (sp (+ cur (fxand idr 7)))
+                  (szr (read-size-packed buf sp iend msl)))
+             (cond
+               ((< szr -100) (meta-fail meta -5))
+               ((< szr 0) (meta-fail meta -4))
+               (t
+                (let ((dp (+ sp (fxand szr 15)))
+                      (sz (div-pos szr 16)))
+                  (cond
+                    ((> sz (- iend dp)) (meta-fail meta -11))
+                    ((info-child-bad? buf id dp sz) (meta-fail meta -7))
+                    (t
+                     (scan-info-loop buf (+ dp sz) iend msl max-elems max-depth
+                                     (inc-i64 meta 9) (- rem 1)))))))))))))
+
+  (def- te-child-bit ((id i64)) -> i64
+    (case id (215 1) (131 2) (134 4) (else 0)))
+
+  (def- te-child-bad? ((id i64) (seen i64) (v i64) (sz i64)) -> bool
+    (case id
+      (215 (or (flag-set? seen 1) (= sz 0) (<= v 0)))
+      (131 (or (= sz 0) (< v 1) (> v 254)))
+      (134 (<= sz 0))
+      (29637 (or (= sz 0) (<= v 0)))
+      (2352003 (< v 0))
+      (2306383 (and (not (= sz 0)) (not (= sz 4)) (not (= sz 8))))
+      (191 (not (= sz 4))) (else nil)))
+
+  (def- scan-track-entry-loop ((buf &u8-vec) (cur i64) (tend i64) (msl i64)
+                               (max-elems i64) (max-depth i64) (seen i64) (tn i64)
+                               (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur tend)
+       (if (or (<= tn 0) (not (flag-set? seen 2)) (not (flag-set? seen 4)))
+         (meta-fail meta -7)
+         (put-i64 meta 5 tn)))
+      ((<= rem 0) (meta-fail meta -11))
+      ((or (< max-depth 4) (>= (get-i64 meta 9) max-elems)) (meta-fail meta -9))
+      (t
+       (let ((idr (ebml-read-vint-id-at buf cur tend)))
+         (if (< idr 0)
+           (meta-fail meta idr)
+           (let* ((id (div-pos idr 8))
+                  (sp (+ cur (fxand idr 7)))
+                  (szr (read-size-packed buf sp tend msl)))
+             (cond
+               ((< szr -100) (meta-fail meta -5))
+               ((< szr 0) (meta-fail meta -4))
+               (t
+                (let ((dp (+ sp (fxand szr 15)))
+                      (sz (div-pos szr 16)))
+                  (if (> sz (- tend dp))
+                    (meta-fail meta -11)
+                    (let* ((v (if (or (= id 215) (= id 131) (= id 29637) (= id 2352003))
+                                (read-ebml-uint buf dp sz) 0))
+                           ((m1 !i64-vec) (inc-i64 meta 9)))
+                      (if (te-child-bad? id seen v sz)
+                        (meta-fail m1 -7)
+                        (scan-track-entry-loop buf (+ dp sz) tend msl max-elems max-depth
+                                               (fxor seen (te-child-bit id))
+                                               (if (= id 215) v tn) m1 (- rem 1))))))))))))))
+
+  (def- step-tracks-child ((buf &u8-vec) (id i64) (dp i64) (nxt i64) (msl i64)
+                           (max-elems i64) (max-tracks i64) (max-depth i64)
+                           (seen-tracks i64) (m1 !i64-vec) (sz i64)) -> !i64-vec
+    (cond
+      ((= id 174)
+       (if (or (>= (get-i64 m1 6) max-tracks) (< sz 0))
+         (meta-fail m1 (if (< sz 0) -4 -9))
+         (let (((m2 !i64-vec) (scan-track-entry-loop buf dp nxt msl max-elems max-depth 0 0 m1 sz)))
+           (if (< (get-i64 m2 0) 0) m2
+             (let ((tn (get-i64 m2 5)))
+               (if (and (< tn 60) (not (= (fxand seen-tracks (fxshl 1 tn)) 0)))
+                 (meta-fail m2 -7)
+                 (put-i64 (inc-i64 m2 6) 5
+                          (if (< tn 60) (fxor seen-tracks (fxshl 1 tn)) seen-tracks))))))))
+      ((and (= id 191) (not (= sz 4))) (meta-fail m1 -7))
+      (t (put-i64 m1 5 seen-tracks))))
+
+  (def- scan-tracks-loop ((buf &u8-vec) (cur i64) (tend i64) (msl i64)
+                          (max-elems i64) (max-tracks i64) (max-depth i64)
+                          (seen-tracks i64) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur tend) (put-i64 meta 5 seen-tracks))
+      ((<= rem 0) (meta-fail meta -11))
+      ((or (< max-depth 3) (>= (get-i64 meta 9) max-elems)) (meta-fail meta -9))
+      (t
+       (let ((idr (ebml-read-vint-id-at buf cur tend)))
+         (if (< idr 0)
+           (meta-fail meta idr)
+           (let* ((id (div-pos idr 8))
+                  (sp (+ cur (fxand idr 7)))
+                  (szr (read-size-packed buf sp tend msl)))
+             (cond
+               ((< szr -100) (meta-fail meta -5))
+               ((< szr 0) (meta-fail meta -4))
+               (t
+                (let ((dp (+ sp (fxand szr 15)))
+                      (sz (div-pos szr 16)))
+                  (if (> sz (- tend dp))
+                    (meta-fail meta -11)
+                    (let* ((nxt (+ dp sz))
+                           ((m2 !i64-vec) (step-tracks-child buf id dp nxt msl max-elems max-tracks
+                                                             max-depth seen-tracks (inc-i64 meta 9) sz)))
+                      (if (< (get-i64 m2 0) 0) m2
+                        (scan-tracks-loop buf nxt tend msl max-elems max-tracks max-depth
+                                          (get-i64 m2 5) m2 (- rem 1))))))))))))))
+
+  (def- scan-blockgroup-loop ((buf &u8-vec) (cur i64) (bg-end i64) (msl i64)
+                              (max-elems i64) (max-depth i64) (max-block-bytes i64)
+                              (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur bg-end) meta)
+      ((<= rem 0) (meta-fail meta -11))
+      ((or (< max-depth 4) (>= (get-i64 meta 9) max-elems)) (meta-fail meta -9))
+      (t
+       (let ((idr (ebml-read-vint-id-at buf cur bg-end)))
+         (if (< idr 0)
+           (meta-fail meta idr)
+           (let* ((id (div-pos idr 8))
+                  (sp (+ cur (fxand idr 7)))
+                  (szr (read-size-packed buf sp bg-end msl)))
+             (cond
+               ((< szr -100) (meta-fail meta -5))
+               ((< szr 0) (meta-fail meta -4))
+               (t
+                (let ((dp (+ sp (fxand szr 15)))
+                      (sz (div-pos szr 16)))
+                  (if (> sz (- bg-end dp))
+                    (meta-fail meta -11)
+                    (let* ((nxt (+ dp sz))
+                           ((m1 !i64-vec) (inc-i64 meta 9))
+                           (br (if (= id 161) (validate-simpleblock-body buf dp nxt max-block-bytes) 0)))
+                      (cond
+                        ((< br 0) (meta-fail m1 br))
+                        ((and (or (= id 155) (= id 251)) (> sz 8)) (meta-fail m1 -11))
+                        (t (scan-blockgroup-loop buf nxt bg-end msl max-elems max-depth max-block-bytes
+                                                 (if (= id 161) (inc-i64 m1 8) m1) (- rem 1)))))))))))))))
+
+  (def- seg-level-id? ((id i64)) -> bool
+    (or (= id 524531317) (= id 357149030) (= id 374648427) (= id 475249515)
+        (= id 290298740) (= id 272869232) (= id 307544935) (= id 423732329)))
+
+  (def- scan-cluster-loop ((buf &u8-vec) (cur i64) (cl-end i64) (msl i64)
+                           (max-elems i64) (max-depth i64) (max-block-bytes i64)
+                           (unk-size bool) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur cl-end) (put-i64 meta 5 cur))
+      ((<= rem 0) (meta-fail meta -11))
+      (t
+       (let ((idr (ebml-read-vint-id-at buf cur cl-end)))
+         (if (< idr 0)
+           (meta-fail meta idr)
+           (let ((id (div-pos idr 8))
+                 (sp (+ cur (fxand idr 7))))
+             (cond
+               ((and unk-size (seg-level-id? id)) (put-i64 meta 5 cur))
+               ((or (< max-depth 3) (>= (get-i64 meta 9) max-elems)) (meta-fail meta -9))
+               (t
+                (let ((szr (read-size-packed buf sp cl-end msl)))
+                  (cond
+                    ((< szr -100) (meta-fail meta -5))
+                    ((< szr 0) (meta-fail meta -4))
+                    (t
+                     (let ((dp (+ sp (fxand szr 15)))
+                           (sz (div-pos szr 16)))
+                       (if (> sz (- cl-end dp))
+                         (meta-fail meta -11)
+                         (let* ((nxt (+ dp sz))
+                                ((m1 !i64-vec) (inc-i64 meta 9)))
+                           (cond
+                             ((= id 163)
+                              (let ((br (validate-simpleblock-body buf dp nxt max-block-bytes)))
+                                (if (< br 0) (meta-fail m1 br)
+                                  (scan-cluster-loop buf nxt cl-end msl max-elems max-depth max-block-bytes
+                                                     unk-size (inc-i64 m1 8) (- rem 1)))))
+                             ((= id 160)
+                              (let (((m2 !i64-vec) (scan-blockgroup-loop buf dp nxt msl max-elems max-depth
+                                                                         max-block-bytes m1 sz)))
+                                (if (< (get-i64 m2 0) 0) m2
+                                  (scan-cluster-loop buf nxt cl-end msl max-elems max-depth max-block-bytes
+                                                     unk-size m2 (- rem 1)))))
+                             ((or (and (= id 231) (> sz 8)) (and (= id 191) (not (= sz 4))))
+                              (meta-fail m1 -11))
+                             (t (scan-cluster-loop buf nxt cl-end msl max-elems max-depth max-block-bytes
+                                                   unk-size m1 (- rem 1))))))))))))))))))
+
+  (def- step-segment-child ((buf &u8-vec) (id i64) (dp i64) (nxt i64) (sz i64) (unk bool)
+                            (msl i64) (max-elems i64) (max-tracks i64) (max-depth i64)
+                            (max-block-bytes i64) (seen-tracks i64) (m1 !i64-vec)) -> !i64-vec
+    (cond
+      ((= id 524531317)
+       (if (< nxt dp) (meta-fail m1 -4)
+         (let (((m2 !i64-vec) (scan-cluster-loop buf dp nxt msl max-elems max-depth
+                                                 max-block-bytes unk m1 (- nxt dp))))
+           (if (< (get-i64 m2 0) 0) m2
+             (let ((cn (if unk (get-i64 m2 5) nxt)))
+               (put-i64 (put-i64 (inc-i64 m2 7) 4 cn) 5 seen-tracks))))))
+      ((< sz 0) (meta-fail m1 -4))
+      ((= id 357149030)
+       (let (((m2 !i64-vec) (scan-info-loop buf dp nxt msl max-elems max-depth m1 sz)))
+         (if (< (get-i64 m2 0) 0) m2 (put-i64 (put-i64 m2 4 nxt) 5 seen-tracks))))
+      ((= id 374648427)
+       (let (((m2 !i64-vec) (scan-tracks-loop buf dp nxt msl max-elems max-tracks max-depth
+                                              seen-tracks m1 sz)))
+         (if (< (get-i64 m2 0) 0) m2 (put-i64 m2 4 nxt))))
+      ((and (= id 191) (not (= sz 4))) (meta-fail m1 -7))
+      (t (put-i64 (put-i64 m1 4 nxt) 5 seen-tracks))))
+
+  (def- scan-segment-loop ((buf &u8-vec) (cur i64) (sdata i64) (seg-end i64) (total-end i64)
+                           (flags i64) (msl i64) (max-elems i64) (max-tracks i64)
+                           (max-depth i64) (max-block-bytes i64) (seen-tracks i64)
+                           (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur seg-end)
+       (cond
+         ((and (flag-set? flags 8) (= (get-i64 meta 6) 0)) (meta-fail meta -9))
+         ((and (flag-set? flags 16) (< seg-end total-end)) (meta-fail meta -10))
+         (t (put-i64 (put-i64 (put-i64 meta 0 0) 4 sdata) 5 seg-end))))
+      ((<= rem 0) (meta-fail meta -7))
+      ((or (< max-depth 2) (>= (get-i64 meta 9) max-elems)) (meta-fail meta -9))
+      (t
+       (let ((idr (ebml-read-vint-id-at buf cur seg-end)))
+         (if (< idr 0)
+           (meta-fail meta idr)
+           (let* ((id (div-pos idr 8))
+                  (sp (+ cur (fxand idr 7)))
+                  (szr (read-size-packed buf sp seg-end msl)))
+             (cond
+               ((= szr -4) (meta-fail meta -4))
+               ((and (< szr -100) (or (not (= id 524531317)) (flag-set? flags 4))) (meta-fail meta -5))
+               (t
+                (let* ((unk (< szr -100))
+                       (dp (+ sp (if unk (- -100 szr) (fxand szr 15))))
+                       (sz (if unk -1 (div-pos szr 16))))
+                  (if (and (not unk) (> sz (- seg-end dp)))
+                    (meta-fail meta -4)
+                    (let* ((nxt (if unk seg-end (+ dp sz)))
+                           ((m2 !i64-vec) (step-segment-child buf id dp nxt sz unk msl max-elems
+                                                              max-tracks max-depth max-block-bytes
+                                                              seen-tracks (inc-i64 meta 9))))
+                      (if (< (get-i64 m2 0) 0) m2
+                        (scan-segment-loop buf (get-i64 m2 4) sdata seg-end total-end flags msl
+                                           max-elems max-tracks max-depth max-block-bytes
+                                           (get-i64 m2 5) m2 (- rem 1))))))))))))))
+
+  ;; Zero-alloc EBML v1 + Matroska/WebM validator populating all 10 slots of `meta`.
+  (def ebml-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                           (max-elements i64) (max-tracks i64) (max-depth i64)
+                           (max-block-bytes i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end)) (not (ebml-flags-valid? flags))
+           (<= max-elements 0) (<= max-tracks 0) (<= max-depth 0) (<= max-block-bytes 0))
+       (meta-fail meta -1))
+      ((or (not (ebml-has-magic? buf pos end)) (>= (+ pos 4) end)) (meta-fail meta -2))
+      (t
+       (let ((hsr (read-size-packed buf (+ pos 4) end 8)))
+         (cond
+           ((< hsr -100) (meta-fail meta -5))
+           ((< hsr 0) (meta-fail meta -4))
+           (t
+            (let ((hdata (+ (+ pos 4) (fxand hsr 15)))
+                  (hs (div-pos hsr 16)))
+              (if (> hs (- end hdata))
+                (meta-fail meta -4)
+                (let* ((hend (+ hdata hs))
+                       ((m1 !i64-vec) (scan-ebml-header-loop buf hdata hend max-elements max-depth
+                                                             0 0 1 1 1 8 1 meta hs)))
+                  (if (< (get-i64 m1 0) 0) m1
+                    (let ((dk (get-i64 m1 1))
+                          (msl (get-i64 m1 4))
+                          (ec (get-i64 m1 9)))
+                      (cond
+                        ((and (flag-set? flags 1) (not (= dk 1))) (meta-fail m1 -8))
+                        ((and (flag-set? flags 2) (not (= dk 1)) (not (= dk 2))) (meta-fail m1 -8))
+                        ((>= hend end) (meta-fail m1 -7))
+                        (t
+                         (let ((sidr (ebml-read-vint-id-at buf hend end)))
+                           (if (< sidr 0) (meta-fail m1 sidr)
+                             (let ((sid (div-pos sidr 8))
+                                   (sp (+ hend (fxand sidr 7))))
+                               (cond
+                                 ((not (= sid 408125543)) (meta-fail m1 -7))
+                                 ((>= ec max-elements) (meta-fail m1 -9))
+                                 (t
+                                  (let ((ssr (read-size-packed buf sp end msl)))
+                                    (cond
+                                      ((= ssr -4) (meta-fail m1 -4))
+                                      ((and (< ssr -100) (flag-set? flags 4)) (meta-fail m1 -5))
+                                      (t
+                                       (let* ((sunk (< ssr -100))
+                                              (sdata (+ sp (if sunk (- -100 ssr) (fxand ssr 15))))
+                                              (ss (if sunk -1 (div-pos ssr 16))))
+                                         (if (and (not sunk) (> ss (- end sdata)))
+                                           (meta-fail m1 -4)
+                                           (let ((send (if sunk end (+ sdata ss))))
+                                             (if (< send sdata) (meta-fail m1 -4)
+                                               (scan-segment-loop buf sdata sdata send end flags msl
+                                                                  max-elements max-tracks max-depth
+                                                                  max-block-bytes 0 (inc-i64 m1 9)
+                                                                  (- send sdata)))))))))))))))))))))))))))
+
+  (def ebml-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                      (max-elements i64) (max-tracks i64) (max-depth i64)
+                      (max-block-bytes i64)) -> i64
+    (ebml-meta-rc
+      (ebml-validate-into buf pos end flags max-elements max-tracks max-depth
+                          max-block-bytes (ebml-meta-new))))
+
+  (def ebml-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                    (max-elements i64) (max-tracks i64) (max-depth i64)
+                    (max-block-bytes i64)) -> bool
+    (= (ebml-validate buf pos end flags max-elements max-tracks max-depth max-block-bytes) 0))
+
+  ;; 6. Canonical Zero-Alloc Minimal WebM/Matroska Single-Track Encoder & Diagnostics
+  (def ebml-vint-size-len ((val i64)) -> i64
+    (cond
+      ((< val 0) -1) ((<= val 126) 1) ((<= val 16382) 2) ((<= val 2097150) 3)
+      ((<= val 268435454) 4) ((<= val 34359738366) 5) ((<= val 4398046511102) 6)
+      ((<= val 562949953421310) 7) ((<= val 72057594037927934) 8) (t -1)))
+
+  (def- write-be-loop ((dst !u8-vec) (wp i64) (val i64) (i i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) dst)
+      ((< i 0) dst)
+      (t (write-be-loop (put-u8 dst (+ wp i) (fxand val 255)) wp (fxshr val 8) (- i 1) (- rem 1)))))
+
+  (def ebml-write-vint-size ((dst !u8-vec) (wp i64) (val i64)) -> !u8-vec
+    (let ((w (ebml-vint-size-len val)))
+      (if (<= w 0) dst
+        (let* (((d1 !u8-vec) (write-be-loop dst wp val (- w 1) w))
+               (b0 (fxor (get-u8 d1 wp) (vint-marker w))))
+          (put-u8 d1 wp b0)))))
+
+  (def- put-be32 ((dst !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 (put-u8 (put-u8 dst wp (fxand (fxshr v 24) 255))
+                            (+ wp 1) (fxand (fxshr v 16) 255))
+                    (+ wp 2) (fxand (fxshr v 8) 255))
+            (+ wp 3) (fxand v 255)))
+
+  (def- put-be16 ((dst !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 dst wp (fxand (fxshr v 8) 255)) (+ wp 1) (fxand v 255)))
+
+  (def- copy-u8-loop ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64)
+                      (i i64) (n i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) dst)
+      ((>= i n) dst)
+      (t (copy-u8-loop (put-u8 dst (+ doff i) (get-u8 src (+ soff i)))
+                       doff src soff (+ i 1) n (- rem 1)))))
+
+  (def ebml-encode-webm-single-block-size ((doctype-kind i64) (codec-kind i64) (pay-len i64)) -> i64
+    (if (or (and (not (= doctype-kind 1)) (not (= doctype-kind 2)))
+            (and (not (= codec-kind 1)) (not (= codec-kind 2)))
+            (< pay-len 0) (> pay-len 67108864))
+      -1
+      (let* ((hdr-total (if (= doctype-kind 1) 36 40))
+             (tracks-total (if (= codec-kind 1) 24 25))
+             (sb-body (+ 4 pay-len))
+             (cl-body (+ (+ 4 (ebml-vint-size-len sb-body)) sb-body))
+             (seg-body (+ (+ (+ 16 tracks-total) (ebml-vint-size-len cl-body)) cl-body)))
+        (+ (+ (+ hdr-total 4) (ebml-vint-size-len seg-body)) seg-body))))
+
+  (def ebml-encode-webm-single-block-check ((dst-len i64) (wp i64) (doctype-kind i64)
+                                            (codec-kind i64) (pay-buf-len i64)
+                                            (pay-off i64) (pay-len i64)) -> i64
+    (let ((need (ebml-encode-webm-single-block-size doctype-kind codec-kind pay-len)))
+      (cond
+        ((or (< need 0) (< dst-len 0) (< wp 0) (> wp dst-len)
+             (not (check-span pay-buf-len pay-off pay-len))) -1)
+        ((> need (- dst-len wp)) -12)
+        (t need))))
+
+  (def- write-ebml-header ((dst !u8-vec) (wp i64) (doctype-kind i64)) -> !u8-vec
+    (let* (((d1 !u8-vec) (ebml-write-vint-size (put-be32 dst wp 440786851) (+ wp 4)
+                                               (if (= doctype-kind 1) 31 35)))
+           ((d2 !u8-vec) (put-be32 (put-be32 (put-be32 (put-be32 d1 (+ wp 5) 1116111105)
+                                                       (+ wp 9) 1123516673)
+                                             (+ wp 13) 1123188996)
+                                   (+ wp 17) 1123254536))
+           ((d3 !u8-vec) (put-be16 d2 (+ wp 21) 17026))
+           ((d4 !u8-vec) (if (= doctype-kind 1)
+                           (put-be32 (put-u8 d3 (+ wp 23) 132) (+ wp 24) 2003133037)
+                           (put-be32 (put-be32 (put-u8 d3 (+ wp 23) 136) (+ wp 24) 1835103346)
+                                     (+ wp 28) 1869835105)))
+           (vo (+ wp (if (= doctype-kind 1) 28 32))))
+      (put-be32 (put-be32 d4 vo 1116176644) (+ vo 4) 1116045570)))
+
+  (def- write-info-tracks ((dst !u8-vec) (wp i64) (codec-kind i64)) -> !u8-vec
+    (let* (((d1 !u8-vec) (put-be32 (put-u8 (put-be32 dst wp 357149030) (+ wp 4) 135) (+ wp 5) 718778755))
+           ((d2 !u8-vec) (put-u8 (put-u8 (put-u8 d1 (+ wp 9) 15) (+ wp 10) 66) (+ wp 11) 64))
+           (tp (+ wp 12))
+           (tb (if (= codec-kind 1) 17 18))
+           ((d3 !u8-vec) (put-u8 (put-u8 (put-u8 (put-be32 d2 tp 374648427) (+ tp 4) (+ 130 tb))
+                                         (+ tp 5) 174) (+ tp 6) (+ 128 tb)))
+           ((d4 !u8-vec) (put-be32 (put-u8 (put-u8 (put-u8 d3 (+ tp 7) 215) (+ tp 8) 129) (+ tp 9) 1)
+                                   (+ tp 10) 1942323457))
+           ((d5 !u8-vec) (put-u8 (put-u8 (put-u8 d4 (+ tp 14) 131) (+ tp 15) 129) (+ tp 16) codec-kind))
+           (cp (+ tp 17)))
+      (if (= codec-kind 1)
+        (put-u8 (put-be32 (put-u8 (put-u8 d5 cp 134) (+ cp 1) 133) (+ cp 2) 1449088592) (+ cp 6) 57)
+        (put-be16 (put-be32 (put-u8 (put-u8 d5 cp 134) (+ cp 1) 134) (+ cp 2) 1096765264) (+ cp 6) 21843))))
+
+  (def ebml-encode-webm-single-block-into ((dst !u8-vec) (wp i64) (doctype-kind i64)
+                                           (codec-kind i64) (pay &u8-vec)
+                                           (pay-off i64) (pay-len i64)) -> !u8-vec
+    (if (< (ebml-encode-webm-single-block-check (u8-vec-len dst) wp doctype-kind codec-kind
+                                                (u8-vec-len pay) pay-off pay-len) 0)
+      dst
+      (let* ((hdr-total (if (= doctype-kind 1) 36 40))
+             (tracks-total (if (= codec-kind 1) 24 25))
+             (sb-body (+ 4 pay-len))
+             (sb-sw (ebml-vint-size-len sb-body))
+             (cl-body (+ (+ 4 sb-sw) sb-body))
+             (cl-sw (ebml-vint-size-len cl-body))
+             (seg-body (+ (+ (+ 16 tracks-total) cl-sw) cl-body))
+             (seg-sw (ebml-vint-size-len seg-body))
+             (sp (+ wp hdr-total))
+             ((d1 !u8-vec) (ebml-write-vint-size (put-be32 (write-ebml-header dst wp doctype-kind) sp 408125543)
+                                                 (+ sp 4) seg-body))
+             (ip (+ (+ sp 4) seg-sw))
+             (cp (+ (+ ip 12) tracks-total))
+             ((d2 !u8-vec) (ebml-write-vint-size (put-be32 (write-info-tracks d1 ip codec-kind) cp 524531317)
+                                                 (+ cp 4) cl-body))
+             (tp (+ (+ cp 4) cl-sw))
+             (sbp (+ tp 3))
+             ((d3 !u8-vec) (ebml-write-vint-size (put-u8 (put-u8 (put-u8 (put-u8 d2 tp 231) (+ tp 1) 129)
+                                                                 (+ tp 2) 0) sbp 163)
+                                                 (+ sbp 1) sb-body))
+             (bhp (+ (+ sbp 1) sb-sw))
+             (prem (if (< pay-len 0) 0 pay-len)))
+        (copy-u8-loop (put-be32 d3 bhp 2164260992) (+ bhp 4) pay pay-off 0 pay-len prem))))
+
+  (def ebml-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok") (-1 "invalid policy flags, caps, bounds, or short metadata")
+      (-2 "missing or truncated EBML header magic or element ID VINT")
+      (-3 "malformed EBML element ID VINT") (-4 "malformed or out-of-bounds EBML data size VINT")
+      (-5 "forbidden unknown-size EBML VINT") (-6 "invalid EBML header body")
+      (-7 "missing segment or malformed info/tracks/track-entry")
+      (-8 "doctype policy violation or malformed block/lacing")
+      (-9 "resource or policy limit exceeded") (-10 "trailing bytes after bounded segment")
+      (-11 "malformed cluster or child container framing") (-12 "encoder destination buffer too small")
+      (else "unknown ebml error"))))
