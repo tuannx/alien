@@ -1022,3 +1022,94 @@
   (let ((a (xa-be-leaf-iv-selftest)) (b (xa-be-leaf-unify-selftest)) (c (xa-be-leaf-replay-selftest)) (d (xa-be-leaf-verify-selftest))
         (e (xa-be-leaf-backend-selftest)) (f (xa-be-leaf-partc-selftest)))
     (cat "OK iv=" a " unify=" b " replay=" c " verify=" d " backend=" e " partc=" f)))
+
+;; Build `n` synthetic `(dst-vid . src-vid)` edge copy pairs `((base+i) . (sbase+i))` and locations into `lm`.
+(def- xa-air-ra-st-wide-ec (i n dbase sbase pairs lm)
+  (if (fx>= i n)
+    (cons (reverse pairs) lm)
+    (let ((dv (fx+ dbase i)) (sv (fx+ sbase i)))
+      (xa-air-ra-st-wide-ec (fx+ i 1) n dbase sbase (cons (cons dv sv) pairs)
+        (put (put lm dv (list 'raw-slot (fx+ i 100))) sv (list 'raw-slot (fx+ i 400)))))))
+
+;; Build a wide `n`-copy mixed cycle+chain location pair list `(dst . src)` to exercise `xa-air-ra-parcopy-wl` (`P > 8`).
+(def- xa-air-ra-st-wide-loc-pairs (i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((d (list 'raw-slot i))
+          (s (cond ((fx< i 3) (list 'raw-slot (mod (fx+ i 1) 3)))
+                   ((fx< i 6) (list 'raw-slot (fx+ 3 (mod (fx- i 2) 3))))
+                   (t (list 'raw-slot (fx+ i 1))))))
+      (xa-air-ra-st-wide-loc-pairs (fx+ i 1) n (cons (cons d s) acc)))))
+
+;; Verify every sequentialized move in `movs` is well-formed `(mov d s)` with `d != s` and zero mem-to-mem moves.
+(def- xa-air-ra-st-movs-ok-p (movs)
+  (cond
+    ((null movs) t)
+    ((and (pairp (car movs)) (eq (car (car movs)) 'mov) (not (equal (nth 1 (car movs)) (nth 2 (car movs))))
+          (not (and (xa-air-ra-parcopy-slot-p (nth 1 (car movs))) (xa-air-ra-parcopy-slot-p (nth 2 (car movs))))))
+     (xa-air-ra-st-movs-ok-p (cdr movs)))
+    (t nil)))
+
+;; Build an `n`-copy adversarial far-end-first slot chain `((raw-slot n).(raw-slot n-1)) ... ((raw-slot 2).(raw-slot 1))`
+;; for testing O(P log P) worklist FP/SIMD partition closure seeded at `(raw-slot 1) <- "xmm0"`.
+(def- xa-air-ra-st-adv-fp-chain (i n acc)
+  (if (fx> i n)
+    acc
+    (xa-air-ra-st-adv-fp-chain (fx+ i 1) n (cons (cons (list 'raw-slot i) (list 'raw-slot (fx- i 1))) acc))))
+
+;; Pin Sol R2/R3 M1:
+;; 1) `xa-air-ra-retarget-parcopies` uses slot-18 `v2e` for strictly O(1) untouched-edge skip (ZERO pair visits,
+;;    proven via a poisoned untouched 2,000-pair edge whose pairs are replaced with a non-list sentinel!).
+;; 2) `xa-air-ra-parcopy-expand-wl-counted` resolves a 512-copy adversarial far-end-first mixed FP/SIMD slot chain
+;;    in <= 2*P worklist edge visits (vs 130,816 for quadratic repeated scans), and `xa-air-ra-parcopy-wl` resolves 512 copies.
+(def xa-air-ra-retarget-selftest ()
+  (let* ((w0 (xa-air-ra-st-wide-ec 0 2000 0 2000 nil (map)))
+         (p0 (car w0))
+         (lm0 (cdr w0))
+         ;; Edge 1->2: 16 copies including a 3-cycle on raw-slots 1..3, a chain, and remat'd vid 5000 -> (alloca -128)
+         (lm0b (put (put (put (put (put (put lm0 5000 (list 'raw-slot 0)) 5001 (list 'raw-slot 9))
+                                   5002 (list 'raw-slot 1)) 5003 (list 'raw-slot 2))
+                         5004 (list 'raw-slot 3)) 5005 "rax"))
+         (lm1 (put lm0b 5000 (list 'alloca -128)))
+         (p1 (list (cons 5001 5000) (cons 5002 5003) (cons 5003 5004) (cons 5004 5002)
+                   (cons 5005 5001) (cons 0 2000) (cons 1 2001) (cons 2 2002) (cons 3 2003)
+                   (cons 4 2004) (cons 5 2005) (cons 6 2006) (cons 7 2007) (cons 8 2008) (cons 9 2009) (cons 10 2010)))
+         (b0 (vec 'mblk 0 "b0" nil nil nil (list (list 1 p0)) '(1)))
+         (b1 (vec 'mblk 1 "b1" nil nil nil (list (list 2 p1)) '(2)))
+         (b2 (vec 'mblk 2 "b2" nil nil nil nil nil))
+         (blks0 (vec b0 b1 b2))
+         (pc-pr (xa-air-ra-resolve-all-parcopies-idx '(0 1 2) blks0 lm0b (map) "r11"))
+         (pcs0 (car pc-pr))
+         (v2e (cdr pc-pr))
+         (old-e0 (nth 0 pcs0))
+         ;; Replace untouched edge 0->1 pairs in `mfn-poison` with non-list sentinel: any pair scan crashes immediately!
+         (b0-poison (vec 'mblk 0 "b0" nil nil nil (list (list 1 'untouched-edge-must-not-be-scanned)) '(1)))
+         (mfn-poison (vec 'mfn "retarget_st" (vec) (vec b0-poison b1 b2) nil nil))
+         (ra0 (vec 'ra-result 'full "x86-64" lm0b nil nil 0 nil nil nil 0 0 nil pcs0 nil '(0 1 2) nil nil v2e))
+         (tgt (xa-air-ra-target-x64))
+         (pcs1 (xa-air-ra-retarget-parcopies ra0 mfn-poison lm1 (put (map) 5000 -128) tgt))
+         (pcs-noop (xa-air-ra-retarget-parcopies ra0 mfn-poison lm1 (put (map) 9999 -64) tgt))
+         (e1-movs (nth 2 (nth 1 pcs1)))
+         (has-alloca (not (null (member '(mov (raw-slot 9) (alloca -128)) e1-movs))))
+         (has-old0 (not (null (member '(mov (raw-slot 9) (raw-slot 0)) e1-movs))))
+         (e1-ok (xa-air-ra-st-movs-ok-p e1-movs))
+         (w512 (xa-air-ra-resolve-parcopy (xa-air-ra-st-wide-loc-pairs 0 512 nil) "r11"))
+         (w512-ok (and (pairp w512) (not (eq (car w512) 'err)) (xa-air-ra-st-movs-ok-p w512)))
+         (adv-rem (xa-air-ra-st-adv-fp-chain 2 512 nil))
+         (adv-seed (cons (list 'raw-slot 1) "xmm0"))
+         (adv-fl (put (put (map) (list 'raw-slot 1) t) "xmm0" t))
+         (adv-res (xa-air-ra-parcopy-expand-wl-counted adv-rem adv-fl (list adv-seed)))
+         (adv-steps (at adv-res 2))
+         (adv-full (xa-air-ra-resolve-parcopy (append adv-rem (list adv-seed)) "r11"))
+         (adv-ok (and (null (at adv-res 0)) (fx= (xa-list-len (at adv-res 1)) 512) (fx<= adv-steps 1024)
+                      (pairp adv-full) (not (eq (car adv-full) 'err)) (xa-air-ra-st-movs-ok-p adv-full))))
+    (cond
+      ((not (eq (nth 0 pcs1) old-e0)) (error "retarget-selftest: unaffected wide edge 0->1 was re-scheduled"))
+      ((not (eq pcs-noop pcs0)) (error "retarget-selftest: disjoint repl did not preserve pcs pointer"))
+      ((or (not has-alloca) has-old0 (not e1-ok))
+       (error (cat "retarget-selftest: affected edge 1->2 bad: " (format-sexp e1-movs))))
+      ((or (not w512-ok) (fx< (xa-list-len w512) 512))
+       (error "retarget-selftest: wide 512-copy parcopy-wl failed"))
+      ((not adv-ok)
+       (error (cat "retarget-selftest: 512-copy adversarial FP/SIMD closure failed, steps=" (str adv-steps))))
+      (t (cat "OK: retarget-parcopies selective eq (0 pair visits) + P=512 wl + adv-fp steps=" (str adv-steps))))))

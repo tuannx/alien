@@ -1440,6 +1440,699 @@
         (list irv "--strict-unpriv" "--target" "x86-64-none" "--allow-fp-simd" "--air-file" mx-9f)))
     t))
 
+;; P1 Hardening Wave module: exercises all 5 real-world call-leaf / FP / SIMD / local-buf / AArch64 bugs
+;; across --alien-s --hidden --allow-fp-simd and freestanding targets at -O1, -O2, and -Os.
+(def- p1-call-leaf-mod-src () -> str
+  (cat
+    ";; Integer-only IPRA leaf (clobbers rax/rdi only)\n"
+    "(def p1_int_leaf ((x i64)) -> i64 (return (+ (* x 3) 7)))\n"
+    ";; SSE2 16B copy leaf with i64 ABI (bit-16 IPRA: preserves untouched GPRs, clobbers XMM)\n"
+    "(def p1_copy16_simd ((dst (ptr u8 mut)) (src (ptr u8)) (n i64)) -> i64\n"
+    "  (if (or (ptr-null? dst) (ptr-null? src) (< n 16)) (return 0))\n"
+    "  (let ((v v128 (ptr-load-v128-u8 src 0))) (ptr-put-v128-u8! dst 0 v) (return 16)))\n"
+    ";; Heavy scalar FP clobberer leaf (no pointer arg, clobbers caller-saved XMM/V regs)\n"
+    "(def p1_clobber_fp ((a f32) (b f64)) -> f64\n"
+    "  (let* ((x0 f64 (f32->f64 a)) (x1 f64 (f64+ x0 b)) (x2 f64 (f64* x1 2.0))\n"
+    "         (x3 f64 (f64- x2 x0)) (x4 f64 (f64- x3 b)))\n"
+    "    (return (f64+ (f64- x4 x1) x1))))\n"
+    ";; Heavy FP/SIMD/GPR clobberer leaf overwriting caller-saved XMM/V and GPR regs\n"
+    "(def p1_clobber_all ((a f32) (b f64) (p (ptr f32)) (n i64)) -> f64\n"
+    "  (if (or (ptr-null? p) (< n 8)) (return (f64+ (f32->f64 a) b)))\n"
+    "  (let* ((v0 v128 (ptr-load-v128-f32 p 0)) (v1 v128 (ptr-load-v128-f32 p 4))\n"
+    "         (v2 v128 (v128-f32x4-add v0 v1)) (v3 v128 (v128-f32x4-mul v2 v0))\n"
+    "         (v4 v128 (v128-f32x4-sub v3 v1))\n"
+    "         (s0 f64 (f64+ (f32->f64 a) b)) (s1 f64 (f64* s0 1.5))\n"
+    "         (s2 f64 (f64- s1 (f32->f64 (v128-f32x4-hsum v4)))) (s3 f64 (f64+ s2 (f64* b 0.5))))\n"
+    "    (return (f64+ (f64+ s0 s1) (f64+ s2 s3)))))\n"
+    ";; Bug 1: f32/f64/v128 params & derived locals live across int IPRA, SIMD bit-16 IPRA, and heavy FP calls\n"
+    "(def p1_fp_live_calls ((p (ptr f32)) (n i64) (dst (ptr u8 mut)) (src (ptr u8))\n"
+    "                       (a i64) (b i64) (f0 f32) (f1 f32) (d0 f64) (d1 f64)) -> f64\n"
+    "  (if (or (ptr-null? p) (< n 8)) (return 0.0))\n"
+    "  (let* ((v0 v128 (ptr-load-v128-f32 p 0)) (v1 v128 (ptr-load-v128-f32 p 4))\n"
+    "         (df f32 (f32* f0 2.0)) (dd f64 (f64+ d0 1.25))\n"
+    "         (ri i64 (call-leaf p1_int_leaf a))\n"
+    "         (rc i64 (call-leaf p1_copy16_simd dst src 16))\n"
+    "         (rf f64 (call-leaf p1_clobber_all f1 d1 p n))\n"
+    "         (ri2 i64 (call-leaf p1_int_leaf b))\n"
+    "         (vs v128 (v128-f32x4-add v0 v1)))\n"
+    "    (return (f64+ (f64+ (f64+ rf (f64+ dd d1)) (f32->f64 (f32+ (f32+ df f1) (v128-f32x4-hsum vs))))\n"
+    "                  (i64->f64 (+ (+ ri rc) ri2))))))\n"
+    ";; Bug 2 (Sol M4 non-vacuous): if-converted (cmov) read of caller-saved int params after call-leaf inside FP fn\n"
+    "(def p1_cmov_after_call ((flag i64) (a i64) (b i64) (fa f32) (fb f32) (d f64)) -> f64\n"
+    "  (let* ((c i64 (call-leaf p1_int_leaf flag))\n"
+    "         (pi i64 (if (= (bit-and c 1) 0) a b))\n"
+    "         (pf f32 (if (= (bit-and c 2) 0) fa fb)))\n"
+    "    (return (f64+ d (f64+ (f32->f64 pf) (i64->f64 pi))))))\n"
+    ";; Bug 3: nested call-leaf inside one arithmetic/call expression (int + FP + fs-stack)\n"
+    "(def p1_gt6_fp ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (x f32)) -> f32\n"
+    "  (return (f32+ x (i64->f32 (+ (+ (+ a0 a1) (+ a2 a3)) (+ (+ a4 a5) (+ a6 a7)))))))\n"
+    "(def p1_nested_expr ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)\n"
+    "                     (f0 f32) (f1 f32)) -> f32\n"
+    "  (let ((s i64 (+ (call-leaf p1_int_leaf a0) (call-leaf p1_int_leaf a1))))\n"
+    "    (return (f32+ (i64->f32 s)\n"
+    "              (call-leaf p1_gt6_fp (call-leaf p1_int_leaf a0) (call-leaf p1_int_leaf a1) a2 a3 a4 a5\n"
+    "                (call-leaf p1_int_leaf a6) (call-leaf p1_int_leaf a7)\n"
+    "                (f32+ (f64->f32 (call-leaf p1_clobber_fp f0 1.0)) f1))))))\n"
+    ";; Exact 14-line ext/audio_rt/ reproducer (FP leaf + int IPRA leaf called from mixed caller)\n"
+    "(def- p1_zero_f32 ((p (ptr f32 mut)) (n i64)) -> i64\n"
+    "  (let ((i i64 0)) (while (< i n) (ptr-put-f32! p i 0.0) (set! i (+ i 1)))) (return 0))\n"
+    "(def- p1_sx32 ((v i64)) -> i64\n"
+    "  (let ((w i64 (bit-and v 4294967295))) (return (if (>= w 2147483648) (- w 4294967296) w))))\n"
+    "(def p1_audio_rd ((m (ptr u32 mut)) (m64 (ptr u64 mut)) (s i64) (dst (ptr f32 mut)) (n i64)) -> i64\n"
+    "  (ptr-put-u32! m 3 (bit-and (+ (ptr-load-u32 m 3) 1) 4294967295))\n"
+    "  (let ((mode i64 (call-leaf p1_sx32 (ptr-load-u32 m 0))) (rv i64 (call-leaf p1_sx32 (ptr-load-u32 m 7))))\n"
+    "    (if (= mode 1) (progn (call-leaf p1_zero_f32 dst n) (return rv)))\n"
+    "    (return (ptr-load-u32 m 1))))\n"
+    ";; Bug 4: multi-param FP leaf (10 GPR + 8 FP + local-buf 64/32/128 + spills + calls)\n"
+    "(def p1_mp_10g_8f_lbuf ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64)\n"
+    "                        (f0 f32) (f1 f32) (f2 f32) (f3 f32) (f4 f64) (f5 f64) (f6 f64) (f7 f64)) -> f64\n"
+    "  (local-buf tmp 64)\n"
+    "  (put-u64! tmp 0 (+ (+ a0 a1) (+ a2 a3)))\n"
+    "  (let* ((k0 i64 (call-leaf p1_int_leaf a6)) (k1 i64 (call-leaf p1_int_leaf a9))\n"
+    "         (g0 f64 (call-leaf p1_clobber_fp f0 f4))\n"
+    "         (g1 f64 (call-leaf p1_clobber_fp f1 f5)))\n"
+    "    (put-u64! tmp 8 (+ (+ (+ a4 a5) (+ a7 a8)) (+ k0 k1)))\n"
+    "    (return (f64+ (f64+ (f64+ g0 g1) (f64+ (f32->f64 (f32+ f2 f3)) (f64+ f6 f7)))\n"
+    "                  (i64->f64 (+ (load-u64 tmp 0) (load-u64 tmp 8)))))))\n"
+    "(def p1_mp_lbuf32_gt6 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)\n"
+    "                       (f0 f32) (f1 f32) (f2 f32) (f3 f32)) -> f32\n"
+    "  (local-buf b 32)\n"
+    "  (put-u64! b 0 (+ a0 a7))\n"
+    "  (let* ((r0 f32 (call-leaf p1_gt6_fp a0 a1 a2 a3 a4 a5 a6 a7 f0))\n"
+    "         (r1 f32 (call-leaf p1_gt6_fp a7 a6 a5 a4 a3 a2 a1 a0 f1)))\n"
+    "    (return (f32+ (f32+ r0 r1) (f32+ (f32+ f2 f3) (i64->f32 (load-u64 b 0)))))))\n"
+    ";; Bug 5: AArch64 nested call-leaf slice guards + subs-i bounds + local-buf 128 zero-init\n"
+    "(def p1_ok_slice ((s (slice u8))) -> i64\n"
+    "  (return (if (or (< (len s) 0) (and (slice-null? s) (> (len s) 0))) 0 1)))\n"
+    "(def p1_need_op ((op i64)) -> i64 (if (= op 12) (return 20)) (return 16))\n"
+    "(def p1_ambp_geom ((b (slice u8)) (tape (slice u8 mut)) (pos i64) (tw i64) (op i64) (full i64) (scale i64)) -> i64\n"
+    "  (if (= (call-leaf p1_ok_slice b) 0) (return -10))\n"
+    "  (if (= (call-leaf p1_ok_slice tape) 0) (return -10))\n"
+    "  (let ((rem i64 (- (len b) pos)) (t0 i64 (shl tw 3)))\n"
+    "    (if (> (call-leaf p1_need_op op) rem) (return -10))\n"
+    "    (if (> (+ t0 16) (len tape)) (return -10))\n"
+    "    (put-u64! tape t0 (+ (+ op full) scale))\n"
+    "    (return (+ pos 16))))\n"
+    "(def p1_ambp_outer_lbuf128 ((b (slice u8)) (op i64) (full i64) (scale i64)) -> i64\n"
+    "  (local-buf tape 128)\n"
+    "  (let ((r i64 (call-leaf p1_ambp_geom b tape 0 0 op full scale)))\n"
+    "    (if (< r 0) (return r))\n"
+    "    (return (+ (+ r (load-u64 tape 0)) (load-u64 tape 72)))))\n"))
+
+;; R2 local-buf alias remat, remat'd zero-init, and multi-local-buf call-leaf stress functions (Neon H1 + Opus M2).
+(def- p1-call-leaf-lbuf-src () -> str
+  (cat
+    "(def p1_h_ro ((s (slice u8)) (idx i64)) -> i64\n"
+    "  (if (or (< idx 0) (>= idx (len s))) (return 0))\n"
+    "  (return (at s idx)))\n"
+    "(def p1_h_sl ((s (slice u8 mut)) (idx i64) (v i64)) -> i64\n"
+    "  (if (or (< idx 0) (>= idx (len s))) (return 0))\n"
+    "  (put! s idx (bit-and v 255))\n"
+    "  (return (at s idx)))\n"
+    "(def p1_h_fp ((a f64) (b f64)) -> f64\n"
+    "  (let* ((x0 f64 (f64+ a b)) (x1 f64 (f64* x0 1.5)) (x2 f64 (f64- x1 a)))\n"
+    "    (return (f64+ x2 b))))\n"
+    "(def p1_h_mix ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (d f64)) -> i64\n"
+    "  (return (+ (+ (+ a0 a1) (+ a2 a3)) (+ (+ a4 a5) (+ a6 (+ a7 (f64->i64 d)))))))\n"
+    ";; Opus M2 AArch64 r1: l.ptr.to.i64 alias (xa-s-lbb-0) passed to h_ro/h_sl under GPR+FP pressure\n"
+    "(def p1_opus_r1 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (d0 f64) (d1 f64)) -> i64\n"
+    "  (local-buf b 64)\n"
+    "  (let* ((x1 i64 (at b (bit-and a6 63)))\n"
+    "         (x4 i64 (call-leaf p1_int_leaf x1))\n"
+    "         (x6 i64 (call-leaf p1_h_ro b a5))\n"
+    "         (x8 i64 (call-leaf p1_h_sl b a4 a3)))\n"
+    "    (return (+ (+ (+ x1 x4) (+ x6 x8)) (+ (+ a0 a1) (+ a2 (+ a7 (f64->i64 (f64+ d0 d1)))))))))\n"
+    ";; Opus M2 x86-64 u4: remat'd 128B zero-init loop + FP call + 9-arg fs-stack call + bounded SIB load\n"
+    "(def p1_opus_u4 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (d0 f64) (d1 f64)) -> i64\n"
+    "  (local-buf b 128)\n"
+    "  (let* ((x1 i64 (call-leaf p1_h_sl b a4 a0))\n"
+    "         (y2 f64 (call-leaf p1_h_fp d0 d0))\n"
+    "         (x7 i64 (call-leaf p1_h_mix a0 a1 a2 a3 a4 a5 a6 a7 y2))\n"
+    "         (x10 i64 (load-u64 b (bit-and a4 120))))\n"
+    "    (return (+ (+ x1 x7) (+ x10 (f64->i64 (f64+ y2 d1)))))))\n"
+    ";; Neon H1: 10 GPR + 8 FP + 6 local-buf 64 passed as slices to call-leaf across all 6 configs\n"
+    "(def p1_neon_h1 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64)\n"
+    "                 (f0 f32) (f1 f32) (f2 f32) (f3 f32) (f4 f64) (f5 f64) (f6 f64) (f7 f64)) -> f64\n"
+    "  (local-buf b0 64) (local-buf b1 64) (local-buf b2 64)\n"
+    "  (local-buf b3 64) (local-buf b4 64) (local-buf b5 64)\n"
+    "  (let* ((r0 i64 (call-leaf p1_h_sl b0 0 a0)) (r1 i64 (call-leaf p1_h_sl b1 0 a1))\n"
+    "         (r2 i64 (call-leaf p1_h_sl b2 0 a2)) (r3 i64 (call-leaf p1_h_sl b3 0 a3))\n"
+    "         (r4 i64 (call-leaf p1_h_sl b4 0 a4)) (r5 i64 (call-leaf p1_h_sl b5 0 a5))\n"
+    "         (g0 f64 (call-leaf p1_h_fp f4 f5)) (g1 f64 (call-leaf p1_h_fp f6 f7)))\n"
+    "    (return (f64+ (f64+ g0 g1)\n"
+    "                  (f64+ (f32->f64 (f32+ (f32+ f0 f1) (f32+ f2 f3)))\n"
+    "                        (i64->f64 (+ (+ (+ r0 r1) (+ r2 r3)) (+ (+ r4 r5) (+ (+ a6 a7) (+ a8 a9))))))))))\n"
+    ";; Multi-128B local-buf (one GPR-resident + one remat'd) + conditional call + post-call SIB load\n"
+    "(def p1_lbuf_cond_call ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (d0 f64) (d1 f64)) -> i64\n"
+    "  (local-buf b0 128) (local-buf b1 128)\n"
+    "  (let* ((v0 i64 (if (!= (bit-and a4 1) 0) (call-leaf p1_h_ro b1 a0) (call-leaf p1_h_ro b0 a0)))\n"
+    "         (v1 i64 (load-u64 b0 (bit-and a3 120)))\n"
+    "         (v2 i64 (call-leaf p1_h_mix a0 a1 a2 a3 a4 a5 a6 a7 d1))\n"
+    "         (v3 i64 (call-leaf p1_h_sl b0 a4 a3))\n"
+    "         (v4 i64 (call-leaf p1_h_sl b1 0 a7))\n"
+    "         (v5 i64 (load-u64 b1 (bit-and a3 120))))\n"
+    "    (return (+ (+ (+ (+ v0 v1) (+ v2 v3)) (+ v4 v5))\n"
+    "               (+ (+ (+ a0 a1) (+ a2 a3)) (+ (+ (+ a4 a5) (+ a6 a7)) (+ (f64->i64 d0) (f64->i64 d1))))))))\n"
+    ";; Opus R2 M2 sp_d: two local-bufs with spilled store value while sibling buffer base is live in GPR\n"
+    "(def p1_opus_sp_d ((a0 i64) (a4 i64) (d0 f64)) -> i64\n"
+    "  (local-buf b0 32) (local-buf b1 128)\n"
+    "  (put-u64! b0 8 a4)\n"
+    "  (let* ((x0 i64 (call-leaf p1_h_sl b1 a4 a0))\n"
+    "         (y1 f64 (call-leaf p1_h_fp d0 d0))\n"
+    "         (x4 i64 (load-u64 b0 (bit-and a4 24))))\n"
+    "    (return (+ (+ x0 x4) (f64->i64 y1)))))\n"
+    ";; Opus R2 M2 rsp1: local-buf 128 + 9-arg fs-stack call-leaf (rbp->rsp disp8 rewrite on remat'd lea)\n"
+    "(def p1_opus_rsp1 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (d0 f64)) -> i64\n"
+    "  (local-buf b0 128)\n"
+    "  (let* ((m i64 (call-leaf p1_h_mix a0 a1 a2 a3 a4 a5 a6 a7 d0))\n"
+    "         (v i64 (load-u64 b0 (bit-and a2 120))))\n"
+    "    (return (+ m v))))\n"
+    ";; Sol R2 M3: spilled l.select arms reloaded around post-call CMOV under 14-arg register pressure\n"
+    "(def p1_sel_spilled_arms ((flag i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)\n"
+    "                          (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (d0 f64)) -> i64\n"
+    "  (let* ((c i64 (call-leaf p1_int_leaf flag))\n"
+    "         (s0 i64 (if (= (bit-and c 1) 0) a8 a9))\n"
+    "         (s1 i64 (if (= (bit-and c 2) 0) a10 a11))\n"
+    "         (s2 i64 (if (= (bit-and c 4) 0) a6 a7))\n"
+    "         (sm i64 (+ (+ (+ a0 a1) (+ a2 a3)) (+ (+ a4 a5) (f64->i64 d0)))))\n"
+    "    (return (+ (+ (+ s0 s1) s2) sm))))\n"
+    ";; Mobile Wave 11I: FP caller with cross-live integer call-leaf results passed in both orders to subsequent calls\n"
+    "(def p1_w11i_cross_live ((a i64) (b i64) (c i64) (x f64) (y f64)) -> f64\n"
+    "  (let* ((r0 i64 (call-leaf p1_int_leaf a))\n"
+    "         (r1 i64 (call-leaf p1_int_leaf b))\n"
+    "         (f0 f64 (call-leaf p1_h_fp x y))\n"
+    "         (r2 i64 (call-leaf p1_h_mix r0 r1 a b c r1 r0 1 x))\n"
+    "         (r3 i64 (call-leaf p1_h_mix r1 r0 b a c r0 r1 2 y)))\n"
+    "    (return (f64+ f0 (i64->f64 (+ (+ r0 r1) (+ r2 r3)))))))\n"
+    ";; Sol R2 AArch64 in-loop remat positive: 16x 64B + 4096B local-bufs forcing sub-i and sub-i12+sub-i remat\n"
+    "(def p1_a64_inloop_remat ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (d0 f64)) -> i64\n"
+    "  (local-buf b0 64) (local-buf b1 64) (local-buf b2 64) (local-buf b3 64)\n"
+    "  (local-buf b4 64) (local-buf b5 64) (local-buf b6 64) (local-buf b7 64)\n"
+    "  (local-buf b8 64) (local-buf b9 64) (local-buf b10 64) (local-buf b11 64)\n"
+    "  (local-buf b12 64) (local-buf b13 64) (local-buf b14 64) (local-buf b15 64)\n"
+    "  (local-buf big 4096)\n"
+    "  (let* ((r0 i64 (call-leaf p1_h_sl b0 0 a0)) (r1 i64 (call-leaf p1_h_sl b7 0 a1))\n"
+    "         (r2 i64 (call-leaf p1_h_sl b15 0 a2)) (r3 i64 (call-leaf p1_h_ro big a3))\n"
+    "         (f0 f64 (call-leaf p1_h_fp d0 d0))\n"
+    "         (r4 i64 (call-leaf p1_h_ro b3 0)) (r5 i64 (call-leaf p1_h_ro b11 0)))\n"
+    "    (return (+ (+ (+ r0 r1) (+ r2 r3)) (+ (+ r4 r5) (f64->i64 f0))))))\n"
+    ";; Opus R3 M1 fds: IPRA call-leaf preserves rdi frame addr; temp picker must never spill rdi\n"
+    "(def p1_opus_fds ((a1 i64) (a3 i64) (a4 i64) (a5 i64) (a7 i64) (d0 f64) (d1 f64)) -> i64\n"
+    "  (local-buf b0 16)\n"
+    "  (let* ((x1 i64 (f64->i64 (call-leaf p1_h_fp d0 d0)))\n"
+    "         (x2 i64 (call-leaf p1_h_sl b0 (bit-and a7 15) a3)))\n"
+    "    (put-u64! b0 (bit-and a5 8) a3)\n"
+    "    (let* ((x8 i64 (f64->i64 (call-leaf p1_h_fp d1 d0)))\n"
+    "           (x9 i64 (at b0 (bit-and a1 15))))\n"
+    "      (put-u64! b0 (bit-and a4 8) a3)\n"
+    "      (return (+ (+ (+ x1 x2) x8) x9)))))\n"
+    ";; Opus R3 M1 r10min: heavy ubnd GPR pressure must never fall through to r10 on entry zero-init\n"
+    "(def p1_opus_r10min ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (d0 f64) (d1 f64)) -> i64\n"
+    "  (local-buf b0 256) (local-buf b1 16) (local-buf b2 256)\n"
+    "  (let* ((x0 i64 (at b0 (bit-and a5 255))))\n"
+    "    (put! b2 (bit-and a7 255) (bit-and a4 255))\n"
+    "    (put-u64! b2 (bit-and a2 248) a0)\n"
+    "    (let* ((x3 i64 (call-leaf p1_h_sl b1 9 a6)) (x4 i64 (load-u64 b2 (bit-and a0 248)))\n"
+    "           (x5 i64 (at b2 213)) (x6 i64 (call-leaf p1_h_sl b0 184 593))\n"
+    "           (x7 i64 (f64->i64 (call-leaf p1_h_fp d1 d1))) (x8 i64 (at b0 (bit-and a0 255)))\n"
+    "           (x9 i64 (call-leaf p1_h_ro b0 (bit-and a4 255))))\n"
+    "      (return (+ (+ (+ (+ (+ (+ (+ (+ x0 x3) x4) x5) x6) x7) x8) x9) (f64->i64 (f64+ d0 d1)))))))\n"))
+
+;; Portable C11 live execution assertions for all P1 Hardening Wave functions (exact IEEE-754 dyadic values).
+(def- p1-call-leaf-c-body () -> str
+  (cat
+    "static int run_p1_hardening(void) {\n"
+    "  float fv[8] = { 1.0f, 2.0f, 3.0f, 4.0f, 0.5f, 1.5f, 2.5f, 3.5f };\n"
+    "  uint8_t src16[16], dst16[16];\n"
+    "  for (int i = 0; i < 16; i++) { src16[i] = (uint8_t)(i + 10); dst16[i] = 0; }\n"
+    "  /* 1. p1_fp_live_calls: v0={1,2,3,4}, v1={0.5,1.5,2.5,3.5}, v2={1.5,3.5,5.5,7.5},\n"
+    "     v3={1.5,7,16.5,30}, v4={1,5.5,14,26.5} hsum=47;\n"
+    "     s0=f1+d1=2+4=6, s1=9, s2=9-47=-38, s3=-38+2=-36 -> rf=6+9-38-36=-59;\n"
+    "     dd=d0+1.25=4.25, df=f0*2=3, hsum(v0+v1)=18, ri=10, rc=16, ri2=13;\n"
+    "     total = (-59 + 4.25 + 4.0) + (3.0 + 2.0 + 18.0) + (10 + 16 + 13) = -50.75 + 23 + 39 = 11.25 */\n"
+    "  if (p1_fp_live_calls(fv, 8, dst16, src16, 1, 2, 1.5f, 2.0f, 3.0, 4.0) != 11.25) return 1;\n"
+    "  for (int i = 0; i < 16; i++) if (dst16[i] != (uint8_t)(i + 10)) return 2;\n"
+    "  /* 2. p1_cmov_after_call (non-vacuous): flag=1 -> c=10 (b0=0,b1=1 -> pi=100, pf=4.5); 0.5+4.5+100=105.0 */\n"
+    "  if (p1_cmov_after_call(1, 100, 200, 2.5f, 4.5f, 0.5) != 105.0) return 3;\n"
+    "  /* flag=2 -> c=13 (b0=1,b1=0 -> pi=200, pf=-3.0); -1.0+-3.0+200.0=196.0 */\n"
+    "  if (p1_cmov_after_call(2, 100, 200, -3.0f, 4.5f, -1.0) != 196.0) return 4;\n"
+    "  /* 3. p1_nested_expr: a=1..8, f0=2, f1=3 -> s=10+13=23; inner=(10+13+3+4+5+6+28+31)=100;\n"
+    "     clobber(2,1)=3, +3=6 -> 106; +23 = 129.0f */\n"
+    "  if (p1_nested_expr(1, 2, 3, 4, 5, 6, 7, 8, 2.0f, 3.0f) != 129.0f) return 5;\n"
+    "  /* 3b. p1_audio_rd (14-line ext/audio_rt/ reproducer) */\n"
+    "  uint32_t meta[8] = { 1, 77, 0, 5, 0, 0, 0, 0xffffffffU };\n"
+    "  uint64_t m64[2] = { 0, 0 };\n"
+    "  float abuf[4] = { 1.0f, 2.0f, 3.0f, 4.0f };\n"
+    "  if (p1_audio_rd(meta, m64, 0, abuf, 4) != -1) return 6;\n"
+    "  if (meta[3] != 6 || abuf[0] != 0.0f || abuf[3] != 0.0f) return 7;\n"
+    "  meta[0] = 0;\n"
+    "  if (p1_audio_rd(meta, m64, 0, abuf, 4) != 77 || meta[3] != 7) return 8;\n"
+    "  /* 4a. p1_mp_10g_8f_lbuf: a=1..10, f=0.5,1,1.5,2,2.5,3,3.5,4 -> tmp0=10, k0=28, k1=37, tmp8=11+17+65=93;\n"
+    "     g0=3, g1=4, f2+f3=3.5, f6+f7=7.5 -> 18 + 103 = 121.0 */\n"
+    "  if (p1_mp_10g_8f_lbuf(1,2,3,4,5,6,7,8,9,10, 0.5f,1.0f,1.5f,2.0f, 2.5,3.0,3.5,4.0) != 121.0) return 9;\n"
+    "  /* 4b. p1_mp_lbuf32_gt6: a=1..8, f=1,2,3,4 -> r0=37, r1=38, f2+f3=7, b0=9 -> 91.0f */\n"
+    "  if (p1_mp_lbuf32_gt6(1,2,3,4,5,6,7,8, 1.0f,2.0f,3.0f,4.0f) != 91.0f) return 10;\n"
+    "  /* 5. p1_ambp_outer_lbuf128 (AArch64 nested call-leaf slice guards + subs-i + local-buf 128) */\n"
+    "  uint8_t pkt[32]; for (int i = 0; i < 32; i++) pkt[i] = (uint8_t)i;\n"
+    "  if (p1_ambp_outer_lbuf128(pkt, 32, 12, 1, 16) != 45) return 11;\n"
+    "  if (p1_ambp_outer_lbuf128(pkt, 8, 12, 1, 16) != -10) return 12;\n"
+    "  if (p1_ambp_outer_lbuf128((const uint8_t *)0, 32, 12, 1, 16) != -10) return 13;\n"
+    "  /* 6. R2 local-buf alias remat + remat'd zero-init + multi-local-buf stress (Neon H1 + Opus M2) */\n"
+    "  if (p1_opus_r1(1, 2, 3, 4, 5, 6, 7, 8, 2.0, 4.0) != 31) return 14;\n"
+    "  if (p1_opus_u4(1, 2, 3, 4, 8, 6, 7, 9, 2.0, 4.0) != 58) return 15;\n"
+    "  if (p1_neon_h1(1,2,3,4,5,6,7,8,9,10, 0.5f,1.0f,1.5f,2.0f, 2.0,4.0,6.0,8.0) != 94.0) return 16;\n"
+    "  if (p1_lbuf_cond_call(1, 2, 3, 4, 8, 6, 7, 9, 2.0, 4.0) != 112) return 17;\n"
+    "  /* 7. R3 pins: Opus R2 M2 (sp_d, rsp1), Sol R2 M3 (spilled select), Wave 11I cross-live, A64 in-loop remat */\n"
+    "  if (p1_opus_sp_d(5, 8, 2.0) != 19) return 18;\n"
+    "  if (p1_opus_rsp1(1, 2, 3, 4, 5, 6, 7, 8, 3.0) != 39) return 19;\n"
+    "  /* flag=1 -> c=10 (b0=0,b1=1,b2=0 -> a8=80, a11=110, a6=60; sum a0..a5=15 + 2 = 17 -> 267) */\n"
+    "  if (p1_sel_spilled_arms(1, 0,1,2,3,4,5, 60,70,80,90,100,110, 2.0) != 267) return 20;\n"
+    "  /* flag=2 -> c=13 (b0=1,b1=0,b2=1 -> a9=90, a10=100, a7=70; + 17 -> 277) */\n"
+    "  if (p1_sel_spilled_arms(2, 0,1,2,3,4,5, 60,70,80,90,100,110, 2.0) != 277) return 21;\n"
+    "  /* p1_w11i_cross_live(1,2,3, 2.0,4.0): r0=10, r1=13, f0=11.0, r2=55, r3=58 -> 11 + 23 + 113 = 147.0 */\n"
+    "  if (p1_w11i_cross_live(1, 2, 3, 2.0, 4.0) != 147.0) return 22;\n"
+    "  /* p1_a64_inloop_remat(5,6,7,0, 2.0): r0=5, r1=6, r2=7, r3=0, f0=6.0, r4=0, r5=0 -> 24 */\n"
+    "  if (p1_a64_inloop_remat(5, 6, 7, 0, 2.0) != 24) return 23;\n"
+    "  /* 8. R4 pins: Opus R3 M1 (fds rdi frame-addr + r10min entry r10 zero-init) */\n"
+    "  if (p1_opus_fds(0, 9, 8, 0, 3, 2.0, 4.0) != 31) return 24;\n"
+    "  if (p1_opus_r10min(8, 2, 16, 4, 5, 6, 7, 9, 2.0, 4.0) != 1386) return 25;\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Build one AArch64 `a64-alien-s` subs-i/adds-i forged-MIR test module with callee body `cal-body` and caller `len-imm`.
+(def- p1-a64-subs-mir ((cal-body str) (len-imm str) (idx-imm str)) -> str
+  (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil\n(\n"
+       "(\"subs_cal\" 0 0 t (" cal-body ") nil"
+       " (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"subs_cal\")"
+       "  (tier2-v1 (sig (params i64 i64 i64) (rets i64) legacy)"
+       "   (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2)) 0 0 (entry-copy 0 0) (calls))))\n"
+       "(\"subs_caller\" 0 64 t"
+       " ((lbl \"subs_caller\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)"
+       "  (sub-i 0 29 48) (stp-off 31 31 0 0) (movz 1 " len-imm " 0) (movz 2 " idx-imm " 0)"
+       "  (bl \"subs_cal\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil"
+       " (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (8 (call \"subs_cal\") 1))) (air-fn \"subs_caller\")"
+       "  (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
+
+;; Pin Neon C1, Sol H1, and Opus M1 AArch64 `subs-i`/`adds-i` verifier soundness guards (13 forged exploits + 1 positive control).
+(def- run-p1-a64-subs-negatives ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let ((ok-m (cat d "/p1_a64_subs_ok.mir"))
+        (run-neg
+          (lambda ((tag str) (desc str) (body str) (li str) (ii str)) -> bool
+            (let ((p (cat d "/p1_a64_" tag ".mir")))
+              (write-file p (p1-a64-subs-mir body li ii))
+              (fp-fail desc "frame/stack/TC pointer passed in x0"
+                (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "aarch64-none" "--air-file" p))))))
+    (write-file ok-m
+      (p1-a64-subs-mir
+        "(lbl \"subs_cal\") (subs-i 3 1 8) (bcond \"lt\" 1) (cmp-r 2 3) (bcond \"hi\" 1) (str-rx 31 0 2 0) (movz 0 1 0) (ret) (lbl 1) (movz 0 0 0) (ret)"
+        "16" "0"))
+    (fp-ok "P1 A64 subs-i positive control passes --strict-unpriv"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "aarch64-none" "--air-file" ok-m))
+    (run-neg "c1_1a" "P1 A64 neg (Neon C1-1a): subs-i 31 (XZR) + adds-i 3 31 0 (SP) rejected"
+      "(lbl \"subs_cal\") (cmp-i 1 16) (bcond \"lo\" 1) (subs-i 31 1 16) (adds-i 3 31 0) (cmp-r 2 3) (bcond \"hs\" 1) (str-rx 31 0 2 0) (lbl 1) (movz 0 0 0) (ret)"
+      "16" "56")
+    (run-neg "c1_1b" "P1 A64 neg (Neon C1-1b): subs-i 31 (XZR) + add-i 3 31 0 (SP) rejected"
+      "(lbl \"subs_cal\") (cmp-i 1 16) (bcond \"lo\" 1) (subs-i 31 1 16) (add-i 3 31 0) (cmp-r 2 3) (bcond \"hs\" 1) (str-rx 31 0 2 0) (lbl 1) (movz 0 0 0) (ret)"
+      "16" "56")
+    (run-neg "c1_2" "P1 A64 neg (Neon C1-2): adds-i 31 (padd[31]) + cmp-r 31 1 (XZR) rejected"
+      "(lbl \"subs_cal\") (add-r 4 2 31) (tbz 4 63 2) (b 1) (lbl 2) (adds-i 31 4 8) (cmp-r 31 1) (bcond \"hs\" 1) (str-rx 31 0 4 0) (lbl 1) (movz 0 0 0) (ret)"
+      "16" "56")
+    (run-neg "sol_h1" "P1 A64 neg (Sol H1 / Opus L4): adds-i 31 x4 1 (padd[31]) + cmp-r 31 1 + str-rb rejected"
+      "(lbl \"subs_cal\") (add-r 4 2 31) (tbz 4 63 2) (b 1) (lbl 2) (adds-i 31 4 1) (cmp-r 31 1) (bcond \"hs\" 1) (str-rb 31 0 4 0) (lbl 1) (movz 0 0 0) (ret)"
+      "16" "56")
+    (run-neg "opus_g17" "P1 A64 neg (Opus R2 M1 g17): flag-setting adds-i kills prior cmp-r before b.hs"
+      "(lbl \"subs_cal\") (cmp-r 2 1) (adds-i 5 2 0) (bcond \"hs\" 1) (str-rb 31 0 2 0) (lbl 1) (movz 0 0 0) (ret)"
+      "16" "56")
+    (run-neg "opus_g18" "P1 A64 neg (Opus R2 M1 g18): sub-i wrapping len-1 before subs-i + b.lo rejected"
+      "(lbl \"subs_cal\") (sub-i 3 1 1) (subs-i 4 3 56) (bcond \"lo\" 1) (stp-off 31 31 0 5) (lbl 1) (movz 0 0 0) (ret)"
+      "0" "0")
+    (let ((p-l1 (cat d "/p1_a64_opus_ml1.mir")))
+      (write-file p-l1
+        (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil\n(\n"
+             "(\"subs_cal\" 0 0 t ((lbl \"subs_cal\") (subs-i 3 1 8) (bcond \"lt\" 1) (stur-x 31 0 1) (lbl 1) (movz 0 0 0) (ret)) nil"
+             " (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"subs_cal\")"
+             "  (tier2-v1 (sig (params i64 i64 i64) (rets i64) legacy)"
+             "   (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2)) 0 0 (entry-copy 0 0) (calls))))\n"
+             "(\"subs_caller\" 0 32 t"
+             " ((lbl \"subs_caller\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)"
+             "  (sub-i 0 29 16) (stur-x 31 0 0) (movz 1 8 0) (movz 2 0 0)"
+             "  (bl \"subs_cal\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil"
+             " (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (8 (call \"subs_cal\") 1))) (air-fn \"subs_caller\")"
+             "  (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
+      (fp-fail "P1 A64 neg (Opus R2 M1 m_l1): 9-byte stur-x at fp-16 with len=8 rejected"
+        "frame/stack/TC pointer passed in x0"
+        (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "aarch64-none" "--air-file" p-l1)))
+    (run-neg "m1_ge" "P1 A64 neg (Opus M1 irv1): inverted b.ge on subs-i rejected"
+      "(lbl \"subs_cal\") (subs-i 3 1 8) (bcond \"ge\" 1) (cmp-r 2 3) (bcond \"hi\" 1) (str-rx 31 0 2 0) (movz 0 1 0) (ret) (lbl 1) (movz 0 0 0) (ret)"
+      "16" "0")
+    (run-neg "m1_mi" "P1 A64 neg (Opus M1): weak b.mi on subs-i rejected"
+      "(lbl \"subs_cal\") (subs-i 3 1 8) (bcond \"mi\" 1) (cmp-r 2 3) (bcond \"hi\" 1) (str-rx 31 0 2 0) (movz 0 1 0) (ret) (lbl 1) (movz 0 0 0) (ret)"
+      "16" "0")
+    (run-neg "m1_eq" "P1 A64 neg (Opus M1): weak b.eq on subs-i rejected"
+      "(lbl \"subs_cal\") (subs-i 3 1 8) (bcond \"eq\" 1) (cmp-r 2 3) (bcond \"hi\" 1) (str-rx 31 0 2 0) (movz 0 1 0) (ret) (lbl 1) (movz 0 0 0) (ret)"
+      "16" "0")
+    (run-neg "m1_vs" "P1 A64 neg (Opus M1): weak b.vs on subs-i rejected"
+      "(lbl \"subs_cal\") (subs-i 3 1 8) (bcond \"vs\" 1) (cmp-r 2 3) (bcond \"hi\" 1) (str-rx 31 0 2 0) (movz 0 1 0) (ret) (lbl 1) (movz 0 0 0) (ret)"
+      "16" "0")
+    (run-neg "m1_adds" "P1 A64 neg (Opus M1 irv2): adds-i treated as subs-i rejected"
+      "(lbl \"subs_cal\") (adds-i 3 1 8) (bcond \"lt\" 1) (cmp-r 2 3) (bcond \"hi\" 1) (str-rx 31 0 2 0) (movz 0 1 0) (ret) (lbl 1) (movz 0 0 0) (ret)"
+      "16" "0")
+    (run-neg "m1_clobf" "P1 A64 neg (Opus M1): flag-clobbering cmp-i between subs-i and bcond rejected"
+      "(lbl \"subs_cal\") (subs-i 3 1 8) (cmp-i 2 0) (bcond \"lt\" 1) (cmp-r 2 3) (bcond \"hi\" 1) (str-rx 31 0 2 0) (movz 0 1 0) (ret) (lbl 1) (movz 0 0 0) (ret)"
+      "16" "0")
+    (run-neg "m1_clobd" "P1 A64 neg (Opus M1): movz overwriting subs-i dest before bcond rejected"
+      "(lbl \"subs_cal\") (subs-i 3 1 8) (movz 3 0 0) (bcond \"lt\" 1) (cmp-r 2 3) (bcond \"hi\" 1) (str-rx 31 0 2 0) (movz 0 1 0) (ret) (lbl 1) (movz 0 0 0) (ret)"
+      "16" "0")
+    (run-neg "m1_smallk" "P1 A64 neg (Opus M1): too-small subs-i imm k=7 for 8-byte str-rx rejected"
+      "(lbl \"subs_cal\") (subs-i 3 1 7) (bcond \"lt\" 1) (cmp-r 2 3) (bcond \"hi\" 1) (str-rx 31 0 2 0) (movz 0 1 0) (ret) (lbl 1) (movz 0 0 0) (ret)"
+      "16" "0")
+    (run-neg "m1_ptrsrc" "P1 A64 neg (Opus M1): subs-i with pointer reg x0 as source rejected"
+      "(lbl \"subs_cal\") (subs-i 3 0 8) (bcond \"lt\" 1) (cmp-r 2 3) (bcond \"hi\" 1) (str-rx 31 0 2 0) (movz 0 1 0) (ret) (lbl 1) (movz 0 0 0) (ret)"
+      "16" "0")
+    t))
+
+;; Pin Sol M1 AArch64 `xa-be-a64-rot-run` dead-top entry-guard safety (SP rd=31, NZCV-live cset/bl/svc, non-zero init, valid zero-init).
+(def- run-p1-a64-rot-guard-check () -> bool (!io !fs-ro !exec)
+  (let ((st-bin (fp-bin "ALIEN_SELFTEST_BIN" "./build/alien-compiler-selftest")))
+    (if (not (sh/file-p st-bin))
+      (progn (print "[SKIP] P1 A64 rot-guard check: alien-compiler-selftest not found") t)
+      (let ((chk
+              (lambda ((desc str) (ir str) (want str)) -> bool
+                (let* ((r (sys-exec (list st-bin "--call" "xa-be-a64-rot-run" "--args" ir) ""))
+                       (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+                  (if (and (fx= rc 0) (s/contains out want))
+                    (fp-check desc t)
+                    (error (cat "[FAIL] " desc " rc=" (str rc) " want=" want " got=" out)))))))
+        (chk "P1 A64 rot-guard (Sol M1): rd=31 (movz XZR / cmp SP) retains entry guard"
+          "(((movz 31 0 0) (lbl 1) (cmp-i 31 64) (bcond \"hs\" 2) (str-rx 31 1 31 0) (add-i 31 31 8) (b 1) (lbl 2) (ret)))"
+          "((movz 31 0 0) (cmp-i 31 64) (bcond \"hs\" 2) (lbl 1)")
+        (chk "P1 A64 rot-guard (Sol M1): NZCV-live cset in body retains entry guard"
+          "(((movz 2 0 0) (lbl 1) (cmp-i 2 64) (bcond \"hs\" 2) (str-rx 31 1 2 0) (cset 3 \"lo\") (add-i 2 2 8) (b 1) (lbl 2) (ret)))"
+          "((movz 2 0 0) (cmp-i 2 64) (bcond \"hs\" 2) (lbl 1)")
+        (chk "P1 A64 rot-guard (Sol M1): call (bl) in body does not treat flags as dead"
+          "(((movz 2 0 0) (lbl 1) (cmp-i 2 64) (bcond \"hs\" 2) (str-rx 31 1 2 0) (bl \"foo\") (add-i 2 2 8) (b 1) (lbl 2) (ret)))"
+          "(cmp-i 2 64) (bcond \"hs\" 2)")
+        (chk "P1 A64 rot-guard (Sol M1): non-zero init=8 retains entry guard"
+          "(((movz 2 8 0) (lbl 1) (cmp-i 2 64) (bcond \"hs\" 2) (str-rx 31 1 2 0) (add-i 2 2 8) (b 1) (lbl 2) (ret)))"
+          "((movz 2 8 0) (cmp-i 2 64) (bcond \"hs\" 2) (lbl 1)")
+        (chk "P1 A64 rot-guard: valid zero-init loop (rd=2, init=0, N=64) elides dead entry guard"
+          "(((movz 2 0 0) (lbl 1) (cmp-i 2 64) (bcond \"hs\" 2) (str-rx 31 1 2 0) (add-i 2 2 8) (b 1) (lbl 2) (ret)))"
+          "((movz 2 0 0) (lbl 1) (str-rx 31 1 2 0)")
+        t))))
+
+;; Build `n` adverse-order (caller before callee) SSE2 IPRA chain entries into reversed chunk list `acc`
+;; with terminal function `n-1` writing GPR `term-reg` (`8` = r8 clobber neg, `9` = r9 positive preserving r8).
+(def- p1-ipra-chain-build ((i i64) (n i64) (term-reg i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    acc
+    (let* ((nm (cat "xfn:ch_" (str i)))
+           (body (if (fx< i (fx- n 1))
+                   (cat "((0 \"" nm "\") (12 4 8) (168 0 0) (9 \"xfn:ch_" (str (fx+ i 1)) "\") (11 4 8) (21))")
+                   (cat "((0 \"" nm "\") (4 " (str term-reg) " 42) (4 0 1) (21))")))
+           (row (cat "(\"" nm "\" 0 0 t " body " nil (ev 1 (air-fn \"ch_" (str i) "\")"
+                     " (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n")))
+      (p1-ipra-chain-build (fx+ i 1) n term-reg (cons row acc)))))
+
+;; Pin Sol M3 + Opus R3 L1: 500-hop adverse-order negative (r8 clobber), 500-hop positive (r9 clobber preserving r8),
+;; and tight 4,000-vs-1,000-hop linear complexity bound (no 500ms slack; fails if solver regresses to O(V * E)).
+(def- run-p1-ipra-chain-check ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((mk-chain
+           (lambda ((path str) (n i64) (treg i64)) -> str
+             (let* ((rows (p1-ipra-chain-build 0 n treg (list "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n")))
+                    (tail (cat "(\"xfn:ch_top\" 0 0 t ((0 \"xfn:ch_top\") (12 4 8) (1 8 7) (9 \"xfn:ch_0\") (1 0 8) (11 4 8) (21)) nil"
+                               " (ev 1 (air-fn \"ch_top\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+               (write-file path (bytes-concat (reverse (cons tail rows))))
+               path)))
+         (p500-neg (mk-chain (cat d "/p1_ipra_chain_500_neg.mir") 500 8))
+         (p500-pos (mk-chain (cat d "/p1_ipra_chain_500_pos.mir") 500 9))
+         (p1000-pos (mk-chain (cat d "/p1_ipra_chain_1000_pos.mir") 1000 9))
+         (p4000-pos (mk-chain (cat d "/p1_ipra_chain_4000_pos.mir") 4000 9)))
+    (fp-fail "P1 IRV neg (Sol M3): 500-hop adverse-order SSE2 IPRA chain propagates terminal r8 clobber"
+      "call-clobbered register"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file" p500-neg))
+    (fp-ok "P1 IRV pos (Opus L1): 500-hop adverse-order SSE2 IPRA chain preserves r8 across terminal r9 write"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file" p500-pos))
+    (let ((t0 (sys-time-ns)))
+      (fp-ok "P1 IRV pos (Opus L1): 1000-hop adverse-order SSE2 IPRA chain verifies cleanly"
+        (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file" p1000-pos))
+      (let ((t1 (sys-time-ns)))
+        (fp-ok "P1 IRV pos (Opus L1): 4000-hop adverse-order SSE2 IPRA chain verifies cleanly"
+          (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file" p4000-pos))
+        (let* ((t2 (sys-time-ns))
+               (d1000 (fx- t1 t0))
+               (d4000 (fx- t2 t1)))
+          (fp-check (cat "P1 IRV scaling (Opus L1): 4000-vs-1000-hop IPRA stays O(V+E) (t4000=" (str (fx/ d4000 1000000)) "ms, t1000=" (str (fx/ d1000 1000000)) "ms)")
+            (fx< d4000 (fx+ (fx* d1000 7) 40000000))))))
+    t))
+
+;; Build `k` deep `'clob` spill store MIR instructions `(3 5 -(320+8i) 1)` into reversed chunk list `acc`.
+(def- p1-deep-clob-stores ((i i64) (k i64) (acc (list str))) -> (list str)
+  (if (fx>= i k)
+    acc
+    (p1-deep-clob-stores (fx+ i 1) k (cons (cat "(3 5 " (str (fx- -320 (fx* i 8))) " 1) ") acc))))
+
+;; Pin Opus/Sol R3 M2: K=4000 vs K=500 deep `'clob` spill slots stay strictly sub-quadratic O(K log M).
+(def- run-p1-deep-clob-scaling ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((mk-clob
+           (lambda ((path str) (k i64)) -> str
+             (let* ((fs (fx+ 336 (fx* k 8)))
+                    (hdr (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n"
+                              "(\"xfn:dcl_cal\" 0 0 t ((0 \"xfn:dcl_cal\") (4 1 7) (4 0 1) (21)) nil"
+                              " (ev 1 (air-fn \"dcl_cal\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+                              "(\"xfn:dcl_main\" 0 " (str (fx+ fs 8)) " t ((0 \"xfn:dcl_main\") (18 5) (1 5 4) (20 0) (12 4 " (str fs) ") (9 \"xfn:dcl_cal\") "))
+                    (rows (p1-deep-clob-stores 0 k (list hdr)))
+                    (tail "(4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"dcl_main\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
+               (write-file path (bytes-concat (reverse (cons tail rows))))
+               path)))
+         (p500 (mk-clob (cat d "/p1_deep_clob_500.mir") 500))
+         (p4000 (mk-clob (cat d "/p1_deep_clob_4000.mir") 4000))
+         (t0 (sys-time-ns)))
+    (fp-ok "P1 IRV pos (Opus/Sol R3 M2): 500 deep 'clob spill slots verify cleanly"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file" p500))
+    (let ((t1 (sys-time-ns)))
+      (fp-ok "P1 IRV pos (Opus/Sol R3 M2): 4000 deep 'clob spill slots verify cleanly"
+        (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file" p4000))
+      (let* ((t2 (sys-time-ns))
+             (d500 (fx- t1 t0))
+             (d4000 (fx- t2 t1)))
+        (fp-check (cat "P1 IRV scaling (Opus/Sol R3 M2): 4000-vs-500 deep 'clob stays O(K log M) (t4000=" (str (fx/ d4000 1000000)) "ms, t500=" (str (fx/ d500 1000000)) "ms)")
+          (fx< d4000 (fx+ (fx* d500 14) 50000000)))))
+    t))
+
+;; Pin Sol R2 M1: selective `xa-air-ra-retarget-parcopies` preserves unaffected wide edges by `eq` and `P > 8` wl scales O(P log P).
+(def- run-p1-parcopy-retarget-check () -> bool (!io !fs-ro !exec)
+  (let ((st-bin (fp-bin "ALIEN_SELFTEST_BIN" "./build/alien-compiler-selftest")))
+    (if (not (sh/file-p st-bin))
+      (progn (print "[SKIP] P1 parcopy retarget check: alien-compiler-selftest not found") t)
+      (let* ((r (sys-exec (list st-bin "--call" "xa-air-ra-retarget-selftest") ""))
+             (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+        (if (and (fx= rc 0) (s/contains out "OK: retarget-parcopies selective eq"))
+          (fp-check "P1 RA (Sol R2 M1): selective alloca parcopy retargeting preserves wide unaffected edge by eq + P=512 wl" t)
+          (error (cat "[FAIL] P1 parcopy retarget selftest rc=" (str rc) " out=" out)))))))
+
+;; Pin Neon R2 M1 (m6/m7/m8/m10/m11), Opus R2 M1 (x_nodisj/x_noexempt), Opus R2 M2 (rsp-rel zinit), and Sol R2 M2 (64 KiB SIB-clob).
+(def- run-p1-r3-verifier-pins ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((mk-sib-clob
+           (lambda ((path str) (fsub i64) (boff i64) (n8 i64) (mask i64) (clob-off i64) (store-p bool)) -> str
+             (let ((sib-op (if store-p "(4 0 5) (188 8 2 0)" "(187 0 8 2)")))
+               (write-file path
+                 (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n"
+                      "(\"xfn:clob_cal\" 0 0 t ((0 \"xfn:clob_cal\") (4 1 7) (4 0 1) (21)) nil"
+                      " (ev 1 (air-fn \"clob_cal\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+                      "(\"xfn:clob_sib\" 0 " (str (fx+ fsub 8)) " t ("
+                      "(0 \"xfn:clob_sib\") (18 5) (1 5 4) (20 0) (12 4 " (str fsub) ") (3 5 -16 7) "
+                      "(14 8 5 " (str boff) ") (163 10 10) (8 3) (0 4) (163 0 0) (188 8 10 0) (11 10 8) (0 3) (10 10 " (str n8) ") (6 \"b\" 4) "
+                      "(9 \"xfn:clob_cal\") (3 5 " (str clob-off) " 1) (2 2 5 -16) (31 2 " (str mask) ") "
+                      "(14 8 5 " (str boff) ") " sib-op " (1 4 5) (19 5) (21)) nil"
+                      " (ev 1 (air-fn \"clob_sib\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
+               path)))
+         (mk-x64-zinit
+           (lambda ((path str) (pre str) (body str)) -> str
+             (write-file path
+               (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n"
+                    "(\"xfn:zr_ro\" 0 0 t ((0 \"xfn:zr_ro\") (10 6 1) (5 \"l\" 1) (38 0 7 0) (21) (0 1) (4 0 0) (21)) nil"
+                    " (ev 1 (air-fn \"zr_ro\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+                    "(\"xfn:zr_caller\" 0 296 t ("
+                    "(0 \"xfn:zr_caller\") (18 5) (1 5 4) (20 0) (12 4 288) " pre
+                    " (163 10 10) (8 3) (0 4) " body " (11 10 8) (0 3) (10 10 128) (6 \"b\" 4) "
+                    "(14 7 5 -160) (4 6 128) (9 \"xfn:zr_ro\") (1 4 5) (19 5) (21)) nil"
+                    " (ev 1 (air-fn \"zr_caller\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
+             path))
+         (mk-a64-zinit
+           (lambda ((path str) (pre str) (st-reg str) (call-idx i64)) -> str
+             (write-file path
+               (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil\n(\n"
+                    "(\"zr_a64_ro\" 0 0 t ((lbl \"zr_a64_ro\") (cmp-i 1 8) (bcond \"lt\" 1) (ldr-x 0 0 0) (ret) (lbl 1) (movz 0 0 0) (ret)) nil"
+                    " (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"zr_a64_ro\")"
+                    "  (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+                    "(\"zr_a64_caller\" 0 288 t ("
+                    "(lbl \"zr_a64_caller\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 272) " pre
+                    " (movz 3 0 0) (b 2) (lbl 1) (sub-i 16 29 144) (str-rx 31 " st-reg " 3 0) (add-i 3 3 8) "
+                    "(lbl 2) (cmp-i 3 128) (bcond \"lo\" 1) (sub-i 0 29 144) (movz 1 128 0) (bl \"zr_a64_ro\") "
+                    "(mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil"
+                    " (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (" (str call-idx) " (call \"zr_a64_ro\") 1))) (air-fn \"zr_a64_caller\")"
+                    "  (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
+             path)))
+    ;; 1. x86-64 alloca-sib-clob: disjoint adjacent positive (kills x_noexempt) + boundary -184 load/store negatives (kills m6/m7/x_nodisj)
+    (fp-ok "P1 IRV pos (Opus M1 x_noexempt): disjoint 'clob at [rbp-176] above [rbp-304..-176) SIB load accepted"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
+            (mk-sib-clob (cat d "/p1_sib_clob_ok.mir") 304 -304 128 120 -176 nil)))
+    (fp-fail "P1 IRV neg (Neon m6/m7 / Opus x_nodisj): SIB load overlapping 'clob at [rbp-184] rejected"
+      "SIB access through a frame address while a call-clobbered spill is live"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
+            (mk-sib-clob (cat d "/p1_sib_clob_ld_bad.mir") 304 -304 128 120 -184 nil)))
+    (fp-fail "P1 IRV neg (Neon m6/m7): SIB store overlapping 'clob at [rbp-184] rejected"
+      "SIB access through a frame address while a call-clobbered spill is live"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
+            (mk-sib-clob (cat d "/p1_sib_clob_st_bad.mir") 304 -304 128 120 -184 t)))
+    ;; 2. Sol R2 M2: 64 KiB sparse SIB-clobber span positive (disjoint at -48) and negative (overlapping at -56)
+    (fp-ok "P1 IRV pos (Sol R2 M2): 64 KiB SIB span disjoint from 'clob at [rbp-48] accepted"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
+            (mk-sib-clob (cat d "/p1_sib_64k_ok.mir") 65584 -65584 65536 65528 -48 nil)))
+    (fp-fail "P1 IRV neg (Sol R2 M2): 64 KiB SIB span overlapping 'clob at [rbp-56] rejected"
+      "SIB access through a frame address while a call-clobbered spill is live"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
+            (mk-sib-clob (cat d "/p1_sib_64k_bad.mir") 65584 -65584 65536 65528 -56 nil)))
+    ;; 3. x86-64 remat zinit: rbp + rsp positive controls, decoy lea base (m10), overlapping rbp/rsp soff (m8)
+    (fp-ok "P1 IRV pos: x86-64 remat rbp zinit with disjoint soff [rbp-24] accepted"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
+            (mk-x64-zinit (cat d "/p1_zinit_x64_ok.mir") "" "(3 5 -24 0) (163 0 0) (14 11 5 -160) (188 11 10 0) (2 0 5 -24)")))
+    (fp-ok "P1 IRV pos (Opus R2 M2): x86-64 remat rsp-relative zinit (14 11 4 136) accepted"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
+            (mk-x64-zinit (cat d "/p1_zinit_x64_rsp_ok.mir") "" "(3 5 -24 0) (163 0 0) (14 11 4 136) (188 11 10 0) (2 0 5 -24)")))
+    (fp-fail "P1 IRV neg (Neon m10): x86-64 remat zinit decoy lea r11 while op 188 writes r8 rejected"
+      "uninitialized bytes read by xfn:zr_ro"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
+            (mk-x64-zinit (cat d "/p1_zinit_x64_m10.mir") "(14 8 5 -288)" "(163 0 0) (14 11 5 -160) (188 8 10 0)")))
+    (fp-fail "P1 IRV neg (Neon m8): x86-64 remat zinit scratch save [rbp-40] overlapping [-160..-32) rejected"
+      "uninitialized bytes read by xfn:zr_ro"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
+            (mk-x64-zinit (cat d "/p1_zinit_x64_m8.mir") "" "(3 5 -40 0) (163 0 0) (14 11 5 -160) (188 11 10 0) (2 0 5 -40)")))
+    (fp-fail "P1 IRV neg (Opus R2 M2): x86-64 remat rsp zinit scratch save [rsp+144] overlapping [rsp+136..+264) rejected"
+      "uninitialized bytes read by xfn:zr_ro"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
+            (mk-x64-zinit (cat d "/p1_zinit_x64_rsp_bad.mir") "" "(3 4 144 0) (163 0 0) (14 11 4 136) (188 11 10 0) (2 0 4 144)")))
+    ;; 4. AArch64 remat zinit: positive control + decoy sub-i base (m11)
+    (fp-ok "P1 IRV pos: AArch64 remat fp zinit (sub-i 16 29 144 + str-rx 31 16 3 0) accepted"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "aarch64-none" "--air-file"
+            (mk-a64-zinit (cat d "/p1_zinit_a64_ok.mir") "" "16" 15)))
+    (fp-fail "P1 IRV neg (Neon m11): AArch64 remat zinit decoy sub-i x16 while str-rx writes x2 rejected"
+      "frame/stack/TC pointer passed in x0"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "aarch64-none" "--air-file"
+            (mk-a64-zinit (cat d "/p1_zinit_a64_m11.mir") "(sub-i 2 29 272)" "2" 16)))
+    t))
+
+;; Verify P1 Hardening Wave fail-closed IRV negatives (non-audited FP callee, bit-16 GPR clobber, A64 x28/x19 guards).
+(def- run-p1-call-leaf-negatives ((irv str) (d str)) -> bool (!io !fs !exec)
+  (let ((m-fp (cat d "/p1_neg_fp_ipra.mir"))
+        (m-s8 (cat d "/p1_neg_sse_r8.mir"))
+        (m-a28 (cat d "/p1_neg_a64_x28.mir")))
+    (write-file m-fp
+      (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n"
+           "(\"xfn:fp_cal\" 0 0 t ((0 \"xfn:fp_cal\") (118 0 0) (4 0 1) (21)) nil"
+           " (ev 1 (air-fn \"fp_cal\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+           "(\"xfn:fp_callr\" 0 0 t ((0 \"xfn:fp_callr\") (12 4 8) (1 8 7) (9 \"xfn:fp_cal\") (2 0 8 0) (11 4 8) (21)) nil"
+           " (ev 1 (air-fn \"fp_callr\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
+    (write-file m-s8
+      (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n"
+           "(\"xfn:s_cal\" 0 0 t ((0 \"xfn:s_cal\") (168 0 0) (4 8 0) (4 0 1) (21)) nil"
+           " (ev 1 (air-fn \"s_cal\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+           "(\"xfn:s_callr\" 0 0 t ((0 \"xfn:s_callr\") (12 4 8) (1 8 7) (9 \"xfn:s_cal\") (2 0 8 0) (11 4 8) (21)) nil"
+           " (ev 1 (air-fn \"s_callr\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
+    (write-file m-a28
+      (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil\n(\n"
+           "(\"bad_x28\" 0 0 t ((lbl \"bad_x28\") (mov-rr 0 28) (ret)) nil"
+           " (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"bad_x28\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
+    (fp-fail "P1 IRV neg: addss (op 118) callee is NOT IPRA-eligible (r8 clobbered)" "call-clobbered register r8"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file" m-fp))
+    (fp-fail "P1 IRV neg: bit-16 SSE2 callee writing r8 still clobbers r8" "call-clobbered register r8"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file" m-s8))
+    (fp-fail "P1 IRV neg: a64-alien-s leaf reading x28 still fails closed" "frame/stack/TC pointer"
+      (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "aarch64-none" "--air-file" m-a28))
+    (run-p1-a64-subs-negatives irv d)
+    (run-p1-a64-rot-guard-check)
+    (run-p1-parcopy-retarget-check)
+    (run-p1-r3-verifier-pins irv d)
+    (run-p1-deep-clob-scaling irv d)
+    (run-p1-ipra-chain-check irv d)
+    t))
+
+;; Extract the MIR dump slice for a single function `fn-lbl` (up to the next `("xfn:` entry).
+(def- fp-fn-mir-slice ((mir-s str) (fn-lbl str)) -> str
+  (let* ((pat (cat "(\"" fn-lbl "\""))
+         (i (s/index-of mir-s pat)))
+    (if (fx< i 0)
+      ""
+      (let* ((tail (substring mir-s (fx+ i (len pat)) (len mir-s)))
+             (j (s/index-of tail "(\"xfn:")))
+        (if (fx< j 0) (substring mir-s i (len mir-s)) (substring mir-s i (fx+ (fx+ i (len pat)) j)))))))
+
+;; Run the full P1 Hardening Wave compile + --verify-ir + live C-linked execution suite across x86-64, AArch64, Darwin.
+(def- run-p1-call-leaf-hardening ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((src (cat d "/p1_call_leaf.aln"))
+         (x64-o1 (cat d "/p1_x64_o1.o")) (x64-o2 (cat d "/p1_x64_o2.o")) (x64-os (cat d "/p1_x64_os.o"))
+         (x64-h (cat d "/p1_x64.h")) (x64-m (cat d "/p1_x64_o2.mir"))
+         (a64-o1 (cat d "/p1_a64_o1.o")) (a64-o2 (cat d "/p1_a64_o2.o")) (a64-os (cat d "/p1_a64_os.o"))
+         (a64-and (cat d "/p1_a64_android.o")) (a64-mac (cat d "/p1_a64_darwin.o"))
+         (a64-h (cat d "/p1_a64.h")))
+    (write-file src (cat (p1-call-leaf-mod-src) (p1-call-leaf-lbuf-src)))
+    (fp-ok "P1: x86-64-linux --alien-s --hidden -O1 --allow-fp-simd --verify-ir"
+      (list alien "--target" "x86-64-linux" "--alien-s" "--hidden" "-O1" "--allow-fp-simd" "--file" src "--out-obj" x64-o1 "--verify-ir" "--ir-verify-bin" irv))
+    (fp-ok "P1: x86-64-linux --alien-s --hidden -O2 --allow-fp-simd --verify-ir + header"
+      (list alien "--target" "x86-64-linux" "--alien-s" "--hidden" "-O2" "--allow-fp-simd" "--file" src "--out-obj" x64-o2 "--emit-header" x64-h "--emit-mir" x64-m "--verify-ir" "--ir-verify-bin" irv))
+    (let* ((mir-s (read-file x64-m))
+           (cmov-s (fp-fn-mir-slice mir-s "xfn:p1_cmov_after_call"))
+           (c-idx (s/index-of cmov-s "(9 \"xfn:p1_int_leaf\")"))
+           (m-ok (and (fx>= c-idx 0) (s/contains (substring cmov-s c-idx (len cmov-s)) "(76 ")))
+           (sel-s (fp-fn-mir-slice mir-s "xfn:p1_sel_spilled_arms"))
+           (sc-idx (s/index-of sel-s "(9 \"xfn:p1_int_leaf\")"))
+           (sm-ok (and (fx>= sc-idx 0) (s/contains (substring sel-s sc-idx (len sel-s)) "(76 "))))
+      (fp-check "P1 (Sol R2 M3 / Opus L3): xfn:p1_cmov_after_call emits (76 ...) strictly after (9 \"xfn:p1_int_leaf\")" m-ok)
+      (fp-check "P1 (Sol R2 M3): xfn:p1_sel_spilled_arms emits post-call CMOV (76 ...) with spilled select arms" sm-ok))
+    (fp-ok "P1: x86-64-linux --alien-s --hidden -Os --allow-fp-simd --verify-ir"
+      (list alien "--target" "x86-64-linux" "--alien-s" "--hidden" "-Os" "--allow-fp-simd" "--file" src "--out-obj" x64-os "--verify-ir" "--ir-verify-bin" irv))
+    (fp-ok "P1: x86-64-none -O2 --allow-fp-simd --verify-ir"
+      (list alien "--target" "x86-64-none" "-O2" "--allow-fp-simd" "--file" src "--out-obj" (cat d "/p1_x64_none.o") "--verify-ir" "--ir-verify-bin" irv))
+    (fp-ok "P1: aarch64-linux --alien-s --hidden -O1 --allow-fp-simd --verify-ir"
+      (list alien "--target" "aarch64-linux" "--alien-s" "--hidden" "-O1" "--allow-fp-simd" "--file" src "--out-obj" a64-o1 "--verify-ir" "--ir-verify-bin" irv))
+    (fp-ok "P1: aarch64-linux --alien-s --hidden -O2 --allow-fp-simd --verify-ir + header"
+      (list alien "--target" "aarch64-linux" "--alien-s" "--hidden" "-O2" "--allow-fp-simd" "--file" src "--out-obj" a64-o2 "--emit-header" a64-h "--verify-ir" "--ir-verify-bin" irv))
+    (fp-ok "P1: aarch64-linux --alien-s --hidden -Os --allow-fp-simd --verify-ir"
+      (list alien "--target" "aarch64-linux" "--alien-s" "--hidden" "-Os" "--allow-fp-simd" "--file" src "--out-obj" a64-os "--verify-ir" "--ir-verify-bin" irv))
+    (fp-ok "P1: aarch64-linux-android --alien-s --hidden -O2 --allow-fp-simd --verify-ir"
+      (list alien "--target" "aarch64-linux-android" "--android-api" "28" "--alien-s" "--hidden" "-O2" "--allow-fp-simd" "--file" src "--out-obj" a64-and "--verify-ir" "--ir-verify-bin" irv))
+    (fp-ok "P1: aarch64-apple-darwin --alien-s --hidden -O2 --allow-fp-simd --verify-ir"
+      (list alien "--target" "aarch64-apple-darwin" "--minos" "14.2" "--alien-s" "--hidden" "-O2" "--allow-fp-simd" "--file" src "--out-obj" a64-mac "--verify-ir" "--ir-verify-bin" irv))
+    (let ((cc (sh/which "clang")) (lld (fp-find-lld)) (qemu (fp-find-qemu)))
+      (if (stringp cc)
+        (let ((xc (cat d "/p1_x64_run.c")))
+          (write-file xc (cat "#include \"" x64-h "\"\n" (p1-call-leaf-c-body) "int main(void) { return run_p1_hardening(); }\n"))
+          (fp-ok "P1: x86-64 live exec (-O1)" (list cc "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" xc x64-o1 "-o" (cat d "/p1_x64_o1")))
+          (fp-ok "P1: x86-64 run (-O1)" (list (cat d "/p1_x64_o1")))
+          (fp-ok "P1: x86-64 live exec (-O2)" (list cc "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" xc x64-o2 "-o" (cat d "/p1_x64_o2")))
+          (fp-ok "P1: x86-64 run (-O2)" (list (cat d "/p1_x64_o2")))
+          (fp-ok "P1: x86-64 live exec (-Os)" (list cc "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" xc x64-os "-o" (cat d "/p1_x64_os")))
+          (fp-ok "P1: x86-64 run (-Os)" (list (cat d "/p1_x64_os"))))
+        (print "[SKIP] P1 x86-64 live exec: clang not found"))
+      (if (and (stringp cc) (stringp lld) (stringp qemu))
+        (let ((ac (cat d "/p1_a64_run.c")) (ao (cat d "/p1_a64_run.o")))
+          (write-file ac
+            (cat "#include \"" a64-h "\"\n" (p1-call-leaf-c-body)
+                 "static void exit_group(int code) { register long x0 __asm__(\"x0\") = code; register long x8 __asm__(\"x8\") = 94; __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8)); for (;;) {} }\n"
+                 "void _start(void) { exit_group(run_p1_hardening()); }\n"))
+          (fp-ok "P1: AArch64 clang compile harness"
+            (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffp-contract=off" "-ffreestanding" "-nostdlib" "-Wall" "-Wextra" "-Werror" "-c" ac "-o" ao))
+          (fp-ok "P1: AArch64 ld.lld link (-O1)" (list lld "-static" "-e" "_start" ao a64-o1 "-o" (cat d "/p1_a64_o1.elf")))
+          (fp-ok "P1: AArch64 qemu-aarch64 run (-O1)" (list qemu (cat d "/p1_a64_o1.elf")))
+          (fp-ok "P1: AArch64 ld.lld link (-O2)" (list lld "-static" "-e" "_start" ao a64-o2 "-o" (cat d "/p1_a64_o2.elf")))
+          (fp-ok "P1: AArch64 qemu-aarch64 run (-O2)" (list qemu (cat d "/p1_a64_o2.elf")))
+          (fp-ok "P1: AArch64 ld.lld link (-Os)" (list lld "-static" "-e" "_start" ao a64-os "-o" (cat d "/p1_a64_os.elf")))
+          (fp-ok "P1: AArch64 qemu-aarch64 run (-Os)" (list qemu (cat d "/p1_a64_os.elf")))
+          (fp-ok "P1: AArch64 Android ld.lld link (-O2)" (list lld "-static" "-e" "_start" ao a64-and "-o" (cat d "/p1_a64_and.elf")))
+          (fp-ok "P1: AArch64 Android qemu-aarch64 run (-O2)" (list qemu (cat d "/p1_a64_and.elf"))))
+        (print "[SKIP] P1 AArch64 live exec: clang, ld.lld, or qemu-aarch64 not found")))
+    (run-p1-call-leaf-negatives irv d)))
+
 ;; Main entrypoint executing the full Typed Alien-S Wave B3 (`--allow-fp-simd`) test matrix.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((alien (fp-bin "ALIEN_CLI_BIN" "./build/alien"))
@@ -1481,6 +2174,7 @@
           (run-r8-m1-while-check alien irv d)
           (run-r9-m1-hoist-check alien irv d)
           (run-w24-w27-integration alien irv d)
+          (run-p1-call-leaf-hardening alien irv d)
           (run-negatives alien irv d x64-m a64-m)
           (print "[OK] Typed Alien-S Wave B3 (--allow-fp-simd) test suite passed!")
           0)))))

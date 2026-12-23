@@ -301,3 +301,458 @@
         (xav-fp-scan-explicit-targets air-fn self-lbl ulbl iset m)
         (xav-fp-bfs-explicit-targets (list ent) (put (map) ent t) bm cbm self-lbl ulbl iset m)))
     (xav-fp-scan-explicit-targets air-fn self-lbl ulbl iset m)))
+
+;; Record reverse edges `callee -> callers` for one caller `nm`'s callee list `ds` (with per-caller dedup via `seen`)
+;; and report whether any callee is already disqualified (absent from `wmap`).
+(def- xav-amir-ipra-rev-deps ((nm str) (ds list) (wmap xai-str-int-map) (seen map) (rev map) (bad bool))
+  -> (values map bool)
+  (if (null ds)
+    (values rev bad)
+    (let ((d (car ds)))
+      (cond
+        ((has seen d) (xav-amir-ipra-rev-deps nm (cdr ds) wmap seen rev bad))
+        ((not (has wmap d)) (xav-amir-ipra-rev-deps nm (cdr ds) wmap (put seen d t) rev t))
+        (t (xav-amir-ipra-rev-deps nm (cdr ds) wmap (put seen d t)
+             (put rev d (cons nm (get-or rev d nil))) bad))))))
+
+;; Build reverse caller adjacency map `rev` (`callee -> callers`) and initial disqualified-caller worklist `bad-wl`
+;; in one O(V + E) pass over `edges`.
+(def- xav-amir-ipra-build-rev ((edges list) (wmap xai-str-int-map) (rev map) (bad-wl list))
+  -> (values map list)
+  (if (null edges)
+    (values rev bad-wl)
+    (let* ((e (car edges)) (nm (car e)))
+      (bind (rev1 bad) (xav-amir-ipra-rev-deps nm (cdr e) wmap (map) rev nil)
+        (xav-amir-ipra-build-rev (cdr edges) wmap rev1 (if bad (cons nm bad-wl) bad-wl))))))
+
+;; Append every surviving caller in `cs` (still present in `wmap`) onto prune worklist `wl`.
+(def- xav-amir-ipra-prune-enq ((cs list) (wmap xai-str-int-map) (wl list)) -> list
+  (if (null cs)
+    wl
+    (let ((c (car cs)))
+      (xav-amir-ipra-prune-enq (cdr cs) wmap (if (has wmap c) (cons c wl) wl)))))
+
+;; O(V + E) reverse-adjacency worklist GFP pruning: deletes every function that transitively calls a disqualified callee.
+(def- xav-amir-ipra-prune-wl ((wl list) (rev map) (wmap xai-str-int-map)) -> xai-str-int-map
+  (if (null wl)
+    wmap
+    (let ((fn (car wl)) (rest (cdr wl)))
+      (if (not (has wmap fn))
+        (xav-amir-ipra-prune-wl rest rev wmap)
+        (let ((w1 (del wmap fn)))
+          (xav-amir-ipra-prune-wl (xav-amir-ipra-prune-enq (get-or rev fn nil) w1 rest) rev w1))))))
+
+;; Propagate callee mask `cmask` into every surviving caller in `cs`, queueing modified callers not already in `in-wl`,
+;; decrementing edge-visit budget `steps` per visited edge (returns `steps < 0` on budget exhaustion).
+(def- xav-amir-ipra-lfp-push ((cs list) (cmask i64) (wmap xai-str-int-map) (wl list) (in-wl map) (steps i64))
+  -> (values xai-str-int-map list map i64)
+  (cond
+    ((null cs) (values wmap wl in-wl steps))
+    ((fx<= steps 0) (values wmap wl in-wl -1))
+    (t
+     (let ((c (car cs)) (s1 (fx- steps 1)))
+       (if (not (has wmap c))
+         (xav-amir-ipra-lfp-push (cdr cs) cmask wmap wl in-wl s1)
+         (let* ((ov (get wmap c)) (nv (fxor ov cmask)))
+           (if (fx= nv ov)
+             (xav-amir-ipra-lfp-push (cdr cs) cmask wmap wl in-wl s1)
+             (let ((w1 (put wmap c nv)))
+               (if (has in-wl c)
+                 (xav-amir-ipra-lfp-push (cdr cs) cmask w1 wl in-wl s1)
+                 (xav-amir-ipra-lfp-push (cdr cs) cmask w1 (cons c wl) (put in-wl c t) s1))))))))))
+
+;; O(V + E) worklist LFP write-mask propagation bounded by edge-visit budget `steps` (each vertex has <= 10 mask bits).
+(def- xav-amir-ipra-lfp-wl ((wl list) (in-wl map) (rev map) (wmap xai-str-int-map) (steps i64)) -> xai-str-int-map
+  (cond
+    ((null wl) wmap)
+    ((fx<= steps 0) (map))
+    (t (let* ((fn (car wl)) (rest (cdr wl)) (iw1 (del in-wl fn)) (cmask (get-or wmap fn 69575)))
+         (bind (w1 wl1 iw2 s1) (xav-amir-ipra-lfp-push (get-or rev fn nil) cmask wmap rest iw1 steps)
+           (if (fx< s1 0) (map) (xav-amir-ipra-lfp-wl wl1 iw2 rev w1 s1)))))))
+
+;; Count total caller->callee edges across `edges` in O(V + E) for the default LFP edge-visit budget.
+(def- xav-amir-ipra-edge-cnt ((edges list) (acc i64)) -> i64
+  (if (null edges) acc (xav-amir-ipra-edge-cnt (cdr edges) (fx+ acc (xav-list-len (cdr (car edges)))))))
+
+;; Seed LFP worklist with every surviving callee in `wmap` that has callers in `rev` and a non-zero local write mask.
+(def- xav-amir-ipra-lfp-seed ((wmap xai-str-int-map) (rev map)) -> (values list map)
+  (let ((wl (map-fold
+              (lambda ((acc list) (fn str) (m i64)) -> list
+                (if (and (not (fx= m 0)) (has rev fn)) (cons fn acc) acc))
+              nil wmap))
+        (iw (map-fold
+              (lambda ((acc map) (fn str) (m i64)) -> map
+                (if (and (not (fx= m 0)) (has rev fn)) (put acc fn t) acc))
+              (map) wmap)))
+    (values wl iw)))
+
+;; O(V + E) worklist solver for x86-64 verifier IPRA GFP eligibility pruning + LFP write-mask propagation
+;; with an explicit edge-visit budget `steps`.
+(def xav-amir-ipra-solve-wl-budget ((edges0 list) (w0 xai-str-int-map) (steps i64)) -> xai-str-int-map
+  (bind (rev bad-wl) (xav-amir-ipra-build-rev edges0 w0 (map) nil)
+    (let ((w1 (xav-amir-ipra-prune-wl bad-wl rev w0)))
+      (if (fx= (map-len w1) 0)
+        w1
+        (bind (wl0 iw0) (xav-amir-ipra-lfp-seed w1 rev)
+          (xav-amir-ipra-lfp-wl wl0 iw0 rev w1 steps))))))
+
+;; O(V + E) worklist solver for x86-64 verifier IPRA GFP eligibility pruning + LFP write-mask propagation.
+(def xav-amir-ipra-solve-wl ((edges0 list) (w0 xai-str-int-map)) -> xai-str-int-map
+  (xav-amir-ipra-solve-wl-budget edges0 w0 (fx+ 64 (fx* 16 (fx+ (map-len w0) (xav-amir-ipra-edge-cnt edges0 0))))))
+
+;; Persistent AVL tree of 256-byte (32-slot) deep-`'clob` chunk bitmasks `#(chunk-id mask32 height left right)`.
+;; Guarantees O(log M) insert/delete (where M <= C/32 for dense deep slots) and tail-recursive O(log M) range-hit
+;; queries for arbitrary span widths (1 B to 8 MiB+).
+(def- xav-rs-cavl-h (nd) -> i64
+  (if (null nd) 0 (at nd 2)))
+
+(def- xav-rs-cavl-mk ((k i64) (m i64) l r) -> vec
+  (let ((hl (xav-rs-cavl-h l)) (hr (xav-rs-cavl-h r)))
+    (vec k m (fx+ 1 (if (fx> hl hr) hl hr)) l r)))
+
+(def- xav-rs-cavl-rot-r ((nd vec)) -> vec
+  (let ((l (at nd 3)))
+    (xav-rs-cavl-mk (at l 0) (at l 1) (at l 3)
+      (xav-rs-cavl-mk (at nd 0) (at nd 1) (at l 4) (at nd 4)))))
+
+(def- xav-rs-cavl-rot-l ((nd vec)) -> vec
+  (let ((r (at nd 4)))
+    (xav-rs-cavl-mk (at r 0) (at r 1)
+      (xav-rs-cavl-mk (at nd 0) (at nd 1) (at nd 3) (at r 3))
+      (at r 4))))
+
+(def- xav-rs-cavl-bal ((k i64) (m i64) l r) -> vec
+  (let ((bf (fx- (xav-rs-cavl-h l) (xav-rs-cavl-h r))))
+    (cond
+      ((fx> bf 1)
+       (if (fx< (fx- (xav-rs-cavl-h (at l 3)) (xav-rs-cavl-h (at l 4))) 0)
+         (xav-rs-cavl-rot-r (xav-rs-cavl-mk k m (xav-rs-cavl-rot-l l) r))
+         (xav-rs-cavl-rot-r (xav-rs-cavl-mk k m l r))))
+      ((fx< bf -1)
+       (if (fx> (fx- (xav-rs-cavl-h (at r 3)) (xav-rs-cavl-h (at r 4))) 0)
+         (xav-rs-cavl-rot-l (xav-rs-cavl-mk k m l (xav-rs-cavl-rot-r r)))
+         (xav-rs-cavl-rot-l (xav-rs-cavl-mk k m l r))))
+      (t (xav-rs-cavl-mk k m l r)))))
+
+;; Set 32-bit mask `bits` (non-zero) in chunk `ck`, preserving pointer identity (`eq`) when already set.
+(def xav-rs-cavl-or (nd (ck i64) (bits i64)) -> vec
+  (if (null nd)
+    (vec ck bits 1 nil nil)
+    (let ((k (at nd 0)) (m (at nd 1)) (l (at nd 3)) (r (at nd 4)))
+      (cond
+        ((fx< ck k)
+         (let ((nl (xav-rs-cavl-or l ck bits)))
+           (if (eq nl l) nd (xav-rs-cavl-bal k m nl r))))
+        ((fx> ck k)
+         (let ((nr (xav-rs-cavl-or r ck bits)))
+           (if (eq nr r) nd (xav-rs-cavl-bal k m l nr))))
+        (t
+         (let ((nm (fxor m bits)))
+           (if (fx= nm m) nd (vec k nm (at nd 2) l r))))))))
+
+;; Remove and return the minimum-key node `(values min-k min-m rest-tree)` of non-null AVL tree `nd`.
+(def- xav-rs-cavl-pop-min ((nd vec)) -> (values i64 i64 any)
+  (let ((l (at nd 3)))
+    (if (null l)
+      (values (at nd 0) (at nd 1) (at nd 4))
+      (bind (mk mm nl) (xav-rs-cavl-pop-min l)
+        (values mk mm (xav-rs-cavl-bal (at nd 0) (at nd 1) nl (at nd 4)))))))
+
+;; Clear 32-bit mask `bits` in chunk `ck`, deleting empty chunks and preserving `eq` when unchanged.
+(def xav-rs-cavl-clr (nd (ck i64) (bits i64))
+  (if (null nd)
+    nil
+    (let ((k (at nd 0)) (m (at nd 1)) (l (at nd 3)) (r (at nd 4)))
+      (cond
+        ((fx< ck k)
+         (let ((nl (xav-rs-cavl-clr l ck bits)))
+           (if (eq nl l) nd (xav-rs-cavl-bal k m nl r))))
+        ((fx> ck k)
+         (let ((nr (xav-rs-cavl-clr r ck bits)))
+           (if (eq nr r) nd (xav-rs-cavl-bal k m l nr))))
+        (t
+         (let ((nm (fxand m (fxxor bits -1))))
+           (cond
+             ((fx= nm m) nd)
+             ((not (fx= nm 0)) (vec k nm (at nd 2) l r))
+             ((null l) r)
+             ((null r) l)
+             (t
+              (bind (sk sm nr) (xav-rs-cavl-pop-min r)
+                (xav-rs-cavl-bal sk sm l nr))))))))))
+
+;; Fold every `(chunk-id, mask)` node of `src` into `dst` via `xav-rs-cavl-or`.
+(def- xav-rs-cavl-fold-or (src dst)
+  (if (null src)
+    dst
+    (let* ((d1 (xav-rs-cavl-fold-or (at src 3) dst))
+           (d2 (xav-rs-cavl-or d1 (at src 0) (at src 1))))
+      (xav-rs-cavl-fold-or (at src 4) d2))))
+
+;; Union two deep-`'clob` chunk AVL trees in O(min(Ma, Mb) log max(Ma, Mb)), preserving `eq` on `ta` when unchanged.
+(def xav-rs-cavl-union (ta tb)
+  (cond
+    ((null tb) ta)
+    ((null ta) tb)
+    ((eq ta tb) ta)
+    ((fx<= (xav-rs-cavl-h tb) (xav-rs-cavl-h ta)) (xav-rs-cavl-fold-or tb ta))
+    (t (xav-rs-cavl-fold-or ta tb))))
+
+;; Tail-recursive O(log M) range-hit query: true iff any set bit in `nd` intersects chunks `[clo, chi]` masked by `wlo`/`whi`.
+(def xav-rs-cavl-hit-p (nd (clo i64) (chi i64) (wlo i64) (whi i64)) -> bool
+  (if (null nd)
+    nil
+    (let ((k (at nd 0)) (m (at nd 1)))
+      (cond
+        ((fx< k clo) (xav-rs-cavl-hit-p (at nd 4) clo chi wlo whi))
+        ((fx> k chi) (xav-rs-cavl-hit-p (at nd 3) clo chi wlo whi))
+        ((fx= clo chi) (not (fx= (fxand m (fxand wlo whi)) 0)))
+        ((fx= k clo)
+         (if (not (fx= (fxand m wlo) 0))
+           t
+           (xav-rs-cavl-hit-p (at nd 4) (fx+ clo 1) chi 4294967295 whi)))
+        ((fx= k chi)
+         (if (not (fx= (fxand m whi) 0))
+           t
+           (xav-rs-cavl-hit-p (at nd 3) clo (fx- chi 1) wlo 4294967295)))
+        (t t)))))
+
+;; Verify AVL invariants (strict BST order, `|hl - hr| <= 1`, non-zero masks), returning `(values ok height nodes)`.
+(def xav-rs-cavl-check (nd has-lo (lo i64) has-hi (hi i64)) -> (values bool i64 i64)
+  (if (null nd)
+    (values t 0 0)
+    (let ((k (at nd 0)) (m (at nd 1)) (h (at nd 2)) (l (at nd 3)) (r (at nd 4)))
+      (if (or (fx= m 0) (and has-lo (fx<= k lo)) (and has-hi (fx>= k hi)))
+        (values nil 0 0)
+        (bind (okl hl nl) (xav-rs-cavl-check l has-lo lo t k)
+          (bind (okr hr nr) (xav-rs-cavl-check r t k has-hi hi)
+            (let ((eh (fx+ 1 (if (fx> hl hr) hl hr))) (bf (fx- hl hr)))
+              (values (and okl okr (fx= h eh) (fx>= bf -1) (fx<= bf 1)) eh (fx+ 1 (fx+ nl nr))))))))))
+
+;; Update overflow map `ov` for `off -> val` while maintaining O(log M) 256B-chunk deep-`'clob` AVL index at sentinel key `1`.
+(def xav-rs-ov-put-clob ((ov xai-rslots-ov) (off i64) oldv val) -> xai-rslots-ov
+  (let ((ov1 (if (null val) (del ov off) (put ov off val))))
+    (if (not (fx= (fxand off 7) 0))
+      ov1
+      (let ((ck (fxshr off 8))
+            (bit (fxshl 1 (fxand (fxshr off 3) 31))))
+        (cond
+          ((and (eq val 'clob) (not (eq oldv 'clob)))
+           (put ov1 1 (xav-rs-cavl-or (get-or ov1 1 nil) ck bit)))
+          ((and (eq oldv 'clob) (not (eq val 'clob)))
+           (let ((nt (xav-rs-cavl-clr (get-or ov1 1 nil) ck bit)))
+             (if (null nt) (del ov1 1) (put ov1 1 nt))))
+          (t ov1))))))
+
+;; O(1) 3-bit SWAR check: true iff any lane `k in [a, b]` (`0 <= a <= b <= 18`) of 57-bit word `w` holds `'clob` (code 6).
+(def- xav-rs-word-clob-p ((w i64) (a i64) (b i64)) -> bool
+  (if (or (fx= w 0) (fx> a b))
+    nil
+    (let* ((d (fxxor w 123527304065019318))
+           (nz (fxor d (fxor (fxshr d 1) (fxshr d 2))))
+           (cb (fxand (fxxor nz -1) 20587884010836553))
+           (mask (fx- (fxshl 1 (fx* (fx+ b 1) 3)) (fxshl 1 (fx* a 3)))))
+      (not (fx= (fxand cb mask) 0)))))
+
+;; O(1) packed SWAR + O(log M) 256B-chunk AVL check: true iff any `'clob` spill slot overlaps rbp-relative `[roff, roff + w)`.
+(def xav-amir-clob-range-fast-p ((rs xai-rslots-map) (roff i64) (w i64)) -> bool
+  (let ((lo (fxand roff -8)) (hi (fx+ roff w)))
+    (if (or (eq rs 0) (fx>= lo hi))
+      nil
+      (let* ((hi-slot (fxand (fx- hi 1) -8))
+             (w0 (if (numberp rs) rs (car rs)))
+             (w1 (if (numberp rs) 0 (car (cdr rs))))
+             (pk-hit
+               (if (and (fx<= lo -16) (fx>= hi-slot -312))
+                 (let* ((off-hi (if (fx< hi-slot -16) hi-slot -16))
+                        (s-lo (fxshr (fx- -16 off-hi) 3))
+                        (s-hi (fxshr (fx- -16 lo) 3)))
+                   (or (and (fx<= s-lo 18) (xav-rs-word-clob-p w0 s-lo (if (fx< s-hi 18) s-hi 18)))
+                       (and (not (fx= w1 0)) (fx>= s-hi 19) (fx<= s-lo 37)
+                            (xav-rs-word-clob-p w1 (if (fx> s-lo 19) (fx- s-lo 19) 0)
+                              (fx- (if (fx< s-hi 37) s-hi 37) 19)))))
+                 nil)))
+        (cond
+          (pk-hit t)
+          ((numberp rs) nil)
+          (t
+           (let* ((ov (cdr (cdr rs)))
+                  (tr (if (fx= (map-len ov) 0) nil (get-or ov 1 nil))))
+             (if (not (vecp tr))
+               nil
+               (let* ((clo (fxshr lo 8))
+                      (chi (fxshr hi-slot 8))
+                      (wlo (fx- 4294967296 (fxshl 1 (fxand (fxshr lo 3) 31))))
+                      (whi (fx- (fxshl 1 (fx+ (fxand (fxshr hi-slot 3) 31) 1)) 1)))
+                 (xav-rs-cavl-hit-p tr clo chi wlo whi))))))))))
+
+;; Exact `(idx-reg scale width disp)` for an x86-64 integer SIB load/store, or `nil` for XMM/VSIB/malformed ops.
+(def- xav-amir-sib-geom ((ins list) (mkind i64)) -> any
+  (let* ((op (car ins)) (disp (if (fx>= (xav-list-len ins) 5) (nth 4 ins) 0)))
+    (cond ((not (and (fixnump disp) (fx>= disp -1000000) (fx<= disp 1000000))) nil)
+          ((fx= mkind 6) (case op (40 (vec (xav-i3 ins) 1 1 disp)) (246 (vec (xav-i3 ins) 1 2 disp)) (247 (vec (xav-i3 ins) 1 4 disp))
+                           ((42 120) (vec (xav-i3 ins) 4 4 disp)) (187 (vec (xav-i3 ins) 1 8 disp)) (44 (vec (xav-i3 ins) 8 8 disp)) (else nil)))
+          (t (case op (41 (vec (xav-i2 ins) 1 1 disp)) (389 (vec (xav-i2 ins) 1 2 disp)) (248 (vec (xav-i2 ins) 1 4 disp))
+               (43 (vec (xav-i2 ins) 4 4 disp)) ((188 190) (vec (xav-i2 ins) 1 8 disp)) (45 (vec (xav-i2 ins) 8 8 disp)) (else nil))))))
+
+;; Return entry-rsp-relative verified span `(cons lo hi)` for bounded x86-64 `l.alloca` SIB access `ins`, or `nil`.
+(def- xav-amir-alloca-sib-span ((ins list) (mkind i64) (base i64) (st xai-amir-st) (rt-tbls any) (fn-name str))
+  (let* ((rsp (at st 0)) (framed (xav-flag-pm (at st 2) 1)) (fpm (at st 10))
+         (bbe (if (and (xav-rt-raw-s-p rt-tbls) framed (not (fx= base 4)) (not (fx= base 5))) (xav-fp-base-ea base rsp framed fpm) nil))
+         (g (if (and (fixnump bbe) (fx< bbe -16) (fx>= bbe rsp)) (xav-amir-sib-geom ins mkind) nil)))
+    (if (null g) nil
+      (let* ((ir (at g 0)) (sc (at g 1)) (w (at g 2)) (dp (at g 3)) (um (at st 12)) (ubnds (at st 11)))
+        (if (or (not (fixnump ir)) (fx< ir 0) (fx>= ir 16) (not (null (xav-fp-base-ea ir rsp framed fpm))) (xav-amir-ro-reg-p fpm ir)
+                (fx= (fxand um (xav-bitm ir)) 0))
+          nil
+          (let* ((u (fxand (get ubnds ir) 2147483647)) (mx (fx- u 1)) (lo (fx+ bbe dp))
+                 (hi (fx+ lo (fx+ (fx* mx sc) w))) (ahi (xav-amir-alloca-hi (at st 7) rt-tbls fn-name)))
+            (if (and (fx>= u 1) (fx<= mx 1048576) (fx>= lo rsp) (fx<= hi ahi)
+                     (or (and (not (fx= mkind 6)) (not (fx= (car ins) 190)))
+                         (not (xav-us-hit-p (xav-fpm-us fpm) lo hi))))
+              (cons lo hi) nil)))))))
+
+;; True when x86-64 SIB load (`mkind == 6`) or store (`mkind == 7`) through `l.alloca` base `base` is proven in-bounds.
+(def xav-amir-alloca-sib-ok-p ((ins list) (mkind i64) (base i64) (st xai-amir-st) (rt-tbls any) (fn-name str)) -> bool
+  (not (null (xav-amir-alloca-sib-span ins mkind base st rt-tbls fn-name))))
+
+;; True when verified bounded x86-64 `l.alloca` SIB access `ins` is also provably disjoint from all `'clob` spill slots
+;; (reuses `xav-amir-alloca-sib-span` geometry and queries `O(1)` SWAR + `O(log M)` 256B-chunk AVL deep-`'clob` index).
+(def xav-amir-alloca-sib-clob-ok-p ((ins list) (mkind i64) (base i64) (st xai-amir-st) (rt-tbls any) (fn-name str)) -> bool
+  (let ((sp (xav-amir-alloca-sib-span ins mkind base st rt-tbls fn-name)))
+    (and (not (null sp)) (not (xav-amir-clob-range-fast-p (at st 6) (fx+ (car sp) 8) (fx- (cdr sp) (car sp)))))))
+
+;; Upgrade one token `cur` to a proven tag-000 word (`(f0 . ns)` when named, `'tag0` otherwise), leaving pointer/frame/stale unchanged.
+(def- xav-a64-csp-tok-to-f0 (cur (gcs map)) -> (or sym pair)
+  (cond
+    ((xav-a64-csp-no-tag0-tok-p cur) cur)
+    ((pairp (xav-a64-csp-tnames cur)) (if (eq (car cur) 'f0) cur (cons 'f0 (cdr cur))))
+    ((xav-a64-csp-tag0-p cur gcs) cur)
+    (t 'tag0)))
+
+;; Refine ONLY GPR `r` in `st` to a proven tag-000 word (never broadcasting to unrelated registers by SSA name).
+(def xav-a64-csp-refine-reg-one ((st vec) (r i64) (gcs map)) -> vec
+  (if (or (fx< r 0) (fx>= r 31))
+    st
+    (let* ((cur (at st r)) (nw (xav-a64-csp-tok-to-f0 cur gcs)))
+      (if (eq nw cur) st (put st r nw)))))
+
+;; Refine every GPR `r` (`[r, 31)`) whose bit is set in `gm` via `xav-a64-csp-refine-reg-one`.
+(def- xav-a64-csp-refine-gmask ((st vec) (gm i64) (r i64) (gcs map)) -> vec
+  (cond
+    ((or (fx>= r 31) (fx= gm 0)) st)
+    ((not (fx= (fxand gm (xav-bit r)) 0))
+     (xav-a64-csp-refine-gmask (xav-a64-csp-refine-reg-one st r gcs) gm (fx+ r 1) gcs))
+    (t (xav-a64-csp-refine-gmask st gm (fx+ r 1) gcs))))
+
+;; Upgrade ONLY GPRs (`300..330`) and frame slots (`< 0`) in `st` whose MIR copy-ID in `tmap` equals `vid`.
+(def xav-a64-csp-refine-vid ((st vec) (vid i64) (gcs map)) -> vec
+  (if (fx< vid 0)
+    st
+    (let* ((tm (at st 67))
+           (s1 (map-fold (lambda ((s vec) (k i64) (v i64)) -> vec
+                           (if (and (fx>= k 300) (fx< k 331) (fx= v vid))
+                             (xav-a64-csp-refine-reg-one s (fx- k 300) gcs)
+                             s))
+                 st tm))
+           (m0 (at s1 64))
+           (m1 (map-fold (lambda ((m map) (k i64) (v i64)) -> map
+                           (if (and (fx< k 0) (fx= v vid) (has m k))
+                             (let* ((cur (get m k)) (nw (xav-a64-csp-tok-to-f0 cur gcs)))
+                               (if (eq nw cur) m (put m k nw)))
+                             m))
+                 m0 tm)))
+      (if (eq m1 m0) s1 (put s1 64 m1)))))
+
+;; On a proven `r == 0` edge, upgrade ONLY MIR-verified copies of `r`'s `(and-bm r src 0 2)` source (`tmap[r]` and `tmap[100+r]`).
+(def xav-a64-csp-refine-tmap-zero ((st vec) (r i64) (gcs map)) -> vec
+  (if (or (fx< r 0) (fx>= r 31))
+    st
+    (let* ((tm (at st 67))
+           (vid (get-or tm r -1))
+           (s1 (if (fx>= vid 0) (xav-a64-csp-refine-vid st vid gcs) st))
+           (gm (get-or tm (fx+ 100 r) 0)))
+      (if (fx> gm 0) (xav-a64-csp-refine-gmask s1 gm 0 gcs) s1))))
+
+;; On a proven `r != 0` edge, upgrade ONLY MIR-verified GPRs in `tmap[150+r]` (set by `(cset r "eq")` after `tmap[200]`).
+(def xav-a64-csp-refine-tmap-nz ((st vec) (r i64) (gcs map)) -> vec
+  (if (or (fx< r 0) (fx>= r 31))
+    st
+    (let ((gm (get-or (at st 67) (fx+ 150 r) 0)))
+      (if (fx> gm 0) (xav-a64-csp-refine-gmask st gm 0 gcs) st))))
+
+;; True when `tgt` is a non-returning runtime trap safe in a frameless callee-save body (excluding `rt_unwind_return`).
+(def- xav-amir-cs-push-trap-p (tgt) -> bool
+  (and (stringp tgt) (xav-trap-label-p tgt) (not (equal tgt "rt_unwind_return"))))
+
+;; True when `imap[i..)` starts with exact LIFO pops `(19 r_k) ... (19 r_1)` followed immediately by `(21)` (`ret`).
+(def- xav-amir-cs-push-epi-p ((imap xai-inst-vec) (i i64) (n i64) (rregs list)) -> bool
+  (cond
+    ((null rregs) (and (fx< i n) (equal (at imap i) '(21))))
+    ((fx>= i n) nil)
+    (t
+     (let ((ins (at imap i)))
+       (and (fx= (car ins) 19) (equal (xav-i1 ins) (car rregs))
+            (xav-amir-cs-push-epi-p imap (fx+ i 1) n (cdr rregs)))))))
+
+;; Collect contiguous distinct SysV callee-save pushes `(18 r)` (`rbx`/`r14`/`r15`) starting at `i`, returning
+;; `(values ok pe rev-regs)` where `rev-regs` is exact LIFO pop order.
+(def- xav-amir-cs-push-run ((imap xai-inst-vec) (i i64) (n i64) (seen i64) (acc list)) -> (values bool i64 list)
+  (if (fx>= i n)
+    (values (not (null acc)) i acc)
+    (let ((ins (at imap i)))
+      (if (not (fx= (car ins) 18))
+        (values (not (null acc)) i acc)
+        (let* ((r (xav-i1 ins))
+               (rb (if (fixnump r) (xav-bitm r) 0)))
+          (if (or (fx= (fxand rb 49160) 0) (not (fx= (fxand seen rb) 0)))
+            (values nil i nil)
+            (xav-amir-cs-push-run imap (fx+ i 1) n (fxor seen rb) (cons r acc))))))))
+
+;; Verify every instruction in frameless body `imap[i..n)` keeps prologue-pushed slots strictly unobservable, touches
+;; neither `rsp` nor `rbp` nor unsafe/unmodelled ops, never jumps back to entry, sees at least one exact LIFO
+;; `(19 r_k)...(19 r_1)(21)` epilogue (`saw-epi`), and exits only via those epilogues or non-unwind traps.
+(def- xav-amir-cs-push-body-ok-p ((imap xai-inst-vec) (i i64) (n i64) (rregs list) (step i64)
+                                  (l2b xai-str-int-map) (entry-k str) (saw-epi bool)) -> bool
+  (if (fx>= i n)
+    saw-epi
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (cond
+        ((fx= op 19)
+         (and (xav-amir-cs-push-epi-p imap i n rregs)
+              (xav-amir-cs-push-body-ok-p imap (fx+ i step) n rregs step l2b entry-k t)))
+        ((or (fx= op 18) (fx= op 53) (fx= op 59) (fx= op 60)) nil)
+        ((fx= op 9)
+         (and (xav-amir-cs-push-trap-p (xav-i1 ins))
+              (xav-amir-cs-push-body-ok-p imap (fx+ i 1) n rregs step l2b entry-k saw-epi)))
+        ((or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8))
+         (let* ((tgt (if (or (fx= op 5) (fx= op 6)) (xav-i2 ins) (xav-i1 ins)))
+                (tk (xav-lbl-key tgt)))
+           (and (not (equal tk entry-k))
+                (or (has l2b tk) (xav-amir-cs-push-trap-p tgt))
+                (xav-amir-cs-push-body-ok-p imap (fx+ i 1) n rregs step l2b entry-k saw-epi))))
+        ((or (fx= op 0) (fx= op 51) (fx= op 75) (fx= op 186) (fx= op 191) (fx= op 267))
+         (xav-amir-cs-push-body-ok-p imap (fx+ i 1) n rregs step l2b entry-k saw-epi))
+        (t
+         (bind (rm wm xr xw) (xav-amir-rw-masks ins)
+           (and (fx= (fxand (fxor rm wm) 48) 0)
+                (not (and (fx= rm 0) (fx= wm 0) (fx= xr 0) (fx= xw 0)))
+                (xav-amir-cs-push-body-ok-p imap (fx+ i 1) n rregs step l2b entry-k saw-epi))))))))
+
+;; True when `(18 r)` at entry-block index `si` is part of a pure frameless SysV callee-save prologue push sequence
+;; `(18 r_1)...(18 r_k)` (`rbx`/`r14`/`r15`, distinct) after optional stack-check, whose pushed stack slots are never
+;; observed or shifted in the body and are restored strictly by exact LIFO `(19 r_k)...(19 r_1)(21)` epilogues.
+(def xav-amir-cs-push-save-p ((imap xai-inst-vec) (si i64) (l2b xai-str-int-map)) -> bool
+  (let ((n (vec-len imap)))
+    (if (or (fx<= si 0) (fx>= si n) (not (fx= (car (at imap 0)) 0)))
+      nil
+      (let* ((ek (xav-lbl-key (xav-i1 (at imap 0))))
+             (p0 (if (and (fx>= n 4) (equal (at imap 1) '(70 11 504)) (equal (at imap 2) '(22 4 11))
+                          (equal (at imap 3) '(5 "be" "rt_sb_stack_err")))
+                   4 1)))
+        (if (or (not (stringp ek)) (fx< si p0))
+          nil
+          (bind (ok pe rregs) (xav-amir-cs-push-run imap p0 n 0 nil)
+            (and ok
+                 (xav-amir-cs-push-body-ok-p imap pe n rregs (fx+ (xav-list-len rregs) 1) l2b ek nil))))))))

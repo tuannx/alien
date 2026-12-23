@@ -61,7 +61,7 @@
 ;; Classifies any location belonging to the unified FP/SIMD register-and-slot partition: SIMD slots and the register
 ;; names `xmm*`/`ymm*`/`zmm*` and `d`/`q`/`v` followed by a digit (`simd-loc-p` or `fp-reg-p`, dispatched on the
 ;; first character so general-purpose register names cost one test).
-(def- xa-air-ra-parcopy-fp-simd-p (loc)
+(def xa-air-ra-parcopy-fp-simd-p (loc)
   (cond
     ((pairp loc) (xa-air-ra-parcopy-simd-loc-p loc))
     ((stringp loc)
@@ -115,11 +115,15 @@
         (xa-air-ra-parcopy-expand (cdr rem) fp-locs fp-simd-acc (cons p gpr-acc) changed)))))
 
 ;; Partition GPR vs unified FP/SIMD moves (with transitive slot-closure so shared raw-slots stay together); without an
-;; FP/SIMD move no location can join that partition, so the closure is skipped.
+;; FP/SIMD move no location can join that partition, and wide mixed edges (`> 16`) use the O(P log P) worklist closure.
 (def- xa-air-ra-parcopy-partition (copies)
   (let ((seeded (xa-air-ra-parcopy-seed copies (map) nil nil)))
-    (if (null (nth 1 seeded)) (list (nth 2 seeded) nil)
-      (xa-air-ra-parcopy-expand (nth 2 seeded) (nth 0 seeded) (nth 1 seeded) nil nil))))
+    (cond
+      ((null (nth 1 seeded)) (list (nth 2 seeded) nil))
+      ((null (nth 2 seeded)) (list nil (reverse (nth 1 seeded))))
+      ((xa-air-ra-len-le-p (nth 2 seeded) 16)
+       (xa-air-ra-parcopy-expand (nth 2 seeded) (nth 0 seeded) (nth 1 seeded) nil nil))
+      (t (xa-air-ra-parcopy-expand-wl (nth 2 seeded) (nth 0 seeded) (nth 1 seeded))))))
 
 ;; Counts how many pending parallel copies still read each source location to find safe overwrite targets.
 (def- xa-air-ra-parcopy-src-counts (rem counts)
@@ -155,7 +159,7 @@
         (cons (if (equal (cdr p) old-src) (cons (car p) new-src) p) acc)))))
 
 ;; Emit move lowering mem-to-mem via `mem-tmp` (never emitting mem-to-mem directly!)
-(def- xa-air-ra-parcopy-emit-mov (dst src mem-tmp acc)
+(def xa-air-ra-parcopy-emit-mov (dst src mem-tmp acc)
   (if (and (xa-air-ra-parcopy-slot-p dst) (xa-air-ra-parcopy-slot-p src))
     (cons (list 'mov dst mem-tmp) (cons (list 'mov mem-tmp src) acc))
     (cons (list 'mov dst src) acc)))
@@ -235,13 +239,13 @@
            (xa-air-ra-parcopy-loop
              nrem cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p (fx+ steps 1) max-steps acc1)))))))
 
-;; Runs the parallel-copy scheduler on one non-empty class partition with a `4*(N+1)` step bound.
+;; Runs the parallel-copy scheduler on one non-empty class partition (fast scan for `P <= 16`, O(P log P) worklist for `P > 16`).
 (def- xa-air-ra-parcopy-run-part (part cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p)
-  (if (null part)
-    nil
-    (xa-air-ra-parcopy-loop
-      part cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p
-      0 (fx* 4 (fx+ 1 (xa-list-len part))) nil)))
+  (cond
+    ((null part) nil)
+    ((xa-air-ra-len-le-p part 16)
+     (xa-air-ra-parcopy-loop part cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p 0 (fx* 4 (fx+ 1 (xa-list-len part))) nil))
+    (t (xa-air-ra-parcopy-wl part cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p))))
 
 ;; Top-level parallel-copy resolver without frame facts (xa-air-ra-resolve-parcopy-fp).
 (def xa-air-ra-resolve-parcopy (copies tmp-reg) (xa-air-ra-resolve-parcopy-fp copies tmp-reg nil))
@@ -2038,7 +2042,7 @@
     loc))
 
 ;; Maps `(dst-vid . src-vid)` edge-copy pairs into allocated physical locations with SIMD slot tagging.
-(def- xa-air-ra-map-ec-pairs (pairs loc-map vrep-m acc)
+(def xa-air-ra-map-ec-pairs (pairs loc-map vrep-m acc)
   (if (null pairs)
     (reverse acc)
     (let* ((p (car pairs))
@@ -2053,25 +2057,6 @@
                 acc))
         (xa-air-ra-map-ec-pairs (cdr pairs) loc-map vrep-m acc)))))
 
-;; Resolves every outgoing SSA edge-copy list of one block into sequentialized move lists.
-(def- xa-air-ra-resolve-blk-ecs (ecs bid loc-map vrep-m tmp-reg acc)
-  (if (null ecs)
-    acc
-    (let* ((e (car ecs))
-           (sbid (nth 0 e))
-           (loc-pairs (xa-air-ra-map-ec-pairs (nth 1 e) loc-map vrep-m nil))
-           (movs (xa-air-ra-resolve-parcopy loc-pairs tmp-reg)))
-      (xa-air-ra-resolve-blk-ecs (cdr ecs) bid loc-map vrep-m tmp-reg (cons (list bid sbid movs) acc)))))
-
-;; Resolves all CFG edge-copies across the function in RPO order using the target's reserved temp register.
-(def- xa-air-ra-resolve-all-parcopies (ord blks loc-map vrep-m tmp-reg acc)
-  (if (null ord)
-    (reverse acc)
-    (let* ((bid (car ord))
-           (blk (vec-ref blks bid))
-           (acc1 (xa-air-ra-resolve-blk-ecs (vec-ref blk 6) bid loc-map vrep-m tmp-reg acc)))
-      (xa-air-ra-resolve-all-parcopies (cdr ord) blks loc-map vrep-m tmp-reg acc1))))
-
 ;; Shifts every `gc-slot` index in `loc-map` up by `k` to make room for saved-root GC slots.
 (def- xa-air-ra-offset-gc-loc-only (vregs i n k loc-map)
   (if (fx>= i n)
@@ -2083,7 +2068,7 @@
         (xa-air-ra-offset-gc-loc-only vregs (fx+ i 1) n k loc-map)))))
 
 ;; Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging.
-(def- xa-air-ra-build-simd-vrep-map (vregs i n m)
+(def xa-air-ra-build-simd-vrep-map (vregs i n m)
   (if (fx>= i n)
     m
     (let* ((vr (vec-ref vregs i)) (rep (vec-ref vr 2)))
@@ -2305,13 +2290,15 @@
                           (nth 3 (xa-air-ra-arena-cfg-probe blks))
                           (xa-air-ra-build-vrep-map vregs 0 nv (map)) nil))
                        (t (xa-air-ra-build-scrub-plan ae-list ivs final-loc-map target nil))))
-         (parcopies
+         (pc-pr
            (if (or skip-parcopy-p (not (xa-air-ra-has-any-ecs-p order blks)))
-             nil
+             (cons nil nil)
              (let* ((resv (xa-air-ra-tgt-reserved target))
                     (tmp-reg (if (null resv) "r11" (car resv)))
                     (vrep-m (xa-air-ra-build-simd-vrep-map vregs 0 nv (map))))
-               (xa-air-ra-resolve-all-parcopies order blks final-loc-map vrep-m tmp-reg nil)))))
+               (xa-air-ra-resolve-all-parcopies-idx order blks final-loc-map vrep-m tmp-reg))))
+         (parcopies (car pc-pr))
+         (ec-v2e (cdr pc-pr)))
     (vec 'ra-result
       mode
       (xa-air-ra-tgt-name target)
@@ -2329,7 +2316,8 @@
       moves
       order
       ivinfo
-      (nth 0 splan))))
+      (nth 0 splan)
+      ec-v2e)))
 
 ;; Accumulates 16-byte-aligned stack offsets for constant-sized `l.alloca` instructions in one AIR block.
 (def- xa-air-ra-scan-allocas-insts (insts i n tot offs-m)
@@ -2951,6 +2939,10 @@
     (t
      (let* ((blk (vec-ref blocks b)) (is (xa-air-blk-insts blk)))
        (xa-air-ra-remat-sp-split-u blocks (fx+ b 1) nb 0 is (vec-len is) (xa-air-blk-term blk) 0 defpos totals bad split)))))
+
+;; Re-resolve ONLY edge parallel copies referencing rematerialized vregs in `repl` (preserving unaffected edges by `eq`).
+(def xa-air-ra-retarget-parcopies (ra-res mfn lm repl target)
+  (xa-air-ra-retarget-parcopies-sel ra-res mfn lm repl target))
 
 ;; Pre-allocation rematerialization: clones every cheap constant whose value is live across a call or safepoint at
 ;; its uses (where it would otherwise occupy a root register or a GC slot; for an `f64` constant only on x86-64, which

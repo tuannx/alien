@@ -1699,16 +1699,9 @@
           cd
           (xav-cd-pack c1 mv1 (fxor sp1 (fxand cd 1152921504604749824))))))))
 
-;; True when some 8-byte frame slot from `slot` (8-aligned) below the rbp-relative end `hi` is a `'clob` spill.
-(def- xav-amir-clob-slots-p ((rslots xai-rslots-map) (slot i64) (hi i64)) -> bool
-  (cond
-    ((fx>= slot hi) nil)
-    ((eq (xav-rs-get rslots slot) 'clob) t)
-    (t (xav-amir-clob-slots-p rslots (fx+ slot 8) hi))))
-
-;; True when some 8-byte frame slot overlapping the rbp-relative byte range `[roff, roff + w)` is a `'clob` spill.
+;; True when some 8-byte frame slot overlapping rbp-relative `[roff, roff + w)` is a `'clob` spill (O(1) SWAR + O(log C)).
 (def- xav-amir-clob-range-p ((rslots xai-rslots-map) (roff i64) (w i64)) -> bool
-  (xav-amir-clob-slots-p rslots (fxand roff -8) (fx+ roff w)))
+  (xav-amir-clob-range-fast-p rslots roff w))
 
 ;; While some frame slot may hold a `'clob` spill (state slot 13 bit 20), only an aligned qword `mov` or `movsd` store
 ;; may touch it: a reload (`2`, which marks its destination dead) or a full 8-byte overwrite (`3`, `142`, `96`). A partial,
@@ -2922,79 +2915,3 @@
     (if (fx= (map-len rmv-rets) 0)
       (values t "OK")
       (xav-t2-rmv-fns-loop (equal arch "a64") fents rmv-rets))))
-
-;; True when `tgt` is a non-returning runtime trap safe in a frameless callee-save body (excluding `rt_unwind_return`).
-(def- xav-amir-cs-push-trap-p (tgt) -> bool
-  (and (stringp tgt) (xav-trap-label-p tgt) (not (equal tgt "rt_unwind_return"))))
-
-;; True when `imap[i..)` starts with exact LIFO pops `(19 r_k) ... (19 r_1)` followed immediately by `(21)` (`ret`).
-(def- xav-amir-cs-push-epi-p ((imap xai-inst-vec) (i i64) (n i64) (rregs list)) -> bool
-  (cond
-    ((null rregs) (and (fx< i n) (equal (at imap i) '(21))))
-    ((fx>= i n) nil)
-    (t
-     (let ((ins (at imap i)))
-       (and (fx= (car ins) 19) (equal (xav-i1 ins) (car rregs))
-            (xav-amir-cs-push-epi-p imap (fx+ i 1) n (cdr rregs)))))))
-
-;; Collect contiguous distinct SysV callee-save pushes `(18 r)` (`rbx`/`r14`/`r15`) starting at `i`, returning
-;; `(values ok pe rev-regs)` where `rev-regs` is exact LIFO pop order.
-(def- xav-amir-cs-push-run ((imap xai-inst-vec) (i i64) (n i64) (seen i64) (acc list)) -> (values bool i64 list)
-  (if (fx>= i n)
-    (values (not (null acc)) i acc)
-    (let ((ins (at imap i)))
-      (if (not (fx= (car ins) 18))
-        (values (not (null acc)) i acc)
-        (let* ((r (xav-i1 ins))
-               (rb (if (fixnump r) (xav-bitm r) 0)))
-          (if (or (fx= (fxand rb 49160) 0) (not (fx= (fxand seen rb) 0)))
-            (values nil i nil)
-            (xav-amir-cs-push-run imap (fx+ i 1) n (fxor seen rb) (cons r acc))))))))
-
-;; Verify every instruction in frameless body `imap[i..n)` keeps prologue-pushed slots strictly unobservable, touches
-;; neither `rsp` nor `rbp` nor unsafe/unmodelled ops, never jumps back to entry, sees at least one exact LIFO
-;; `(19 r_k)...(19 r_1)(21)` epilogue (`saw-epi`), and exits only via those epilogues or non-unwind traps.
-(def- xav-amir-cs-push-body-ok-p ((imap xai-inst-vec) (i i64) (n i64) (rregs list) (step i64)
-                                  (l2b xai-str-int-map) (entry-k str) (saw-epi bool)) -> bool
-  (if (fx>= i n)
-    saw-epi
-    (let* ((ins (at imap i))
-           (op (car ins)))
-      (cond
-        ((fx= op 19)
-         (and (xav-amir-cs-push-epi-p imap i n rregs)
-              (xav-amir-cs-push-body-ok-p imap (fx+ i step) n rregs step l2b entry-k t)))
-        ((or (fx= op 18) (fx= op 53) (fx= op 59) (fx= op 60)) nil)
-        ((fx= op 9)
-         (and (xav-amir-cs-push-trap-p (xav-i1 ins))
-              (xav-amir-cs-push-body-ok-p imap (fx+ i 1) n rregs step l2b entry-k saw-epi)))
-        ((or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8))
-         (let* ((tgt (if (or (fx= op 5) (fx= op 6)) (xav-i2 ins) (xav-i1 ins)))
-                (tk (xav-lbl-key tgt)))
-           (and (not (equal tk entry-k))
-                (or (has l2b tk) (xav-amir-cs-push-trap-p tgt))
-                (xav-amir-cs-push-body-ok-p imap (fx+ i 1) n rregs step l2b entry-k saw-epi))))
-        ((or (fx= op 0) (fx= op 51) (fx= op 75) (fx= op 186) (fx= op 191) (fx= op 267))
-         (xav-amir-cs-push-body-ok-p imap (fx+ i 1) n rregs step l2b entry-k saw-epi))
-        (t
-         (bind (rm wm xr xw) (xav-amir-rw-masks ins)
-           (and (fx= (fxand (fxor rm wm) 48) 0)
-                (not (and (fx= rm 0) (fx= wm 0) (fx= xr 0) (fx= xw 0)))
-                (xav-amir-cs-push-body-ok-p imap (fx+ i 1) n rregs step l2b entry-k saw-epi))))))))
-
-;; True when `(18 r)` at entry-block index `si` is part of a pure frameless SysV callee-save prologue push sequence
-;; `(18 r_1)...(18 r_k)` (`rbx`/`r14`/`r15`, distinct) after optional stack-check, whose pushed stack slots are never
-;; observed or shifted in the body and are restored strictly by exact LIFO `(19 r_k)...(19 r_1)(21)` epilogues.
-(def xav-amir-cs-push-save-p ((imap xai-inst-vec) (si i64) (l2b xai-str-int-map)) -> bool
-  (let ((n (vec-len imap)))
-    (if (or (fx<= si 0) (fx>= si n) (not (fx= (car (at imap 0)) 0)))
-      nil
-      (let* ((ek (xav-lbl-key (xav-i1 (at imap 0))))
-             (p0 (if (and (fx>= n 4) (equal (at imap 1) '(70 11 504)) (equal (at imap 2) '(22 4 11))
-                          (equal (at imap 3) '(5 "be" "rt_sb_stack_err")))
-                   4 1)))
-        (if (or (not (stringp ek)) (fx< si p0))
-          nil
-          (bind (ok pe rregs) (xav-amir-cs-push-run imap p0 n 0 nil)
-            (and ok
-                 (xav-amir-cs-push-body-ok-p imap pe n rregs (fx+ (xav-list-len rregs) 1) l2b ek nil))))))))
