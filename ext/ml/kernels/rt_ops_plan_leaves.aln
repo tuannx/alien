@@ -1,0 +1,348 @@
+;;; ext/ml/kernels/rt_ops_plan_leaves.aln -- Freestanding zero-UND Typed Alien-S C-ABI leaves for ext/ml/rt_ops.h.
+;;;
+;;; Holds only cold planning and validation paths of the CPU ops: the copy_strided O(rank) planner with an exact int64
+;;; bounds proof, the CSR offset/index validator (EmbeddingBag fwd/bwd, Jagged<->Padded), the KV-pool copy_op and
+;;; slot_map validators plus the SplitMix64 slot hash, and the paged-attention metadata validator. Every bulk data loop
+;;; stays inline C in rt_ops.h. Every int64 is a raw two's-complement word (no fixnum range, no limb math), every slice
+;;; access is bounds-checked (BCE removes the checks the entry guards prove), and every leaf returns 1 = VALID or a
+;;; negative error code (see mlops_rc_norm in rt_ops.h).
+;;; Compiled via `build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <host> --out-obj`.
+
+;; ---------------------------------------------------------------------------
+;; 1. copy_strided O(rank) planner and exact int64 bounds proof
+;; ---------------------------------------------------------------------------
+
+;; Exported copy_strided planner, bit-exact with the int64 C checks it replaces. shape, ist and ost hold rank int64
+;; dims / input strides / output strides; pb is a 192-byte int64 block: in [0] in_off, [1] in_numel, [2] out_off,
+;; [3] out_numel; out [4..12) and [12..20) the normalized input/output strides (0 for an extent <= 1 dim, which never
+;; advances, so the bounds proof leaves its stride unconstrained and the odometer carry cannot overflow), [20] total,
+;; [21] in_contig, [22] out_contig, [23] full_overwrite. Returns 1, or -1 negative dim, -2 shape overflow, -3 total >
+;; out_numel, -4 index overflow, -5 index out of bounds, -6 rank outside [1, 8] or a short slice. A total of 0 skips
+;; the bounds proof (empty copy). Error precedence matches the C passes, so a doubly invalid shape reports the same code.
+(def mlops_copy_strided_plan ((rank i64) (shape (slice u8)) (ist (slice u8)) (ost (slice u8)) (pb (slice u8 mut))) -> i64
+  (let ((e i64 (shl rank 3))
+        (o i64 0)
+        (total i64 1)
+        (ovf i64 0)
+        (zero i64 0))
+    (if (or (< rank 1) (> rank 8) (> e 64) (< (len pb) 192) (> e (len shape)) (> e (len ist)) (> e (len ost))) (return -6))
+    ;; Pass 1: reject every negative dim (-1 wins over an overflow), write the normalized strides, and form the element
+    ;; count, which is 0 from the first 0 dim on and overflows (-2) only through the dims before it.
+    (while (<= (+ o 8) e)
+      (let ((sd i64 (load-u64 shape o)))
+        (if (< sd 0) (return -1))
+        (if (> sd 1)
+          (progn (put-u64! pb (+ o 32) (load-u64 ist o)) (put-u64! pb (+ o 96) (load-u64 ost o)))
+          (progn (put-u64! pb (+ o 32) 0) (put-u64! pb (+ o 96) 0)))
+        ;; total >= 1 and sd >= 1 here, so the product overflows iff it needs more than 63 unsigned bits.
+        (if (= zero 0)
+          (if (= sd 0)
+            (set! zero 1)
+            (progn
+              (if (or (!= (umulh total sd) 0) (< (* total sd) 0)) (set! ovf 1))
+              (set! total (* total sd))))))
+      (set! o (+ o 8)))
+    (if (!= ovf 0) (return -2))
+    (if (!= zero 0) (set! total 0))
+    (if (> total (load-u64 pb 24)) (return -3))
+    (put-u64! pb 160 total)
+    (if (= total 0)
+      (progn (put-u64! pb 168 1) (put-u64! pb 176 1) (put-u64! pb 184 0) (return 1)))
+    ;; Pass 2 (innermost dim first): the exact signed min/max sweep of every visited input and output index (the
+    ;; same-sign partial sums are monotonic, so overflow does not depend on the order) and row-major contiguity of the
+    ;; normalized strides (bit 0 / bit 1 of broke mark a non-contiguous input / output; the stride products divide the
+    ;; non-overflowing total).
+    (let ((imin i64 (load-u64 pb 0)) (imax i64 (load-u64 pb 0))
+          (omin i64 (load-u64 pb 16)) (omax i64 (load-u64 pb 16))
+          (expect i64 1)
+          (broke i64 0))
+      (while (>= e 8)
+        (set! e (- e 8))
+        (let ((sd i64 (load-u64 shape e)))
+          (if (> sd 1)
+            (let* ((span i64 (- sd 1))
+                   (is i64 (load-u64 pb (+ e 32)))
+                   (os i64 (load-u64 pb (+ e 96)))
+                   (id i64 (* span is))
+                   (od i64 (* span os)))
+              (if (or (!= (mulh span is) (sar id 63)) (!= (mulh span os) (sar od 63))) (return -4))
+              (if (>= id 0)
+                (let ((sm i64 (+ imax id)))
+                  (if (< (bit-and (bit-xor imax sm) (bit-xor id sm)) 0) (return -4))
+                  (set! imax sm))
+                (let ((sm i64 (+ imin id)))
+                  (if (< (bit-and (bit-xor imin sm) (bit-xor id sm)) 0) (return -4))
+                  (set! imin sm)))
+              (if (>= od 0)
+                (let ((sm i64 (+ omax od)))
+                  (if (< (bit-and (bit-xor omax sm) (bit-xor od sm)) 0) (return -4))
+                  (set! omax sm))
+                (let ((sm i64 (+ omin od)))
+                  (if (< (bit-and (bit-xor omin sm) (bit-xor od sm)) 0) (return -4))
+                  (set! omin sm)))
+              (if (!= is expect) (set! broke (bit-or broke 1)))
+              (if (!= os expect) (set! broke (bit-or broke 2)))
+              (set! expect (* expect sd))))))
+      (if (or (< imin 0) (>= imax (load-u64 pb 8)) (< omin 0) (>= omax (load-u64 pb 24))) (return -5))
+      (put-u64! pb 168 (if (= (bit-and broke 1) 0) 1 0))
+      (put-u64! pb 176 (if (= (bit-and broke 2) 0) 1 0))
+      (put-u64! pb 184 (if (and (= (bit-and broke 2) 0) (= (load-u64 pb 16) 0) (= total (load-u64 pb 24))) 1 0))
+      (return 1))))
+
+;; ---------------------------------------------------------------------------
+;; 2. CSR offset and value-index validator (EmbeddingBag fwd/bwd, Jagged<->Padded)
+;; ---------------------------------------------------------------------------
+
+;; Exported CSR validator, bit-exact with the int64 C checks it replaces: offsets[0] must lie in [0, lim] (-1),
+;; offsets[1..nb] must be monotonic and <= lim (-3), and when flags bit 2 is set every value index in [offsets[0],
+;; offsets[nb]) must lie in [0, vmax) (-2). Offsets are i32 (sign-extended) when flags bit 0 is set and values when bit
+;; 1 is set, else i64. A negative i32 index loads as a u32 >= 2^31 and a negative i64 index as a huge unsigned word,
+;; so one unsigned compare against min(vmax, 2^31) / vmax covers both bounds (4 indices per step). Returns 1 when
+;; valid, -1 also for inconsistent sizes: nb outside [0, 2^56), vmax < 0, lim outside [0, 2^57 - 1], or a slice
+;; shorter than nb + 1 offsets or the indexed values.
+(def mlops_csr_validate ((offs (slice u8)) (nb i64) (lim i64) (vals (slice u8)) (vmax i64) (flags i64)) -> i64
+  (if (or (< nb 0) (> nb 0x00ffffffffffffff) (< lim 0) (> lim 144115188075855871) (< vmax 0)) (return -1))
+  (let ((first i64 0)
+        (prev i64 0)
+        (o i64 0)
+        (e i64 0))
+    (if (!= (bit-and flags 1) 0)
+      (progn
+        (set! e (shl (+ nb 1) 2))
+        (if (> e (len offs)) (return -1))
+        (set! first (sar (shl (load-u32 offs 0) 32) 32))
+        (if (or (< first 0) (> first lim)) (return -1))
+        (set! prev first)
+        (set! o 4)
+        (while (<= (+ o 4) e)
+          (let ((cur i64 (sar (shl (load-u32 offs o) 32) 32)))
+            (if (or (< cur prev) (> cur lim)) (return -3))
+            (set! prev cur))
+          (set! o (+ o 4))))
+      (progn
+        (set! e (shl (+ nb 1) 3))
+        (if (> e (len offs)) (return -1))
+        (set! first (load-u64 offs 0))
+        (if (or (< first 0) (> first lim)) (return -1))
+        (set! prev first)
+        (set! o 8)
+        (while (<= (+ o 8) e)
+          (let ((cur i64 (load-u64 offs o)))
+            (if (or (< cur prev) (> cur lim)) (return -3))
+            (set! prev cur))
+          (set! o (+ o 8)))))
+    (if (or (= (bit-and flags 4) 0) (>= first prev)) (return 1))
+    (if (!= (bit-and flags 2) 0)
+      (let ((m i64 (if (u< vmax 0x80000000) vmax 0x80000000)))
+        (set! o (shl first 2))
+        (set! e (shl prev 2))
+        (if (> e (len vals)) (return -1))
+        (while (<= (+ o 16) e)
+          (if (or (u>= (load-u32 vals o) m) (u>= (load-u32 vals (+ o 4)) m)
+                  (u>= (load-u32 vals (+ o 8)) m) (u>= (load-u32 vals (+ o 12)) m))
+            (return -2))
+          (set! o (+ o 16)))
+        (while (<= (+ o 4) e)
+          (if (u>= (load-u32 vals o) m) (return -2))
+          (set! o (+ o 4))))
+      (progn
+        (set! o (shl first 3))
+        (set! e (shl prev 3))
+        (if (> e (len vals)) (return -1))
+        (while (<= (+ o 32) e)
+          (if (or (u>= (load-u64 vals o) vmax) (u>= (load-u64 vals (+ o 8)) vmax)
+                  (u>= (load-u64 vals (+ o 16)) vmax) (u>= (load-u64 vals (+ o 24)) vmax))
+            (return -2))
+          (set! o (+ o 32)))
+        (while (<= (+ o 8) e)
+          (if (u>= (load-u64 vals o) vmax) (return -2))
+          (set! o (+ o 8)))))
+    (return 1)))
+
+;; ---------------------------------------------------------------------------
+;; 3. KV-pool copy_op / slot_map validators and the SplitMix64 slot hash
+;; ---------------------------------------------------------------------------
+
+;; SplitMix64 finalizer (bit-exact with the former C rt_mix64): a bijection whose low output bits depend on every
+;; input bit, so structured slot maps never collapse onto a few home buckets.
+(def- kv-mix64 ((z0 i64)) -> i64
+  (let ((z i64 z0))
+    (set! z (* (bit-xor z (shr z 30)) 0xbf58476d1ce4e5b9))
+    (set! z (* (bit-xor z (shr z 27)) 0x94d049bb133111eb))
+    (return (bit-xor z (shr z 31)))))
+
+;; Exported KV slot home bucket SplitMix64(flat) & mask (mask = cap - 1 of a power-of-two table); -1 when flat or mask
+;; is negative.
+(def mlops_kv_slot_hash ((flat i64) (mask i64)) -> i64
+  (if (or (< flat 0) (< mask 0)) (return -1))
+  (return (bit-and (call-leaf kv-mix64 flat) mask)))
+
+;; Exported copy_ops validator: each of the nc {src_blk, dst_blk, valid} i32 triples needs src, dst in [0, nblk),
+;; src != dst and valid in [0, bsz] (-1), and dst blocks must be distinct (-2, tracked in the zeroed nw-word bitset
+;; db), in copy order; otherwise -3 when the src set (zeroed bitset sb) intersects the dst set. Each i32 loads as a
+;; u32 (a negative entry fails one unsigned compare), and each copy checks its src against earlier dsts and its dst
+;; against earlier srcs, so the intersection test costs O(nc), never O(nw). Returns 1, or -1 also for inconsistent
+;; sizes (nc outside [0, 2^56 - 1], nw outside [0, 2^53 - 1], nblk > 64 * nw, short slices).
+(def mlops_kv_validate_copies ((cops (slice u8)) (nc i64) (nblk i64) (bsz i64)
+                               (sb (slice u8 mut)) (db (slice u8 mut)) (nw i64)) -> i64
+  (if (or (< nc 0) (> nc 72057594037927935) (< nw 0) (> nw 9007199254740991) (< nblk 0) (< bsz 0)
+          (> nblk (shl nw 6)) (> (* nc 12) (len cops)) (> (shl nw 3) (len sb)) (> (shl nw 3) (len db)))
+    (return -1))
+  (let ((o i64 0)
+        (e i64 (* nc 12))
+        (cross i64 0)
+        (nb32 i64 (if (u< nblk 0x80000000) nblk 0x80000000))
+        (bs31 i64 (if (u< bsz 0x7fffffff) bsz 0x7fffffff)))
+    (while (<= (+ o 12) e)
+      (let* ((s i64 (load-u32 cops o))
+             (d i64 (load-u32 cops (+ o 4)))
+             (v i64 (load-u32 cops (+ o 8))))
+        (if (or (u>= s nb32) (u>= d nb32) (= s d) (u> v bs31)) (return -1))
+        (let ((dw i64 (shl (shr d 6) 3))
+              (sw i64 (shl (shr s 6) 3))
+              (dm i64 (shl 1 (bit-and d 63)))
+              (sm i64 (shl 1 (bit-and s 63))))
+          (if (!= (bit-and (load-u64 db dw) dm) 0) (return -2))
+          (if (or (!= (bit-and (load-u64 db sw) sm) 0) (!= (bit-and (load-u64 sb dw) dm) 0)) (set! cross 1))
+          (put-u64! db dw (bit-or (load-u64 db dw) dm))
+          (put-u64! sb sw (bit-or (load-u64 sb sw) sm))))
+      (set! o (+ o 12)))
+    (return (if (= cross 0) 1 -3))))
+
+;; 1 iff nt is in [0, 2^56), nblk and bsz are non-negative and nblk * bsz fits int64 (so no flat slot phys * bsz + off
+;; wraps), else 0. Each validator still checks nt * 8 <= len(smap) itself so the slot_map loads need no bounds checks,
+;; and loads each i32 as a u32: a negative entry reads as >= 2^31, so one unsigned compare against min(limit, 2^31)
+;; covers both bounds.
+(def- kv-slots-sane ((nt i64) (nblk i64) (bsz i64)) -> i64
+  (if (or (< nt 0) (> nt 0x00ffffffffffffff) (< nblk 0) (< bsz 0) (!= (umulh nblk bsz) 0) (< (* nblk bsz) 0))
+    (return 0))
+  (return 1))
+
+;; Exported small-batch slot_map validator (nt <= 64, O(nt^2) scan): each {phys_blk, slot_off} i32 pair needs phys in
+;; [0, nblk) and off in [0, bsz) (-1, also for inconsistent sizes) and the flat slots phys * bsz + off must be
+;; distinct (-2), in token order. In range, flat slots are equal iff the 8-byte pairs are, so one 64-bit compare per
+;; earlier token replaces the flat-slot scratch table. Returns 1 when valid.
+(def mlops_kv_validate_slots_small ((smap (slice u8)) (nt i64) (nblk i64) (bsz i64)) -> i64
+  (if (or (< nt 0) (> nt 64) (< nblk 0) (< bsz 0)) (return -1))
+  (let ((o i64 0)
+        (e i64 (shl nt 3))
+        (nb32 i64 (if (u< nblk 0x80000000) nblk 0x80000000))
+        (bs32 i64 (if (u< bsz 0x80000000) bsz 0x80000000)))
+    (if (> e (len smap)) (return -1))
+    (while (<= (+ o 8) e)
+      (let ((pair i64 (load-u64 smap o))
+            (p i64 0))
+        (if (or (u>= (load-u32 smap o) nb32) (u>= (load-u32 smap (+ o 4)) bs32)) (return -1))
+        (while (< p o)
+          (if (= (load-u64 smap p) pair) (return -2))
+          (set! p (+ p 8))))
+      (set! o (+ o 8))))
+  (return 1))
+
+;; Exported bitset slot_map validator for nblk * bsz <= 2^24 over the zeroed bitset bits (one bit per flat slot); same
+;; -1 / -2 contract and token order as mlops_kv_validate_slots_small. Returns 1 when valid.
+(def mlops_kv_validate_slots_bitset ((smap (slice u8)) (nt i64) (nblk i64) (bsz i64) (bits (slice u8 mut))) -> i64
+  (if (or (= (call-leaf kv-slots-sane nt nblk bsz) 0) (> (* nblk bsz) 16777216)
+          (> (shl (shr (+ (* nblk bsz) 63) 6) 3) (len bits)))
+    (return -1))
+  (let ((o i64 0)
+        (e i64 (shl nt 3))
+        (nb32 i64 (if (u< nblk 0x80000000) nblk 0x80000000))
+        (bs32 i64 (if (u< bsz 0x80000000) bsz 0x80000000)))
+    (if (> e (len smap)) (return -1))
+    (while (<= (+ o 8) e)
+      (let ((phys i64 (load-u32 smap o))
+            (off i64 (load-u32 smap (+ o 4))))
+        (if (or (u>= phys nb32) (u>= off bs32)) (return -1))
+        (let* ((flat i64 (+ (* phys bsz) off))
+               (w i64 (shl (shr flat 6) 3))
+               (m i64 (shl 1 (bit-and flat 63))))
+          (if (!= (bit-and (load-u64 bits w) m) 0) (return -2))
+          (put-u64! bits w (bit-or (load-u64 bits w) m))))
+      (set! o (+ o 8))))
+  (return 1))
+
+;; Exported large-pool slot_map validator: an O(nt) linear-probing table ht of cap (a power of two > nt) int64 entries,
+;; keyed by SplitMix64(flat) & (cap - 1). The caller fills ht with -1 (all-ones bytes, one libc memset, as the inline C
+;; did) so an invalid first entry costs no table pass here. Same -1 / -2 contract and token order as
+;; mlops_kv_validate_slots_small. Returns 1 when valid.
+(def mlops_kv_validate_slots_hash ((smap (slice u8)) (nt i64) (nblk i64) (bsz i64) (ht (slice u8 mut)) (cap i64)) -> i64
+  (if (or (= (call-leaf kv-slots-sane nt nblk bsz) 0) (< cap 1) (> cap 0x0fffffffffffffff)
+          (!= (bit-and cap (- cap 1)) 0) (>= nt cap))
+    (return -1))
+  (let ((e i64 (shl cap 3))
+        (mask i64 (- (shl cap 3) 8))
+        (o i64 0)
+        (oe i64 (shl nt 3))
+        (nb32 i64 (if (u< nblk 0x80000000) nblk 0x80000000))
+        (bs32 i64 (if (u< bsz 0x80000000) bsz 0x80000000)))
+    (if (or (> e (len ht)) (> oe (len smap))) (return -1))
+    (while (<= (+ o 8) oe)
+      (let ((phys i64 (load-u32 smap o))
+            (off i64 (load-u32 smap (+ o 4))))
+        (if (or (u>= phys nb32) (u>= off bs32)) (return -1))
+        ;; kv-mix64 inlined (the per-token call would cost more than the finalizer itself).
+        (let* ((flat i64 (+ (* phys bsz) off))
+               (z1 i64 (* (bit-xor flat (shr flat 30)) 0xbf58476d1ce4e5b9))
+               (z2 i64 (* (bit-xor z1 (shr z1 27)) 0x94d049bb133111eb))
+               (hb i64 (bit-and (shl (bit-xor z2 (shr z2 31)) 3) mask)))
+          (while (!= (load-u64 ht hb) -1)
+            (if (= (load-u64 ht hb) flat) (return -2))
+            (set! hb (bit-and (+ hb 8) mask)))
+          (put-u64! ht hb flat)))
+      (set! o (+ o 8))))
+  (return 1))
+
+;; ---------------------------------------------------------------------------
+;; 4. Paged-attention metadata validator and token map
+;; ---------------------------------------------------------------------------
+
+;; Exported paged-attention metadata validator, bit-exact with the C loop it replaces. pb is a 56-byte int64 block:
+;; in [0] batch, [1] nblk, [2] block size bsz, [3] max_blocks_per_seq, [4] max_cap; out [5] total_tokens, [6] attn_work
+;; (f64 bits of sum(f64(q_len) * f64(seq_len)) in sequence order). Per sequence q_len >= 1 and q_len <= seq_len <=
+;; max_cap (-1), total_tokens = sum(q_len) without int64 overflow (-2), and the ceil(seq_len / bsz) block_table
+;; entries of its row (at most max_blk, else -1) in [0, nblk) (-3). Returns 1, or -1 also for inconsistent sizes.
+(def mlops_paged_attn_validate ((ql (slice u8)) (sl (slice u8)) (bt (slice u8)) (pb (slice u8 mut))) -> i64
+  (if (< (len pb) 56) (return -1))
+  (let* ((batch i64 (load-u64 pb 0))
+         (nblk i64 (load-u64 pb 8))
+         (bsz i64 (load-u64 pb 16))
+         (max_blk i64 (load-u64 pb 24))
+         (max_cap i64 (load-u64 pb 32))
+         (be i64 (shl batch 2))
+         (rb i64 (shl max_blk 2))
+         (b i64 0)
+         (row i64 0)
+         (tot i64 0)
+         (nb32 i64 (if (u< nblk 0x80000000) nblk 0x80000000))
+         (work f64 0.0))
+    ;; Unsigned compares also reject negative batch / max_blk; bsz >= 1 bounds the division-free block walk; a batch * rb
+    ;; product in [2^63, 2^64) wraps negative, so it is refused like a product that needs more than 64 bits.
+    (if (or (u> batch 0x00ffffffffffffff) (< nblk 0) (< bsz 1) (u> max_blk 0x00ffffffffffffff)
+            (!= (umulh batch rb) 0) (< (* batch rb) 0) (> (* batch rb) (len bt)))
+      (return -1))
+    (if (> be (len ql)) (return -1))
+    (if (> be (len sl)) (return -1))
+    (while (<= (+ b 4) be)
+      (let ((q i64 (sar (shl (load-u32 ql b) 32) 32))
+            (s i64 (sar (shl (load-u32 sl b) 32) 32))
+            (p i64 row)
+            (pe i64 (+ row rb))
+            (pos i64 0))
+        (if (or (< q 1) (< s q) (> s max_cap)) (return -1))
+        (set! work (f64+ work (f64* (i64->f64 q) (i64->f64 s))))
+        ;; q >= 1, so tot + q overflows int64 iff the wrapped sum drops below tot.
+        (if (< (+ tot q) tot) (return -2))
+        (set! tot (+ tot q))
+        (if (> pe (len bt)) (return -1))
+        ;; One entry per bsz positions of [0, s): ceil(s / bsz) entries without a division, at most max_blk.
+        (while (and (< pos s) (<= (+ p 4) pe))
+          (if (u>= (load-u32 bt p) nb32) (return -3))
+          (set! p (+ p 4))
+          (set! pos (+ pos bsz)))
+        (if (< pos s) (return -1))
+        (set! row pe))
+      (set! b (+ b 4)))
+    (put-u64! pb 40 tot)
+    (put-u64! pb 48 (f64->bits work))
+    (return 1)))

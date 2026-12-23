@@ -79,6 +79,49 @@ static inline bool rt_is_int_dtype(RtDtype dt) {
            dt == DT_BOOL || dt == DT_U8;
 }
 
+/* Cold planning, validation and hashing paths live in the freestanding zero-UND Typed Alien-S leaf
+ * ext/ml/kernels/rt_ops_plan_leaves.aln (every bulk data loop stays inline C below). Each (ptr, nbytes) pair is a
+ * bounds-checked byte slice; each leaf returns 1 = VALID or a negative error code. Builds without the leaf object
+ * compile fail-closed abort() stubs instead. */
+#ifdef ALIEN_ML_HAVE_RT_OPS_LEAVES
+extern int64_t mlops_copy_strided_plan(int64_t rank, const void *shape, int64_t shape_n, const void *ist, int64_t ist_n,
+                                       const void *ost, int64_t ost_n, void *pb, int64_t pb_n);
+extern int64_t mlops_csr_validate(const void *offs, int64_t offs_n, int64_t nb, int64_t lim, const void *vals, int64_t vals_n,
+                                  int64_t vmax, int64_t flags);
+extern int64_t mlops_kv_slot_hash(int64_t flat, int64_t mask);
+extern int64_t mlops_kv_validate_copies(const void *cops, int64_t cops_n, int64_t nc, int64_t nblk, int64_t bsz,
+                                        void *sb, int64_t sb_n, void *db, int64_t db_n, int64_t nw);
+extern int64_t mlops_kv_validate_slots_small(const void *smap, int64_t smap_n, int64_t nt, int64_t nblk, int64_t bsz);
+extern int64_t mlops_kv_validate_slots_bitset(const void *smap, int64_t smap_n, int64_t nt, int64_t nblk, int64_t bsz,
+                                              void *bits, int64_t bits_n);
+extern int64_t mlops_kv_validate_slots_hash(const void *smap, int64_t smap_n, int64_t nt, int64_t nblk, int64_t bsz,
+                                            void *ht, int64_t ht_n, int64_t cap);
+extern int64_t mlops_paged_attn_validate(const void *ql, int64_t ql_n, const void *sl, int64_t sl_n, const void *bt,
+                                         int64_t bt_n, void *pb, int64_t pb_n);
+#else
+static inline int64_t mlops_fail_stub(int64_t tag, ...) { (void)tag; abort(); }
+#define mlops_copy_strided_plan(...) (mlops_fail_stub(0, __VA_ARGS__))
+#define mlops_csr_validate(...) (mlops_fail_stub(0, __VA_ARGS__))
+#define mlops_kv_slot_hash(...) (mlops_fail_stub(0, __VA_ARGS__))
+#define mlops_kv_validate_copies(...) (mlops_fail_stub(0, __VA_ARGS__))
+#define mlops_kv_validate_slots_small(...) (mlops_fail_stub(0, __VA_ARGS__))
+#define mlops_kv_validate_slots_bitset(...) (mlops_fail_stub(0, __VA_ARGS__))
+#define mlops_kv_validate_slots_hash(...) (mlops_fail_stub(0, __VA_ARGS__))
+#define mlops_paged_attn_validate(...) (mlops_fail_stub(0, __VA_ARGS__))
+#endif
+
+/* Fail-closed leaf status normalizer: VALID (1) -> 0, any other non-negative value -> -1, negative codes unchanged. */
+static inline int64_t mlops_rc_norm(int64_t rc) { return rc == 1 ? 0 : (rc >= 0 ? -1 : rc); }
+
+/* CSR check of offsets[0..nb] (monotonic, within [0, lim]) and, when vals is non-NULL, of every referenced index of
+ * vals against [0, vmax): 0 when valid, -1 bad first offset, -3 bad later offset, -2 bad value index. Leaf flags:
+ * bit 0 i32 offsets, bit 1 i32 values, bit 2 check values. */
+static inline int64_t rt_csr_check(const RtSlot *offsets, int64_t nb, int64_t lim, const RtSlot *vals, int64_t vmax) {
+    int64_t flags = (offsets->dtype == DT_I32) | (vals ? ((vals->dtype == DT_I32) << 1) | 4 : 0);
+    return mlops_rc_norm(mlops_csr_validate(offsets->host_ptr, (int64_t)offsets->nbytes, nb, lim, vals ? vals->host_ptr : NULL,
+                                            vals ? (int64_t)vals->nbytes : 0, vmax, flags));
+}
+
 /* IEEE bit patterns and trap-free integer ordering/classification helpers: for non-negative
  * floats the integer order is the numeric order, and every NaN or infinity sorts above every
  * finite value, so range, sign, max/min, relu and NaN tests on them never touch the FPU (a
@@ -2770,73 +2813,27 @@ static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
     if (!in || rank < 1 || rank > 8 || !shape || !in_strides || !out_strides || out_numel < 0)
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid copy_strided args");
-    int64_t in_st_n[8], out_st_n[8];
-    for (int d = 0; d < rank; ++d) {
-        if (shape[d] < 0)
-            return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "negative shape dim");
-        /* An extent-1 dim never advances, so the bounds proof below leaves its
-         * stride unconstrained; zero it so the odometer carry (si += stride,
-         * then si -= coord * stride) cannot overflow int64. */
-        in_st_n[d] = shape[d] > 1 ? in_strides[d] : 0;
-        out_st_n[d] = shape[d] > 1 ? out_strides[d] : 0;
+    /* O(rank) leaf planner: pb = {in_off, in_numel, out_off, out_numel | normalized in strides[8], out strides[8] (an
+     * extent-1 dim never advances, so its stride becomes 0 and the odometer carry cannot overflow), total, in_contig,
+     * out_contig, full_overwrite}, after an exact min/max bounds proof that removes every per-element check. */
+    int64_t pb[24];
+    pb[0] = in_off; pb[1] = in->numel; pb[2] = out_off; pb[3] = out_numel;
+    int64_t prc = mlops_copy_strided_plan(rank, shape, rank * 8, in_strides, rank * 8, out_strides, rank * 8, pb, (int64_t)sizeof pb);
+    if (prc != 1) {
+        static const char *const msg[5] = {"negative shape dim", "shape overflow", "copy_strided shape exceeds out_numel",
+                                           "copy_strided index overflow", "copy_strided index out of bounds"};
+        return rt_op_err(errcode, errbuf, errsz, (prc == -4 || prc == -5) ? "OOB" : "BAD_ARG",
+                         (prc <= -1 && prc >= -5) ? msg[-prc - 1] : "invalid copy_strided args");
     }
-    in_strides = in_st_n;
-    out_strides = out_st_n;
-    int64_t total = 1;
-    for (int d = 0; d < rank; ++d) {
-        if (shape[d] == 0) { total = 0; break; }
-        if (__builtin_mul_overflow(total, shape[d], &total))
-            return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "shape overflow");
-    }
-    if (total > out_numel)
-        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "copy_strided shape exceeds out_numel");
+    in_strides = pb + 4;
+    out_strides = pb + 12;
+    int64_t total = pb[20];
     if (total == 0) {
         int slot = rt_alloc_slot(st, in->dtype, out_numel, out_h, errbuf, errsz);
         if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
         return true;
     }
-
-    /* Upfront O(rank) exact min/max bounds proof eliminates per-element overflow checks. */
-    int64_t in_min = in_off, in_max = in_off;
-    int64_t out_min = out_off, out_max = out_off;
-    for (int d = 0; d < rank; ++d) {
-        int64_t span = shape[d] - 1;
-        if (span > 0) {
-            int64_t idelta = 0, odelta = 0;
-            if (__builtin_mul_overflow(span, in_strides[d], &idelta) ||
-                __builtin_mul_overflow(span, out_strides[d], &odelta)) {
-                return rt_op_err(errcode, errbuf, errsz, "OOB", "copy_strided index overflow");
-            }
-            if (idelta >= 0) {
-                if (__builtin_add_overflow(in_max, idelta, &in_max))
-                    return rt_op_err(errcode, errbuf, errsz, "OOB", "copy_strided index overflow");
-            } else {
-                if (__builtin_add_overflow(in_min, idelta, &in_min))
-                    return rt_op_err(errcode, errbuf, errsz, "OOB", "copy_strided index overflow");
-            }
-            if (odelta >= 0) {
-                if (__builtin_add_overflow(out_max, odelta, &out_max))
-                    return rt_op_err(errcode, errbuf, errsz, "OOB", "copy_strided index overflow");
-            } else {
-                if (__builtin_add_overflow(out_min, odelta, &out_min))
-                    return rt_op_err(errcode, errbuf, errsz, "OOB", "copy_strided index overflow");
-            }
-        }
-    }
-    if (in_min < 0 || in_max >= in->numel || out_min < 0 || out_max >= out_numel) {
-        return rt_op_err(errcode, errbuf, errsz, "OOB", "copy_strided index out of bounds");
-    }
-
-    bool in_contig = true, out_contig = true;
-    int64_t expect_stride = 1;
-    for (int d = rank - 1; d >= 0; --d) {
-        if (shape[d] > 1) {
-            if (in_strides[d] != expect_stride) in_contig = false;
-            if (out_strides[d] != expect_stride) out_contig = false;
-            expect_stride *= shape[d];
-        }
-    }
-    bool full_overwrite = (out_contig && out_off == 0 && total == out_numel);
+    bool in_contig = pb[21] != 0, out_contig = pb[22] != 0, full_overwrite = pb[23] != 0;
     int slot = rt_alloc_slot_ex(st, in->dtype, out_numel, !full_overwrite, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     RtSlot *out = &st->slots[slot];
@@ -13129,24 +13126,6 @@ static bool rt_op_kv_pool_alloc(RtState *st, RtDtype dt,
 
 /* 15. KV_POOL_APPLY (Atomic 2-phase pre-validation + parallel commit) */
 
-/* SplitMix64 finalizer: a bijection on 64-bit keys whose low output bits depend on every
- * input bit. Masking a raw Fibonacci product kept only the key's low bits, so structured
- * slot maps (one fixed offset per power-of-two block) collapsed onto a few home buckets and
- * turned linear probing quadratic. */
-static inline uint64_t rt_mix64(uint64_t z) {
-    z ^= z >> 30;
-    z *= UINT64_C(0xbf58476d1ce4e5b9);
-    z ^= z >> 27;
-    z *= UINT64_C(0x94d049bb133111eb);
-    z ^= z >> 31;
-    return z;
-}
-
-/* Home bucket of flat slot index `flat` in the power-of-two open-addressed table (mask = cap - 1). */
-static inline size_t rt_kv_slot_hash(int64_t flat, size_t mask) {
-    return (size_t)(rt_mix64((uint64_t)flat) & (uint64_t)mask);
-}
-
 typedef struct {
     float *k_pool;
     float *v_pool;
@@ -13279,31 +13258,13 @@ static bool rt_op_kv_pool_apply(RtState *st,
             return rt_op_err(errcode, errbuf, errsz, "OOM", "copy bitset OOM");
         }
         copy_ops = (const int32_t *)sc->host_ptr;
-        for (int64_t c = 0; c < num_copies; ++c) {
-            int64_t src_b = (int64_t)copy_ops[3 * c + 0];
-            int64_t dst_b = (int64_t)copy_ops[3 * c + 1];
-            int64_t valid = (int64_t)copy_ops[3 * c + 2];
-            if (src_b < 0 || src_b >= B || dst_b < 0 || dst_b >= B ||
-                src_b == dst_b || valid < 0 || valid > S) {
-                free(src_bits); free(dst_bits);
-                return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "copy_op out of range or src == dst");
-            }
-            uint64_t dm = UINT64_C(1) << (uint64_t)(dst_b & 63);
-            if ((dst_bits[dst_b >> 6] & dm) != 0) {
-                free(src_bits); free(dst_bits);
-                return rt_op_err(errcode, errbuf, errsz, "ALIAS_ERR", "duplicate dst_blk in copy_ops");
-            }
-            dst_bits[dst_b >> 6] |= dm;
-            src_bits[src_b >> 6] |= (UINT64_C(1) << (uint64_t)(src_b & 63));
-        }
-        for (size_t w = 0; w < nwords; ++w) {
-            if ((src_bits[w] & dst_bits[w]) != 0) {
-                free(src_bits); free(dst_bits);
-                return rt_op_err(errcode, errbuf, errsz, "ALIAS_ERR", "copy_ops dst_set intersects src_set");
-            }
-        }
+        int64_t vrc = mlops_rc_norm(mlops_kv_validate_copies(copy_ops, c3 * 4, num_copies, B, S, src_bits, (int64_t)(nwords * 8),
+                                                             dst_bits, (int64_t)(nwords * 8), (int64_t)nwords));
         free(src_bits);
         free(dst_bits);
+        if (vrc == -2) return rt_op_err(errcode, errbuf, errsz, "ALIAS_ERR", "duplicate dst_blk in copy_ops");
+        if (vrc == -3) return rt_op_err(errcode, errbuf, errsz, "ALIAS_ERR", "copy_ops dst_set intersects src_set");
+        if (vrc < 0) return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "copy_op out of range or src == dst");
     }
 
     /* Phase 1b: Validate scatter token writes (read-only) */
@@ -13335,42 +13296,18 @@ static bool rt_op_kv_pool_apply(RtState *st,
             return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "k_new/v_new/slot_map shape mismatch");
 
         slot_map = (const int32_t *)ssm->host_ptr;
-        int64_t total_slots = B * S;
-        /* Decode and small-batch fast path: validate locally without allocating a heap table. */
+        int64_t total_slots = B * S, vrc = 0;
         if (num_tokens <= 64) {
-            int64_t seen[64];
-            for (int64_t tok = 0; tok < num_tokens; ++tok) {
-                int64_t phys = (int64_t)slot_map[2 * tok + 0];
-                int64_t off = (int64_t)slot_map[2 * tok + 1];
-                if (phys < 0 || phys >= B || off < 0 || off >= S)
-                    return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "slot_map (phys_blk, slot_off) out of bounds");
-                int64_t flat = phys * S + off;
-                for (int64_t prev = 0; prev < tok; ++prev) {
-                    if (seen[prev] == flat)
-                        return rt_op_err(errcode, errbuf, errsz, "ALIAS_ERR", "duplicate (phys_blk, slot_off) in slot_map");
-                }
-                seen[tok] = flat;
-            }
+            /* Decode and small-batch fast path: an O(num_tokens^2) scan without any table. */
+            vrc = mlops_kv_validate_slots_small(slot_map, t2 * 4, num_tokens, B, S);
+        } else if (mlops_kv_validate_slots_small(slot_map, 8, 1, B, S) != 1) {
+            vrc = -1; /* a map already out of range at its first entry fails before any O(table) allocation or fill */
         } else if (total_slots <= 16777216) {
             size_t nwords = (size_t)((total_slots + 63) / 64);
             uint64_t *used_bits = (uint64_t *)calloc(nwords, sizeof(uint64_t));
             if (!used_bits)
                 return rt_op_err(errcode, errbuf, errsz, "OOM", "slot_map bitset OOM");
-            for (int64_t tok = 0; tok < num_tokens; ++tok) {
-                int64_t phys = (int64_t)slot_map[2 * tok + 0];
-                int64_t off = (int64_t)slot_map[2 * tok + 1];
-                if (phys < 0 || phys >= B || off < 0 || off >= S) {
-                    free(used_bits);
-                    return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "slot_map (phys_blk, slot_off) out of bounds");
-                }
-                int64_t flat = phys * S + off;
-                uint64_t m = UINT64_C(1) << (uint64_t)(flat & 63);
-                if ((used_bits[flat >> 6] & m) != 0) {
-                    free(used_bits);
-                    return rt_op_err(errcode, errbuf, errsz, "ALIAS_ERR", "duplicate (phys_blk, slot_off) in slot_map");
-                }
-                used_bits[flat >> 6] |= m;
-            }
+            vrc = mlops_kv_validate_slots_bitset(slot_map, t2 * 4, num_tokens, B, S, used_bits, (int64_t)(nwords * 8));
             free(used_bits);
         } else {
             /* Large-pool O(num_tokens) open-addressed hash table for uniqueness */
@@ -13379,28 +13316,15 @@ static bool rt_op_kv_pool_apply(RtState *st,
             int64_t *ht = (int64_t *)malloc(cap * sizeof(int64_t));
             if (!ht)
                 return rt_op_err(errcode, errbuf, errsz, "OOM", "slot_map hash table OOM");
-            for (size_t i = 0; i < cap; ++i) ht[i] = -1;
-            size_t mask = cap - 1;
-            for (int64_t tok = 0; tok < num_tokens; ++tok) {
-                int64_t phys = (int64_t)slot_map[2 * tok + 0];
-                int64_t off = (int64_t)slot_map[2 * tok + 1];
-                if (phys < 0 || phys >= B || off < 0 || off >= S) {
-                    free(ht);
-                    return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "slot_map (phys_blk, slot_off) out of bounds");
-                }
-                int64_t flat = phys * S + off;
-                size_t idx = rt_kv_slot_hash(flat, mask);
-                while (ht[idx] != -1) {
-                    if (ht[idx] == flat) {
-                        free(ht);
-                        return rt_op_err(errcode, errbuf, errsz, "ALIAS_ERR", "duplicate (phys_blk, slot_off) in slot_map");
-                    }
-                    idx = (idx + 1) & mask;
-                }
-                ht[idx] = flat;
-            }
+            memset(ht, 0xff, cap * sizeof(int64_t)); /* every entry -1 = empty */
+            vrc = mlops_kv_validate_slots_hash(slot_map, t2 * 4, num_tokens, B, S, ht, (int64_t)(cap * 8), (int64_t)cap);
             free(ht);
         }
+        vrc = mlops_rc_norm(vrc);
+        if (vrc == -2)
+            return rt_op_err(errcode, errbuf, errsz, "ALIAS_ERR", "duplicate (phys_blk, slot_off) in slot_map");
+        if (vrc < 0)
+            return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "slot_map (phys_blk, slot_off) out of bounds");
         k_new = (const float *)skn->host_ptr;
         v_new = (const float *)svn->host_ptr;
     }
@@ -14771,23 +14695,16 @@ static bool rt_op_paged_attn(RtState *st,
     const int32_t *sl_p = (const int32_t *)seqlens->host_ptr;
     const int32_t *bt_p = (const int32_t *)bt->host_ptr;
 
-    int64_t total_tokens = 0;
+    /* pb = {batch, B, S, max_blocks_per_seq, max_seq_cap | total_tokens, attn_work bits} */
+    int64_t pb[7] = {batch, B, S, max_blocks_per_seq, max_seq_cap, 0, 0};
+    int64_t prc = mlops_rc_norm(mlops_paged_attn_validate(ql_p, batch * 4, sl_p, batch * 4, bt_p, bt_numel * 4, pb,
+                                                          (int64_t)sizeof pb));
+    if (prc == -2) return rt_op_err(errcode, errbuf, errsz, "OVERFLOW", "total_tokens overflow");
+    if (prc == -3) return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "in-range block_table entry out of bounds");
+    if (prc < 0) return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "invalid q_lens/seq_lens entry");
+    int64_t total_tokens = pb[5];
     double attn_work = 0.0;
-    for (int64_t b = 0; b < batch; ++b) {
-        int64_t ql = (int64_t)ql_p[b];
-        int64_t sl = (int64_t)sl_p[b];
-        if (ql < 1 || sl < ql || sl > max_seq_cap)
-            return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "invalid q_lens/seq_lens entry");
-        attn_work += (double)ql * (double)sl;
-        if (__builtin_add_overflow(total_tokens, ql, &total_tokens))
-            return rt_op_err(errcode, errbuf, errsz, "OVERFLOW", "total_tokens overflow");
-        int64_t needed_blocks = (sl + S - 1) / S;
-        for (int64_t bi = 0; bi < needed_blocks; ++bi) {
-            int64_t pb = (int64_t)bt_p[b * max_blocks_per_seq + bi];
-            if (pb < 0 || pb >= B)
-                return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "in-range block_table entry out of bounds");
-        }
-    }
+    memcpy(&attn_work, &pb[6], sizeof attn_work);
 
     int64_t th = 0, q_numel = 0;
     if (__builtin_mul_overflow(total_tokens, n_heads, &th) ||
@@ -14926,23 +14843,11 @@ static bool rt_op_embedding_bag(RtState *st, const RtSlot *table, const RtSlot *
         table->numel < vd)
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid embedding_bag args");
 
-    int64_t L = values->numel;
-    int64_t first_off = rt_read_idx_elem(offsets, 0);
-    int64_t prev_off = first_off;
-    if (prev_off < 0 || prev_off > L)
-        return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag offset out of bounds");
-    for (int64_t b = 1; b <= B; ++b) {
-        int64_t cur = rt_read_idx_elem(offsets, b);
-        if (cur < prev_off || cur > L)
-            return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag non-monotonic or OOB offset");
-        prev_off = cur;
-    }
-    /* Validate all referenced value indices up front so D == 0 and V == 0 fail closed on OOB. */
-    for (int64_t k = first_off; k < prev_off; ++k) {
-        int64_t r = rt_read_idx_elem(values, k);
-        if (r < 0 || r >= V)
-            return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag value index out of bounds");
-    }
+    /* Validate the offsets and every referenced value index up front so D == 0 and V == 0 fail closed on OOB. */
+    int64_t vrc = rt_csr_check(offsets, B, values->numel, values, V);
+    if (vrc < 0)
+        return rt_op_err(errcode, errbuf, errsz, "OOB", vrc == -1 ? "embedding_bag offset out of bounds"
+                         : vrc == -3 ? "embedding_bag non-monotonic or OOB offset" : "embedding_bag value index out of bounds");
 
     int slot = rt_alloc_slot(st, table->dtype, bd, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
@@ -15064,22 +14969,11 @@ static bool rt_op_embedding_bag_bwd(RtState *st, const RtSlot *grad_out, const R
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid embedding_bag_bwd args");
 
     int64_t L = values->numel;
-    int64_t first_off = rt_read_idx_elem(offsets, 0);
-    int64_t prev_off = first_off;
-    if (prev_off < 0 || prev_off > L)
-        return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag_bwd offset out of bounds");
-    for (int64_t b = 1; b <= B; ++b) {
-        int64_t cur = rt_read_idx_elem(offsets, b);
-        if (cur < prev_off || cur > L)
-            return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag_bwd non-monotonic or OOB offset");
-        prev_off = cur;
-    }
-    /* Validate all referenced value indices up front so V == 0 and D == 0 fail closed on OOB. */
-    for (int64_t k = first_off; k < prev_off; ++k) {
-        int64_t r = rt_read_idx_elem(values, k);
-        if (r < 0 || r >= V)
-            return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag_bwd index out of bounds");
-    }
+    /* Validate the offsets and every referenced value index up front so V == 0 and D == 0 fail closed on OOB. */
+    int64_t vrc = rt_csr_check(offsets, B, L, values, V);
+    if (vrc < 0)
+        return rt_op_err(errcode, errbuf, errsz, "OOB", vrc == -1 ? "embedding_bag_bwd offset out of bounds"
+                         : vrc == -3 ? "embedding_bag_bwd non-monotonic or OOB offset" : "embedding_bag_bwd index out of bounds");
 
     int slot = rt_alloc_slot(st, grad_out->dtype, vd, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
@@ -15349,16 +15243,10 @@ static bool rt_op_jagged_to_padded(RtState *st, const RtSlot *values, const RtSl
         (values->numel % D) != 0 ||
         __builtin_mul_overflow(B, max_len, &bm) || __builtin_mul_overflow(bm, D, &bmd))
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid jagged_to_padded args");
-    int64_t L = values->numel / D;
-    int64_t prev = rt_read_idx_elem(offsets, 0);
-    if (prev < 0 || prev > L)
-        return rt_op_err(errcode, errbuf, errsz, "OOB", "jagged_to_padded offset out of bounds");
-    for (int64_t b = 1; b <= B; ++b) {
-        int64_t cur = rt_read_idx_elem(offsets, b);
-        if (cur < prev || cur > L)
-            return rt_op_err(errcode, errbuf, errsz, "OOB", "jagged_to_padded non-monotonic or OOB offset");
-        prev = cur;
-    }
+    int64_t orc = rt_csr_check(offsets, B, values->numel / D, NULL, 0);
+    if (orc < 0)
+        return rt_op_err(errcode, errbuf, errsz, "OOB", orc == -3 ? "jagged_to_padded non-monotonic or OOB offset"
+                                                                  : "jagged_to_padded offset out of bounds");
     int slot = rt_alloc_slot_ex(st, values->dtype, bmd, false, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     RtSlot *out = &st->slots[slot];
@@ -15412,15 +15300,10 @@ static bool rt_op_padded_to_jagged(RtState *st, const RtSlot *dense, const RtSlo
         __builtin_mul_overflow(B, max_len, &bm) || __builtin_mul_overflow(bm, D, &bmd) ||
         __builtin_mul_overflow(L, D, &ld) || dense->numel < bmd)
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid padded_to_jagged args");
-    int64_t prev = rt_read_idx_elem(offsets, 0);
-    if (prev < 0 || prev > L)
-        return rt_op_err(errcode, errbuf, errsz, "OOB", "padded_to_jagged offset out of bounds");
-    for (int64_t b = 1; b <= B; ++b) {
-        int64_t cur = rt_read_idx_elem(offsets, b);
-        if (cur < prev || cur > L)
-            return rt_op_err(errcode, errbuf, errsz, "OOB", "padded_to_jagged non-monotonic or OOB offset");
-        prev = cur;
-    }
+    int64_t orc = rt_csr_check(offsets, B, L, NULL, 0);
+    if (orc < 0)
+        return rt_op_err(errcode, errbuf, errsz, "OOB", orc == -3 ? "padded_to_jagged non-monotonic or OOB offset"
+                                                                  : "padded_to_jagged offset out of bounds");
     int slot = rt_alloc_slot(st, dense->dtype, ld, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     RtSlot *out = &st->slots[slot];
