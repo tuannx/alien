@@ -1,0 +1,1246 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing + 500,000-iteration decorrelated multi-suite property
+;;; fuzzer for `lib/mp4_checked.aln` (ISO/IEC 14496-12 ISO BMFF / MP4 / MOV / fMP4 / AVIF
+;;; Anti-CVE Box-Tree Validator & Canonical Minimal MP4 Checked Encoder).
+;;;
+;;; 1. Runs 500,000 decorrelated xorshift32+splitmix property fuzz iterations (fresh PRNG
+;;;    draw per field, branch-local draws, rng-advance past byte-fill loops) tracking 28
+;;;    independent scenario buckets (12 error codes -1..-12 + 16 structural/policy/encoder):
+;;;    - Suite 1: flags (0..63 + OOB), err-msg (-1..-12 + ok), MAX_FIXNUM caps, short-meta
+;;;    - Suite 2: mp4-encode-min-{size,check,into,min} at non-zero wp AND non-zero src_off
+;;;      with 0xAA canaries, exact payload byte identity, -12 untouched dst, round-trip (flags 0..63)
+;;;    - Suite 3: largesize, size==0, uuid, separate mvhd v1, separate tkhd v1, separate moof/traf,
+;;;      and ctts/stz2 valid & malformed checks
+;;;    - Suite 4: deep depth-6 moov{mvhd, trak{tkhd, mdia{mdhd, hdlr, minf{stbl{...}}}}} + OOB + dup stco/co64
+;;;    - Suite 5: targeted malformed inputs covering -1..-11, missing mvhd/tkhd/mdia, invalid stsc,
+;;;      REQUIRE-FASTSTART (16), REQUIRE-ISOM-BRAND (32), and dirty meta hygiene
+;;; 2. Reads bench/verify/mp4_checked/mp4_roots.txt, positive-control checks unmutated
+;;;    Mp4CheckedProof.lean on Lean 4.36.0, indexes all 24 top-level public `theorem` spans
+;;;    in one single-pass O(lines) scan (stopping each span at `#print axioms `), checks
+;;;    catalog hygiene in O(M) via `(map str bool)` (duplicate-ID, duplicate-needle,
+;;;    unique-target == 24, expected-count == 100), injects 100 targeted production faults
+;;;    into temp copies of lib/mp4_checked.aln, re-extracts Mp4CheckedExtracted (--typed),
+;;;    checks result-count == mutant-count across all phases, and asserts Lean rejects the
+;;;    pinned PUBLIC `theorem` across all 24/24 public theorems.
+;;;
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+(import mp4_checked :as mc)
+
+;; ============================================================================
+;; 1. Shared Utilities, O(N) Public-Theorem Indexer & Diagnostic Matcher
+;; ============================================================================
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/mp4_checked/mp4_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "private noncomputable def ")
+      (s/starts-with t0 "end ")))
+
+;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
+(def- scan-ident-end ((s str) (i i64)) -> i64
+  (if (fx>= i (len s))
+    i
+    (let ((c (byte s i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end s (fx+ i 1))))))
+
+;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans (stopping each span at `#print axioms `).
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
+
+;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
+(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
+               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
+               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; True when Lean diagnostic contains a genuine proof error in proof-file and taints target-thm with sorryAx.
+(def- diag-taints-target-sorry? ((diag str) (lines (list str)) (pfx str) (target-thm str)) -> bool
+  (let* ((key (cat "'Mp4CheckedProof." target-thm "' depends on axioms: ["))
+         (i0 (string-find diag key 0)))
+    (if (fx< i0 0)
+      nil
+      (let* ((i1 (string-find diag "]" i0))
+             (ax (if (fx> i1 i0) (sub diag i0 i1) "")))
+        (and (fx>= (string-find ax "sorryAx" 0) 0)
+             (diag-hits-target-error? lines pfx 1 999999))))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; ============================================================================
+;; 2. 500,000-Iteration Decorrelated Multi-Suite Property Fuzzer
+;; ============================================================================
+
+;; Marsaglia xorshift32 (full period 2^32-1, strictly overflow-free inside 61-bit fixnums).
+(def- rng-next ((s i64)) -> i64
+  (let* ((x0 (if (fx= (fxand s 4294967295) 0) 2463534242 (fxand s 4294967295)))
+         (x1 (fxand (fxxor x0 (fxshl x0 13)) 4294967295))
+         (x2 (fxxor x1 (fxshr x1 17))))
+    (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
+
+;; Splitmix-style 32-bit avalanche mixer (multipliers <= 2^25, zero 61-bit overflow).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((y0 (fxxor x (fxshr x 16)))
+         (y1 (fxand (fx* y0 11924339) 4294967295))
+         (y2 (fxxor y1 (fxshr y1 13)))
+         (y3 (fxand (fx* y2 16777619) 4294967295)))
+    (fxxor y3 (fxshr y3 16))))
+
+;; High-entropy uniform byte in [0..255] taken from upper bits of mixed state.
+(def- rng-byte ((s i64)) -> i64
+  (fxand (fxshr (rng-mix s) 16) 255))
+
+;; High-entropy uniform integer in [0..bound-1] taken from upper bits of mixed state.
+(def- rng-range ((s i64) (bound i64)) -> i64
+  (fxmod (fxshr (rng-mix s) 8) bound))
+
+;; Advance xorshift32 state `s` cleanly by `k` steps past a byte-fill loop.
+(def- rng-advance ((s i64) (k i64)) -> i64
+  (if (fx<= k 0) s (rng-advance (rng-next s) (fx- k 1))))
+
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+;; Fill k bytes at b[o..o+k) from fresh xorshift32 draws.
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-next s)))
+      (fill-rand-u8 (u8-vec-set b o (rng-byte s1)) (fx+ o 1) (fx- k 1) s1))))
+
+(def- w-be32 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set b o (fxand (fxshr v 24) 255)) (fx+ o 1) (fxand (fxshr v 16) 255))
+      (fx+ o 2) (fxand (fxshr v 8) 255))
+    (fx+ o 3) (fxand v 255)))
+
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+(def- u8-slice-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (k i64)) -> bool
+  (cond
+    ((fx<= k 0) t)
+    ((not (fx= (u8-vec-ref a ao) (u8-vec-ref b bo))) nil)
+    (t (u8-slice-eq? a (fx+ ao 1) b (fx+ bo 1) (fx- k 1)))))
+
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+(def- set-bit ((mask i64) (idx i64)) -> i64
+  (fxor mask (fxshl 1 idx)))
+
+(def- popcount-loop ((mask i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i 28)
+    acc
+    (popcount-loop mask (fx+ i 1)
+                   (if (not (fx= (fxand mask (fxshl 1 i)) 0)) (fx+ acc 1) acc))))
+
+(def- popcount28 ((mask i64)) -> i64
+  (popcount-loop mask 0 0))
+
+;; Write a 464-byte depth-6 ISO BMFF container tree into b[0..464) with parameterized stco offset:
+;;   [0..16) ftyp("isom"), [16..452) moov(436){mvhd v0(108), trak(320){tkhd v0(92), edts(16){elst(8)},
+;;   mdia(204){mdhd v0(32), hdlr v0(32), minf(132){dinf(16){dref(8)}, stbl(108){stts(16), stsc(28),
+;;   stsz(20), stco(20), ctts(16)}}}}}, [452..464) mdat(12).
+(def- write-deep-mp4 ((b !u8-vec) (stco-off i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (fill-u8 b 0 464 0))
+         ((b1 !u8-vec) (w-be32 (w-be32 (w-be32 b0 0 16) 4 1718909296) 8 1769172845))
+         ((b2 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b1 16 436) 20 1836019574) 24 108) 28 1836476516))
+         ((b3 !u8-vec) (w-be32 (w-be32 (w-be32 b2 44 1000) 132 320) 136 1953653099))
+         ((b4 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b3 140 92) 144 1953196132) 232 16) 236 1701082227))
+         ((b5 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b4 240 8) 244 1701606260) 248 204) 252 1835297121))
+         ((b6 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b5 256 32) 260 1835296868) 276 1000) 288 32))
+         ((b7 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b6 292 1751411826) 304 1986618469) 320 132) 324 1835626086))
+         ((b8 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b7 328 16) 332 1684631142) 336 8) 340 1685218662))
+         ((b9 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b8 344 108) 348 1937007212) 352 16) 356 1937011827))
+         ((b10 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b9 368 28) 372 1937011555) 380 1) 384 1))
+         ((b11 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b10 388 1) 392 1) 396 20) 400 1937011578))
+         ((b12 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b11 408 4) 412 1) 416 20) 420 1937007471))
+         ((b13 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b12 428 1) 432 stco-off) 436 16) 440 1668576371)))
+    (w-be32 (w-be32 b13 452 12) 456 1835295092)))
+
+;; Fuzz Suite 1: flags (0..63 + OOB), err-msg (-1..-12 + ok), MAX_FIXNUM caps & short-meta (0..9).
+;; Scenario buckets: 0=err_neg1, 13=short_meta_0_9, 14=max_fixnum_cap.
+(def- fuzz-flags-caps-short-loop ((rem i64) (s i64) (buf !u8-vec) (mask i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s mask)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (fl (fx- (rng-range s1 80) 8))
+           (ec (fx- (rng-range s2 24) 16))
+           (sk (rng-range s3 10))
+           (cap-k (rng-range s4 4))
+           (off (rng-range s5 4))
+           ((b0 !u8-vec) (w-be32 (w-be32 (fill-u8 buf 0 16 0) off 8) (fx+ off 4) 1718773093))
+           (msg (mc/mp4-err-msg ec))
+           (fl-ok (equal (mc/mp4-flags-valid? fl) (and (fx>= fl 0) (fx<= fl 63))))
+           (msg-ok (and (fx> (len msg) 0)
+                        (if (or (fx< ec -12) (fx>= ec 0))
+                          (equal msg "mp4: ok")
+                          (not (equal msg "mp4: ok")))))
+           (maxfix-ok
+            (cond
+              ((fx= cap-k 0) (fx= (mc/mp4-encode-min-size 4294967287) 4294967439))
+              ((fx= cap-k 1) (fx= (mc/mp4-encode-min-size 4294967288) -12))
+              ((fx= cap-k 2) (fx= (mc/mp4-encode-min-check 4294967287 1152921504606846975 0) 4294967439))
+              (t (fx= (mc/mp4-encode-min-check 1152921504606846975 1152921504606846975 0) -12))))
+           (short-hit (fx= (fxand rem 7) 0))
+           (short-ok
+            (if short-hit
+              (let (((ms !i64-vec) (mc/mp4-validate-into b0 off 8 0 16 4 (i64-vec-make sk 555))))
+                (and (fx= (mc/mp4-meta-rc ms) -1) (all-i64-eq? ms 0 sk -1)))
+              t))
+           (bad-arg-rc (if (or (fx< fl 0) (fx> fl 63)) (mc/mp4-validate b0 off 8 fl 16 4) 0))
+           (arg-ok (if (or (fx< fl 0) (fx> fl 63)) (fx= bad-arg-rc -1) t))
+           (k1 (set-bit mask 14))
+           (k2 (if short-hit (set-bit k1 13) k1))
+           (k3 (if (fx= bad-arg-rc -1) (set-bit k2 0) k2)))
+      (if (and fl-ok msg-ok maxfix-ok short-ok arg-ok)
+        (fuzz-flags-caps-short-loop (fx- rem 1) (rng-next s5) b0 k3)
+        (values 1 s5 k3)))))
+
+;; Fuzz Suite 2: mp4-encode-min-{size,check,into,min} at non-zero wp AND non-zero src_off
+;; with 0xAA canaries, exact payload byte identity, -12 untouched dst, and full round-trip (flags 0..63).
+;; Scenario buckets: 11=err_neg12, 12=enc_ok_nonzero_wp_sp.
+(def- fuzz-encode-canary-loop ((rem i64) (s i64) (src !u8-vec) (dst !u8-vec)
+                               (meta !i64-vec) (mask i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s mask)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (s5 (rng-next s4))
+           (s6 (rng-next s5))
+           (mode (rng-range s1 8))
+           (mlen (rng-range s2 65))
+           (sp (fx+ 1 (rng-range s3 15)))
+           (wp (fx+ 1 (rng-range s4 31)))
+           (flags (rng-range s5 64))
+           (need (fx+ 152 mlen))
+           ((src1 !u8-vec) (fill-rand-u8 src sp mlen s6))
+           (s7 (rng-advance s6 mlen)))
+      (cond
+        ((not (fx= (mc/mp4-encode-min-size mlen) need)) (values 2 s7 mask))
+        ((fx= mode 0)
+         (let* ((s8 (rng-next s7))
+                (bad-k (rng-range s8 3))
+                ((d0 !u8-vec) (fill-u8 dst 0 288 170))
+                (short-wp (fx- 288 (fx- need 1)))
+                (chk (cond ((fx= bad-k 0) (mc/mp4-encode-min-check mlen 288 short-wp))
+                           ((fx= bad-k 1) (mc/mp4-encode-min-check -1 288 wp))
+                           (t (mc/mp4-encode-min-check mlen 288 -1))))
+                ((d1 !u8-vec) (mc/mp4-encode-min-into src1 sp mlen d0 short-wp))
+                ((d2 !u8-vec) (mc/mp4-encode-min-into src1 90 10 d1 wp)))
+           (if (and (fx= chk -12) (all-u8-eq? d2 0 288 170))
+             (fuzz-encode-canary-loop (fx- rem 1) (rng-next s8) src1 d2 meta (set-bit mask 11))
+             (values 3 s8 mask))))
+        (t
+         (let* (((d0 !u8-vec) (fill-u8 dst 0 288 170))
+                ((d1 !u8-vec) (mc/mp4-encode-min-into src1 sp mlen d0 wp))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+                ((m1 !i64-vec) (mc/mp4-validate-into d1 wp need flags 16 4 m0))
+                (ok (and (fx= (mc/mp4-meta-rc m1) (fx+ wp need))
+                         (fx= (i64-vec-ref m1 1) 4)
+                         (fx= (i64-vec-ref m1 2) 3)
+                         (fx= (i64-vec-ref m1 3) 1)
+                         (fx= (i64-vec-ref m1 5) 1)
+                         (fx= (i64-vec-ref m1 6) mlen)
+                         (fx= (i64-vec-ref m1 7) 2)
+                         (fx= (i64-vec-ref m1 8) 1769172845)
+                         (fx= (i64-vec-ref m1 9) 23)
+                         (mc/mp4-valid? d1 wp need flags 16 4)
+                         (u8-slice-eq? src1 sp d1 (fx+ wp 152) mlen)
+                         (all-u8-eq? d1 0 wp 170)
+                         (all-u8-eq? d1 (fx+ wp need) 288 170))))
+           (if ok
+             (fuzz-encode-canary-loop (fx- rem 1) (rng-next s7) src1 d1 m1 (set-bit mask 12))
+             (values 4 s7 mask))))))))
+
+;; Fuzz Suite 3: largesize, size==0, uuid, separate mvhd v1, separate tkhd v1, separate moof/traf, and stz2/ctts.
+;; Scenario buckets: 2=err_neg3, 7=err_neg8, 16=largesize_ok, 17=size_zero_ok, 18=uuid_ok,
+;;   19=mvhd_v1_ok, 20=tkhd_v1_ok, 21=moof_traf_ok, 25=ctts_stz2_ok_and_err.
+(def- fuzz-ext-boxes-loop ((rem i64) (s i64) (buf !u8-vec) (meta !i64-vec)
+                            (mask i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s mask)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (kind (rng-range s1 7))
+           (fl (fxand (rng-range s2 16) 12))
+           (pay-k (rng-range s3 16))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 777)))
+      (cond
+        ((fx= kind 0)
+         (let* ((sz (fx+ 16 pay-k))
+                ((b0 !u8-vec) (w-be32 (w-be32 (w-be32 (fill-u8 buf 0 sz 0) 0 1) 4 1718773093) 12 sz))
+                ((m1 !i64-vec) (mc/mp4-validate-into b0 0 sz fl 16 4 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) sz) (fx= (i64-vec-ref m1 9) 32))
+             (fuzz-ext-boxes-loop (fx- rem 1) (rng-next s3) b0 m1 (set-bit mask 16))
+             (values 5 s3 mask))))
+        ((fx= kind 1)
+         (let* ((sz (fx+ 8 pay-k))
+                ((b0 !u8-vec) (w-be32 (w-be32 (fill-u8 buf 0 sz 0) 0 0) 4 1835295092))
+                ((m1 !i64-vec) (mc/mp4-validate-into b0 0 sz fl 16 4 m0))
+                (forbid8 (not (fx= (fxand fl 8) 0)))
+                (rc (mc/mp4-meta-rc m1))
+                (ok (if forbid8 (and (fx= rc -3) (all-i64-eq? m1 1 10 -1))
+                      (and (fx= rc sz) (fx= (i64-vec-ref m1 9) 80)))))
+           (if ok
+             (fuzz-ext-boxes-loop (fx- rem 1) (rng-next s3) b0 m1 (set-bit mask (if forbid8 2 17)))
+             (values 6 s3 mask))))
+        ((fx= kind 2)
+         (let* ((sz (fx+ 24 pay-k))
+                ((b0 !u8-vec) (w-be32 (w-be32 (fill-u8 buf 0 sz 65) 0 sz) 4 1970628964))
+                ((m1 !i64-vec) (mc/mp4-validate-into b0 0 sz fl 16 4 m0))
+                (forbid4 (not (fx= (fxand fl 4) 0)))
+                (rc (mc/mp4-meta-rc m1))
+                (ok (if forbid4 (and (fx= rc -8) (all-i64-eq? m1 1 10 -1))
+                      (and (fx= rc sz) (fx= (i64-vec-ref m1 9) 128)))))
+           (if ok
+             (fuzz-ext-boxes-loop (fx- rem 1) (rng-next s3) b0 m1 (set-bit mask (if forbid4 7 18)))
+             (values 7 s3 mask))))
+        ((fx= kind 3)
+         ;; Separate mvhd v1 bucket (19)
+         (let* (((b0 !u8-vec) (fill-u8 buf 0 128 0))
+                ((b1 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b0 0 128) 4 1836019574) 8 120) 12 1836476516))
+                ((b2 !u8-vec) (w-be32 (u8-vec-set b1 16 1) 36 (fx+ 1 pay-k)))
+                ((m1 !i64-vec) (mc/mp4-validate-into b2 0 128 (fxor fl 2) 16 4 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) 128) (fx= (i64-vec-ref m1 3) 1))
+             (fuzz-ext-boxes-loop (fx- rem 1) (rng-next s3) b2 m1 (set-bit mask 19))
+             (values 8 s3 mask))))
+        ((fx= kind 4)
+         ;; Separate tkhd v1 bucket (20): moov(236){mvhd v0(108), trak(120){tkhd v1(104), mdia(8)}}
+         (let* (((b0 !u8-vec) (fill-u8 buf 0 236 0))
+                ((b1 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b0 0 236) 4 1836019574) 8 108) 12 1836476516))
+                ((b2 !u8-vec) (w-be32 (w-be32 (w-be32 b1 28 (fx+ 1 pay-k)) 116 120) 120 1953653099))
+                ((b3 !u8-vec) (w-be32 (w-be32 (u8-vec-set (w-be32 (w-be32 b2 124 104) 128 1953196132) 132 1) 228 8) 232 1835297121))
+                ((m1 !i64-vec) (mc/mp4-validate-into b3 0 236 (fxor fl 2) 16 8 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) 236) (fx= (i64-vec-ref m1 4) 1))
+             (fuzz-ext-boxes-loop (fx- rem 1) (rng-next s3) b3 m1 (set-bit mask 20))
+             (values 9 s3 mask))))
+        ((fx= kind 5)
+         ;; Separate moof{traf{tfhd}} bucket (21)
+         (let* (((b0 !u8-vec) (fill-u8 buf 0 24 0))
+                ((b1 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b0 0 24) 4 1836019558) 8 16) 12 1953653094))
+                ((b2 !u8-vec) (w-be32 (w-be32 b1 16 8) 20 1952868452))
+                ((m1 !i64-vec) (mc/mp4-validate-into b2 0 24 fl 16 4 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) 24) (fx= (i64-vec-ref m1 7) 3))
+             (fuzz-ext-boxes-loop (fx- rem 1) (rng-next s3) b2 m1 (set-bit mask 21))
+             (values 9 s3 mask))))
+        (t
+         ;; stz2 & ctts bucket (25): moov(278){mvhd(108), trak(162){tkhd(92), mdia(62){minf(54){stbl(46){stz2(22), ctts(16)}}}}}
+         (let* ((bad? (fx= (fxand pay-k 1) 1))
+                ((b0 !u8-vec) (fill-u8 buf 0 278 0))
+                ((b1 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b0 0 278) 4 1836019574) 8 108) 12 1836476516))
+                ((b2 !u8-vec) (w-be32 (w-be32 (w-be32 b1 28 1000) 116 162) 120 1953653099))
+                ((b3 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b2 124 92) 128 1953196132) 216 62) 220 1835297121))
+                ((b4 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b3 224 54) 228 1835626086) 232 46) 236 1937007212))
+                ((b5 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b4 240 22) 244 1937013298) 252 (if bad? 12 4)) 256 3))
+                ((b6 !u8-vec) (u8-vec-set (w-be32 (w-be32 b5 262 16) 266 1668576371) 270 1))
+                ((m1 !i64-vec) (mc/mp4-validate-into b6 0 278 fl 16 8 m0))
+                (rc (mc/mp4-meta-rc m1))
+                (ok (if bad? (fx= rc -7) (fx= rc 278))))
+           (if ok
+             (fuzz-ext-boxes-loop (fx- rem 1) (rng-next s3) b6 m1 (set-bit mask 25))
+             (values 9 s3 mask))))))))
+
+;; Fuzz Suite 4: deep depth-6 stbl container tree + stco/co64 chunk offset bounds + dup stco/co64 + caps.
+;; Scenario buckets: 4=err_neg5, 9=err_neg10, 15=deep_stbl_ok, 24=dup_stco_co64_neg9.
+(def- fuzz-deep-stbl-loop ((rem i64) (s i64) (buf !u8-vec) (meta !i64-vec)
+                           (mask i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s mask)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (s3 (rng-next s2))
+           (s4 (rng-next s3))
+           (mode (rng-range s1 5))
+           (fl (rng-range s2 64))
+           (off-ok (rng-range s3 464))
+           (off-oob (fx+ 464 (rng-range s4 500)))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 888)))
+      (cond
+        ((fx= mode 2)
+         ;; Compact co64 OOB (64 B) -> -10
+         (let* (((b0 !u8-vec) (fill-u8 buf 0 64 0))
+                ((b1 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b0 0 64) 4 1836019574) 8 56) 12 1953653099))
+                ((b2 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b1 16 48) 20 1835297121) 24 40) 28 1835626086))
+                ((b3 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b2 32 32) 36 1937007212) 40 24) 44 1668232756))
+                ((b4 !u8-vec) (w-be32 (w-be32 b3 52 1) 60 (fx+ 64 (fxmod off-oob 200))))
+                ((m1 !i64-vec) (mc/mp4-validate-into b4 0 64 0 32 8 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) -10) (all-i64-eq? m1 1 10 -1))
+             (fuzz-deep-stbl-loop (fx- rem 1) (rng-next s4) b4 m1 (set-bit mask 9))
+             (values 10 s4 mask))))
+        ((fx= mode 3)
+         ;; Duplicate stco + co64 in same stbl (84 B) -> -9 (bucket 24)
+         (let* (((b0 !u8-vec) (fill-u8 buf 0 84 0))
+                ((b1 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b0 0 84) 4 1836019574) 8 76) 12 1953653099))
+                ((b2 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b1 16 68) 20 1835297121) 24 60) 28 1835626086))
+                ((b3 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b2 32 52) 36 1937007212) 40 20) 44 1937007471))
+                ((b4 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b3 52 1) 60 24) 64 1668232756) 72 1))
+                ((m1 !i64-vec) (mc/mp4-validate-into b4 0 84 0 32 8 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) -9) (all-i64-eq? m1 1 10 -1))
+             (fuzz-deep-stbl-loop (fx- rem 1) (rng-next s4) b4 m1 (set-bit mask 24))
+             (values 10 s4 mask))))
+        (t
+         (let* ((stco-o (if (fx= mode 1) off-oob off-ok))
+                (max-d (if (fx= mode 4) 5 8))
+                ((b0 !u8-vec) (write-deep-mp4 buf stco-o))
+                ((m1 !i64-vec) (mc/mp4-validate-into b0 0 464 fl 32 max-d m0))
+                (rc (mc/mp4-meta-rc m1))
+                (exp-rc (cond ((fx= mode 4) -5) ((fx= mode 1) -10) (t 464)))
+                (ok (and (fx= rc exp-rc)
+                         (if (fx< rc 0)
+                           (all-i64-eq? m1 1 10 -1)
+                           (and (fx= (i64-vec-ref m1 1) 20)
+                                (fx= (i64-vec-ref m1 4) 1)
+                                (fx= (i64-vec-ref m1 7) 6)
+                                (fx= (i64-vec-ref m1 9) 543)))))
+                (k1 (cond ((fx= rc 464) (set-bit mask 15))
+                          ((fx= rc -10) (set-bit mask 9))
+                          ((fx= rc -5) (set-bit mask 4))
+                          (t mask))))
+           (if ok
+             (fuzz-deep-stbl-loop (fx- rem 1) (rng-next s4) b0 m1 k1)
+             (values 10 s4 k1))))))))
+
+;; Fuzz Suite 5: targeted malformed mutations hitting -1..-11, missing required children,
+;; invalid stsc entries, REQUIRE-FASTSTART (16), REQUIRE-ISOM-BRAND (32) + dirty meta clearing.
+;; Scenario buckets: 0=-1, 1=-2, 2=-3, 3=-4, 4=-5, 5=-6, 6=-7, 8=-9, 10=-11,
+;;   22=missing_req_child, 23=invalid_stsc, 26=faststart_neg6, 27=isom_brand.
+(def- fuzz-targeted-errors-loop ((rem i64) (s i64) (buf !u8-vec) (meta !i64-vec)
+                                  (mask i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s mask)
+    (let* ((s1 (rng-next s))
+           (s2 (rng-next s1))
+           (kind (rng-range s1 13))
+           (v (rng-range s2 8))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 666)))
+      (cond
+        ((fx= kind 0)
+         (let* (((m1 !i64-vec) (mc/mp4-validate-into buf 0 8 0 0 4 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) -1) (all-i64-eq? m1 1 10 -1))
+             (fuzz-targeted-errors-loop (fx- rem 1) (rng-next s2) buf m1 (set-bit mask 0))
+             (values 11 s2 mask))))
+        ((fx= kind 1)
+         (let* ((tlen (fx+ 1 (fxmod v 7)))
+                ((m1 !i64-vec) (mc/mp4-validate-into buf 0 tlen 0 16 4 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))
+             (fuzz-targeted-errors-loop (fx- rem 1) (rng-next s2) buf m1 (set-bit mask 1))
+             (values 12 s2 mask))))
+        ((fx= kind 2)
+         (let* (((b0 !u8-vec) (w-be32 (w-be32 (fill-u8 buf 0 8 0) 0 (fx+ 9 v)) 4 1718773093))
+                ((m1 !i64-vec) (mc/mp4-validate-into b0 0 8 0 16 4 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))
+             (fuzz-targeted-errors-loop (fx- rem 1) (rng-next s2) b0 m1 (set-bit mask 2))
+             (values 13 s2 mask))))
+        ((fx= kind 3)
+         (let* (((b0 !u8-vec) (w-be32 (w-be32 (fill-u8 buf 0 8 0) 0 8) 4 1718773093))
+                ((m1 !i64-vec) (mc/mp4-validate-into b0 0 8 1 16 4 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) -4) (all-i64-eq? m1 1 10 -1))
+             (fuzz-targeted-errors-loop (fx- rem 1) (rng-next s2) b0 m1 (set-bit mask 3))
+             (values 14 s2 mask))))
+        ((fx= kind 4)
+         (let* (((b0 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 (fill-u8 buf 0 16 0) 0 8) 4 1718773093) 8 8) 12 1718773093))
+                ((m1 !i64-vec) (mc/mp4-validate-into b0 0 16 0 1 4 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))
+             (fuzz-targeted-errors-loop (fx- rem 1) (rng-next s2) b0 m1 (set-bit mask 4))
+             (values 15 s2 mask))))
+        ((fx= kind 5)
+         (let* (((b0 !u8-vec) (w-be32 (w-be32 (fill-u8 buf 0 8 0) 0 8) 4 1718773093))
+                ((m1 !i64-vec) (mc/mp4-validate-into b0 0 8 2 16 4 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) -6) (all-i64-eq? m1 1 10 -1))
+             (fuzz-targeted-errors-loop (fx- rem 1) (rng-next s2) b0 m1 (set-bit mask 5))
+             (values 16 s2 mask))))
+        ((fx= kind 6)
+         (let* (((b0 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 (w-be32 (w-be32 (fill-u8 buf 0 24 0) 0 24) 4 1836019574) 8 16) 12 1953653099) 16 8) 20 1953196132))
+                ((m1 !i64-vec) (mc/mp4-validate-into b0 0 24 0 16 4 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))
+             (fuzz-targeted-errors-loop (fx- rem 1) (rng-next s2) b0 m1 (set-bit mask 6))
+             (values 17 s2 mask))))
+        ((fx= kind 7)
+         (let* (((b0 !u8-vec) (w-be32 (w-be32 (fill-u8 buf 0 12 0) 0 12) 4 1836019574))
+                ((m1 !i64-vec) (mc/mp4-validate-into b0 0 12 0 16 4 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) -9) (all-i64-eq? m1 1 10 -1))
+             (fuzz-targeted-errors-loop (fx- rem 1) (rng-next s2) b0 m1 (set-bit mask 8))
+             (values 18 s2 mask))))
+        ((fx= kind 8)
+         ;; Missing required child in moov (empty moov -> -6) (bucket 22)
+         (let* (((b0 !u8-vec) (w-be32 (w-be32 (fill-u8 buf 0 8 0) 0 8) 4 1836019574))
+                ((m1 !i64-vec) (mc/mp4-validate-into b0 0 8 0 16 4 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) -6) (all-i64-eq? m1 1 10 -1))
+             (fuzz-targeted-errors-loop (fx- rem 1) (rng-next s2) b0 m1 (set-bit mask 22))
+             (values 20 s2 mask))))
+        ((fx= kind 9)
+         ;; Invalid stsc entry (fc=0 -> -7) (bucket 23)
+         (let* (((b0 !u8-vec) (fill-u8 buf 0 68 0))
+                ((b1 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b0 0 68) 4 1836019574) 8 60) 12 1953653099))
+                ((b2 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b1 16 52) 20 1835297121) 24 44) 28 1835626086))
+                ((b3 !u8-vec) (w-be32 (w-be32 (w-be32 (w-be32 b2 32 36) 36 1937007212) 40 28) 44 1937011555))
+                ((b4 !u8-vec) (w-be32 b3 52 1))
+                ((m1 !i64-vec) (mc/mp4-validate-into b4 0 68 0 16 8 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))
+             (fuzz-targeted-errors-loop (fx- rem 1) (rng-next s2) b4 m1 (set-bit mask 23))
+             (values 21 s2 mask))))
+        ((fx= kind 10)
+         ;; REQUIRE-FASTSTART (16): mdat before moov -> -6 (bucket 26)
+         (let* (((b0 !u8-vec) (w-be32 (w-be32 (fill-u8 buf 0 16 0) 0 8) 4 1835295092))
+                ((m1 !i64-vec) (mc/mp4-validate-into b0 0 8 16 16 4 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) -6) (all-i64-eq? m1 1 10 -1))
+             (fuzz-targeted-errors-loop (fx- rem 1) (rng-next s2) b0 m1 (set-bit mask 26))
+             (values 22 s2 mask))))
+        ((fx= kind 11)
+         ;; REQUIRE-ISOM-BRAND (32): avif -> -4, avif+mp42 -> 20 (bucket 27)
+         (let* ((good? (fx= (fxand v 1) 1))
+                ((b0 !u8-vec) (fill-u8 buf 0 20 0))
+                ((b1 !u8-vec) (w-be32 (w-be32 (w-be32 b0 0 (if good? 20 16)) 4 1718909296) 8 1635150182))
+                ((b2 !u8-vec) (if good? (w-be32 b1 16 1836069938) b1))
+                ((m1 !i64-vec) (mc/mp4-validate-into b2 0 (if good? 20 16) 32 16 4 m0))
+                (rc (mc/mp4-meta-rc m1))
+                (ok (if good? (fx= rc 20) (and (fx= rc -4) (all-i64-eq? m1 1 10 -1)))))
+           (if ok
+             (fuzz-targeted-errors-loop (fx- rem 1) (rng-next s2) b2 m1 (set-bit mask 27))
+             (values 23 s2 mask))))
+        (t
+         (let* (((b0 !u8-vec) (w-be32 (w-be32 (fill-u8 buf 0 12 0) 0 8) 4 1718773093))
+                ((m1 !i64-vec) (mc/mp4-validate-into b0 0 (fx+ 9 (fxmod v 7)) 0 16 4 m0)))
+           (if (and (fx= (mc/mp4-meta-rc m1) -11) (all-i64-eq? m1 1 10 -1))
+             (fuzz-targeted-errors-loop (fx- rem 1) (rng-next s2) b0 m1 (set-bit mask 10))
+             (values 19 s2 mask))))))))
+
+;; Run all 5 decorrelated property fuzz suites totaling `total-iters` iterations + coverage check.
+(def- run-fuzz-suite ((total-iters i64)) -> i64 !io
+  (let* ((per (let ((q (fx/ total-iters 5))) (if (fx< q 1) 1 q)))
+         (rem-last (fx- total-iters (fx* per 4))))
+    (bind ((rc1 i64) (s1 i64) (m1 i64)) (fuzz-flags-caps-short-loop per 246813579 (u8-vec-make 32 0) 0)
+      (if (not (fx= rc1 0))
+        (progn (print-err (cat "[FAIL] mp4 fuzzer suite 1 failed code=" (str rc1))) 1)
+        (bind ((rc2 i64) (s2 i64) (m2 i64))
+          (fuzz-encode-canary-loop per s1 (u8-vec-make 96 0) (u8-vec-make 288 0) (mc/mp4-meta-new) m1)
+          (if (not (fx= rc2 0))
+            (progn (print-err (cat "[FAIL] mp4 fuzzer suite 2 failed code=" (str rc2))) 1)
+            (bind ((rc3 i64) (s3 i64) (m3 i64))
+              (fuzz-ext-boxes-loop per s2 (u8-vec-make 288 0) (mc/mp4-meta-new) m2)
+              (if (not (fx= rc3 0))
+                (progn (print-err (cat "[FAIL] mp4 fuzzer suite 3 failed code=" (str rc3))) 1)
+                (bind ((rc4 i64) (s4 i64) (m4 i64))
+                  (fuzz-deep-stbl-loop per s3 (u8-vec-make 480 0) (mc/mp4-meta-new) m3)
+                  (if (not (fx= rc4 0))
+                    (progn (print-err (cat "[FAIL] mp4 fuzzer suite 4 failed code=" (str rc4))) 1)
+                    (bind ((rc5 i64) (s5 i64) (m5 i64))
+                      (fuzz-targeted-errors-loop rem-last s4 (u8-vec-make 80 0) (mc/mp4-meta-new) m4)
+                      (cond
+                        ((not (fx= rc5 0))
+                         (progn (print-err (cat "[FAIL] mp4 fuzzer suite 5 failed code=" (str rc5))) 1))
+                        ((and (fx>= total-iters 500000) (not (fx= m5 268435455)))
+                         (progn (print-err (cat "[FAIL] mp4 fuzzer: scenario coverage mask=" (str m5)
+                                                " != 268435455 (" (str (popcount28 m5)) "/28 scenario buckets)")) 1))
+                        (else
+                         (progn
+                           (print (cat "[PASS] mp4 property fuzzer: " (str total-iters)
+                                       " decorrelated iterations, 0 violations, " (str (popcount28 m5))
+                                       "/28 scenario buckets hit (seed_end=" (str s5) ")"))
+                           0))))))))))))))
+
+;; ============================================================================
+;; 3. Target-Pinned Real-Production Mutant Catalog (100 Mutants / 24 Theorems)
+;; ============================================================================
+
+;; Catalog A: Flags, Span, 4CC, Meta, Short-Meta, Err-Msg & Arg Guards (25 mutants: M01..M25).
+(def- mp4-mutants-a () -> (list (list str))
+  (list
+    (list "M01_flag_req_ftyp_const" "mp4_checked.aln" "mp4_flags_span_word_ranges_and_fixnum_caps_universal"
+          "(def MP4-FLAG-REQUIRE-FTYP-FIRST () -> i64 1)"
+          "(def MP4-FLAG-REQUIRE-FTYP-FIRST () -> i64 0)")
+    (list "M02_flag_req_moov_const" "mp4_checked.aln" "mp4_flags_span_word_ranges_and_fixnum_caps_universal"
+          "(def MP4-FLAG-REQUIRE-MOOV () -> i64 2)"
+          "(def MP4-FLAG-REQUIRE-MOOV () -> i64 3)")
+    (list "M03_flag_req_faststart_const" "mp4_checked.aln" "mp4_flags_span_word_ranges_and_fixnum_caps_universal"
+          "(def MP4-FLAG-REQUIRE-FASTSTART () -> i64 16)"
+          "(def MP4-FLAG-REQUIRE-FASTSTART () -> i64 17)")
+    (list "M04_flag_req_isom_const" "mp4_checked.aln" "mp4_flags_span_word_ranges_and_fixnum_caps_universal"
+          "(def MP4-FLAG-REQUIRE-ISOM-BRAND () -> i64 32)"
+          "(def MP4-FLAG-REQUIRE-ISOM-BRAND () -> i64 33)")
+    (list "M05_flags_valid_max64" "mp4_checked.aln" "mp4_flags_span_word_ranges_and_fixnum_caps_universal"
+          "(<= flags 63)"
+          "(<= flags 64)")
+    (list "M06_flags_valid_min_neg1" "mp4_checked.aln" "mp4_flags_span_word_ranges_and_fixnum_caps_universal"
+          "(>= flags 0)"
+          "(>= flags -1)")
+    (list "M07_check_span_pos_neg1" "mp4_checked.aln" "mp4_flags_span_word_ranges_and_fixnum_caps_universal"
+          "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos)))"
+          "(and (>= n 0) (>= pos -1) (<= pos n) (>= k 0) (<= k (- n pos)))")
+    (list "M08_ascii_min_31" "mp4_checked.aln" "mp4_printable_ascii_and_fourcc_universal"
+          "(>= b 32)"
+          "(>= b 31)")
+    (list "M09_ascii_max_127" "mp4_checked.aln" "mp4_printable_ascii_and_fourcc_universal"
+          "(<= b 126)"
+          "(<= b 127)")
+    (list "M10_fourcc_drop_b2" "mp4_checked.aln" "mp4_printable_ascii_and_fourcc_universal"
+          "(printable-ascii? (get-u8 buf (+ p 2)))"
+          "t")
+    (list "M11_fourcc_drop_b3" "mp4_checked.aln" "mp4_printable_ascii_and_fourcc_universal"
+          "(printable-ascii? (get-u8 buf (+ p 3)))"
+          "t")
+    (list "M12_meta_new_len9" "mp4_checked.aln" "mp4_meta_hygiene_and_reuse_universal"
+          "(i64-vec-make 10 -1)"
+          "(i64-vec-make 9 -1)")
+    (list "M13_meta_rc_short9" "mp4_checked.aln" "mp4_meta_hygiene_and_reuse_universal"
+          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
+          "(if (< (i64-vec-len meta) 9) -1 (get-i64 meta 0))")
+    (list "M14_meta_fail_slot1_0" "mp4_checked.aln" "mp4_meta_hygiene_and_reuse_universal"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
+          "(meta-write meta err 0 -1 -1 -1 -1 -1 -1 -1 -1)")
+    (list "M15_meta_write_len11" "mp4_checked.aln" "mp4_meta_hygiene_and_reuse_universal"
+          "(if (< (i64-vec-len meta) 10) meta"
+          "(if (< (i64-vec-len meta) 11) meta")
+    (list "M16_short_meta_skip0" "mp4_checked.aln" "mp4_clear_short_meta_universal"
+          "(clear-short-meta-loop meta 0 n)"
+          "(clear-short-meta-loop meta 1 n)")
+    (list "M17_short_meta_val0" "mp4_checked.aln" "mp4_clear_short_meta_universal"
+          "(put-i64 meta i -1)"
+          "(put-i64 meta i 0)")
+    (list "M18_validate_short_len9" "mp4_checked.aln" "mp4_clear_short_meta_universal"
+          "((< (i64-vec-len meta) 10) (clear-short-meta meta))"
+          "((< (i64-vec-len meta) 9) (clear-short-meta meta))")
+    (list "M19_err_msg_ok_typo" "mp4_checked.aln" "mp4_err_msg_complete_universal"
+          "(else \"mp4: ok\")"
+          "(else \"mp4: ok!\")")
+    (list "M20_err_msg_neg1_ok" "mp4_checked.aln" "mp4_err_msg_complete_universal"
+          "(-1 \"mp4: bad args, bounds, flags, caps, or meta\")"
+          "(-1 \"mp4: ok\")")
+    (list "M21_err_msg_neg12_empty" "mp4_checked.aln" "mp4_err_msg_complete_universal"
+          "(-12 \"mp4: encoder capacity or invalid mdat argument\")"
+          "(-12 \"\")")
+    (list "M22_max_boxes_min0" "mp4_checked.aln" "mp4_validate_arg_guards_and_valid_iff_universal"
+          "(< max-boxes 1)"
+          "(< max-boxes 0)")
+    (list "M23_max_boxes_65537" "mp4_checked.aln" "mp4_validate_arg_guards_and_valid_iff_universal"
+          "(> max-boxes 65536)"
+          "(> max-boxes 65537)")
+    (list "M24_avail_off_plus_len_X2" "mp4_checked.aln" "mp4_validate_arg_guards_and_valid_iff_universal"
+          "(scan-top-loop buf off (+ off len) len flags max-boxes max-depth 0 m0 len)"
+          "(scan-top-loop buf off (+ off len) (+ off len) flags max-boxes max-depth 0 m0 len)")
+    (list "M25_valid_p_gt0" "mp4_checked.aln" "mp4_validate_arg_guards_and_valid_iff_universal"
+          "(>= (mp4-validate buf off len flags max-boxes max-depth) 0)"
+          "(> (mp4-validate buf off len flags max-boxes max-depth) 0)")))
+
+;; Catalog B: 32-bit, Largesize, Size-Zero, UUID, ftyp & mvhd (25 mutants: M26..M50).
+(def- mp4-mutants-b () -> (list (list str))
+  (list
+    (list "M26_hdr_rem_lt8_nested_err" "mp4_checked.aln" "mp4_parse_box_hdr_framing_32bit_universal"
+          "((< rem 8)\n         (cond\n           ((not is-top) -9)"
+          "((< rem 8)\n         (cond\n           ((not is-top) -2)")
+    (list "M27_hdr_top_trail_err" "mp4_checked.aln" "mp4_parse_box_hdr_framing_32bit_universal"
+          "((> top-boxes 0) -11)"
+          "((> top-boxes 0) -2)")
+    (list "M28_hdr_bad_4cc_err" "mp4_checked.aln" "mp4_parse_box_hdr_framing_32bit_universal"
+          "((not (valid-fourcc? buf (+ p 4))) -2)"
+          "((not (valid-fourcc? buf (+ p 4))) -3)")
+    (list "M29_hdr_sz32_min7" "mp4_checked.aln" "mp4_parse_box_hdr_framing_32bit_universal"
+          "(< sz32 8)"
+          "(< sz32 7)")
+    (list "M30_hdr_sz32_err_neg2" "mp4_checked.aln" "mp4_parse_box_hdr_framing_32bit_universal"
+          "((or (< sz32 8) (> sz32 rem)) -3)"
+          "((or (< sz32 8) (> sz32 rem)) -2)")
+    (list "M31_hdr_rem_lt7" "mp4_checked.aln" "mp4_parse_box_hdr_framing_32bit_universal"
+          "((< rem 8)"
+          "((< rem 7)")
+    (list "M32_lsz_rem_lt15" "mp4_checked.aln" "mp4_parse_box_hdr_largesize_and_flags_universal"
+          "(if (< rem 16)\n                -2"
+          "(if (< rem 15)\n                -2")
+    (list "M33_lsz_hi_err_neg2" "mp4_checked.aln" "mp4_parse_box_hdr_largesize_and_flags_universal"
+          "(if (>= hi 268435456)\n                    -3"
+          "(if (>= hi 268435456)\n                    -2")
+    (list "M34_lsz_min15" "mp4_checked.aln" "mp4_parse_box_hdr_largesize_and_flags_universal"
+          "(< lsz 16)"
+          "(< lsz 15)")
+    (list "M35_lsz_err_neg2" "mp4_checked.aln" "mp4_parse_box_hdr_largesize_and_flags_universal"
+          "((or (< lsz 16) (> lsz rem)) -3)"
+          "((or (< lsz 16) (> lsz rem)) -2)")
+    (list "M36_hdr_flags_lsz_0" "mp4_checked.aln" "mp4_parse_box_hdr_largesize_and_flags_universal"
+          "(f1 (if (= sz32 1) 32 0))"
+          "(f1 (if (= sz32 1) 0 0))")
+    (list "M37_hdr_flags_sz0_0" "mp4_checked.aln" "mp4_parse_box_hdr_largesize_and_flags_universal"
+          "(f2 (if (= sz32 0) 64 0))"
+          "(f2 (if (= sz32 0) 0 0))")
+    (list "M38_sz0_nested_err" "mp4_checked.aln" "mp4_parse_box_hdr_size_zero_and_uuid_universal"
+          "((= sz32 0)\n              (cond\n                ((not is-top) -9)"
+          "((= sz32 0)\n              (cond\n                ((not is-top) -3)")
+    (list "M39_sz0_forbid_err" "mp4_checked.aln" "mp4_parse_box_hdr_size_zero_and_uuid_universal"
+          "((flag-set? flags 8) -3)"
+          "((flag-set? flags 8) -8)")
+    (list "M40_lsz_uuid_forbid_err" "mp4_checked.aln" "mp4_parse_box_hdr_size_zero_and_uuid_universal"
+          "((= btype 1970628964)\n                         (cond\n                           ((flag-set? flags 4) -8)"
+          "((= btype 1970628964)\n                         (cond\n                           ((flag-set? flags 4) -3)")
+    (list "M41_lsz_uuid_lt31" "mp4_checked.aln" "mp4_parse_box_hdr_size_zero_and_uuid_universal"
+          "((< lsz 32) -2)"
+          "((< lsz 31) -2)")
+    (list "M42_std_uuid_lt23" "mp4_checked.aln" "mp4_parse_box_hdr_size_zero_and_uuid_universal"
+          "((< sz32 24) -2)"
+          "((< sz32 23) -2)")
+    (list "M43_std_uuid_forbid_err" "mp4_checked.aln" "mp4_parse_box_hdr_size_zero_and_uuid_universal"
+          "((= btype 1970628964)\n              (cond\n                ((flag-set? flags 4) -8)"
+          "((= btype 1970628964)\n              (cond\n                ((flag-set? flags 4) -3)")
+    (list "M44_ftyp_dup_allow" "mp4_checked.aln" "mp4_validate_ftyp_and_brands_universal"
+          "(seen-ftyp -4)"
+          "(seen-ftyp 0)")
+    (list "M45_ftyp_plen_err_neg3" "mp4_checked.aln" "mp4_validate_ftyp_and_brands_universal"
+          "((or (< plen 8) (not (= (mod plen 4) 0))) -4)"
+          "((or (< plen 8) (not (= (mod plen 4) 0))) -3)")
+    (list "M46_ftyp_req_isom_drop" "mp4_checked.aln" "mp4_validate_ftyp_and_brands_universal"
+          "((<= rem 0) (if (and req-isom (not found-isom)) -4 0))"
+          "((<= rem 0) 0)")
+    (list "M47_ftyp_compat_brand_allow" "mp4_checked.aln" "mp4_validate_ftyp_and_brands_universal"
+          "((not (valid-fourcc? buf p)) -4)"
+          "((not (valid-fourcc? buf p)) 0)")
+    (list "M48_mvhd_v0_plen99" "mp4_checked.aln" "mp4_validate_mvhd_and_tkhd_universal"
+          "(< plen 100)"
+          "(< plen 99)")
+    (list "M49_mvhd_v0_ts0_allow" "mp4_checked.aln" "mp4_validate_mvhd_and_tkhd_universal"
+          "((= ver 0) (if (or (< plen 100) (= (get-be32 buf (+ pay 12)) 0)) -6 0))"
+          "((= ver 0) (if (< plen 100) -6 0))")
+    (list "M50_mdhd_v0_plen23" "mp4_checked.aln" "mp4_validate_mvhd_and_tkhd_universal"
+          "((= ver 0) (if (or (< plen 24) (= (get-be32 buf (+ pay 12)) 0)) -6 0))"
+          "((= ver 0) (if (or (< plen 23) (= (get-be32 buf (+ pay 12)) 0)) -6 0))")))
+
+;; Catalog C: mdhd/hdlr/tkhd, stbl Tables (stsc/ctts/stz2), stco/co64, Caps & Scanners (25 mutants: M51..M75).
+(def- mp4-mutants-c () -> (list (list str))
+  (list
+    (list "M51_hdlr_bad_4cc_allow" "mp4_checked.aln" "mp4_validate_mvhd_and_tkhd_universal"
+          "((or (not (= (get-u8 buf pay) 0)) (not (valid-fourcc? buf (+ pay 8))))"
+          "((not (= (get-u8 buf pay) 0))")
+    (list "M52_tkhd_v0_plen83" "mp4_checked.aln" "mp4_validate_mvhd_and_tkhd_universal"
+          "((= ver 0) (if (< plen 84) -7 0))"
+          "((= ver 0) (if (< plen 83) -7 0))")
+    (list "M53_tkhd_v1_plen95" "mp4_checked.aln" "mp4_validate_mvhd_and_tkhd_universal"
+          "((= ver 1) (if (< plen 96) -7 0))"
+          "((= ver 1) (if (< plen 95) -7 0))")
+    (list "M54_tbl_v0_plen_err" "mp4_checked.aln" "mp4_check_table_v0_and_stbl_stsz_stsc_stts_universal"
+          "(def- check-table-v0 ((buf &u8-vec) (pay i64) (plen i64) (stride i64)) -> i64\n    (if (< plen 8) -7"
+          "(def- check-table-v0 ((buf &u8-vec) (pay i64) (plen i64) (stride i64)) -> i64\n    (if (< plen 8) -6")
+    (list "M55_stsc_entry_guard_drop" "mp4_checked.aln" "mp4_check_table_v0_and_stbl_stsz_stsc_stts_universal"
+          "(if (or (< fc 1) (<= fc prev) (< spc 1) (< sdi 1))\n          -7"
+          "(if nil\n          -7")
+    (list "M56_ctts_ver_len_drop" "mp4_checked.aln" "mp4_check_table_v0_and_stbl_stsz_stsc_stts_universal"
+          "(if (or (> ver 1) (not (= (+ 8 (* cnt 8)) plen))) -7 0)"
+          "0")
+    (list "M57_stz2_fsz4_len_drop" "mp4_checked.aln" "mp4_check_table_v0_and_stbl_stsz_stsc_stts_universal"
+          "((= rfs 4) (if (= (+ 12 (/ (+ cnt 1) 2)) plen) 0 -7))"
+          "((= rfs 4) 0)")
+    (list "M58_stsz_plen_err" "mp4_checked.aln" "mp4_check_table_v0_and_stbl_stsz_stsc_stts_universal"
+          "(def- validate-stsz ((buf &u8-vec) (pay i64) (plen i64)) -> i64\n    (if (< plen 12) -7"
+          "(def- validate-stsz ((buf &u8-vec) (pay i64) (plen i64)) -> i64\n    (if (< plen 12) -6")
+    (list "M59_stsz_ssz_nz_len_le" "mp4_checked.aln" "mp4_check_table_v0_and_stbl_stsz_stsc_stts_universal"
+          "(not (= (if (= ssz 0) (+ 12 (* cnt 4)) 12) plen))"
+          "(> (if (= ssz 0) (+ 12 (* cnt 4)) 12) plen)")
+    (list "M60_stsc_stride16" "mp4_checked.aln" "mp4_check_table_v0_and_stbl_stsz_stsc_stts_universal"
+          "(check-table-v0 buf pay plen 12)"
+          "(check-table-v0 buf pay plen 16)")
+    (list "M61_stts_stride4" "mp4_checked.aln" "mp4_check_table_v0_and_stbl_stsz_stsc_stts_universal"
+          "((= btype 1937011827)\n       (let ((cnt (check-table-v0 buf pay plen 8)))"
+          "((= btype 1937011827)\n       (let ((cnt (check-table-v0 buf pay plen 4)))")
+    (list "M62_stco_gt_avail" "mp4_checked.aln" "mp4_stco_co64_chunk_offset_bounds_universal"
+          "((>= (get-be32 buf p) avail) -10)"
+          "((> (get-be32 buf p) avail) -10)")
+    (list "M63_stco_skip_stride8" "mp4_checked.aln" "mp4_stco_co64_chunk_offset_bounds_universal"
+          "(check-stco-loop buf (+ p 4) avail (- rem 1))"
+          "(check-stco-loop buf (+ p 8) avail (- rem 1))")
+    (list "M64_co64_gt_avail" "mp4_checked.aln" "mp4_stco_co64_chunk_offset_bounds_universal"
+          "(>= (+ (* hi 4294967296) lo) avail)"
+          "(> (+ (* hi 4294967296) lo) avail)")
+    (list "M65_co64_skip_stride16" "mp4_checked.aln" "mp4_stco_co64_chunk_offset_bounds_universal"
+          "(check-co64-loop buf (+ p 8) avail (- rem 1))"
+          "(check-co64-loop buf (+ p 16) avail (- rem 1))")
+    (list "M66_bump_box_max_boxes" "mp4_checked.aln" "mp4_bump_meta_caps_and_slots_universal"
+          "(if (or (> nb max-boxes) (> depth max-depth))\n        (meta-fail meta -5)"
+          "(if (or (> nb (+ max-boxes 1)) (> depth max-depth))\n        (meta-fail meta -5)")
+    (list "M67_bump_box_max_depth" "mp4_checked.aln" "mp4_bump_meta_caps_and_slots_universal"
+          "(> depth max-depth)"
+          "(> depth (+ max-depth 1))")
+    (list "M68_bump_top_max_boxes" "mp4_checked.aln" "mp4_bump_meta_caps_and_slots_universal"
+          "(if (or (> nb max-boxes) (> 1 max-depth))\n        (meta-fail meta -5)"
+          "(if (or (> nb (+ max-boxes 1)) (> 1 max-depth))\n        (meta-fail meta -5)")
+    (list "M69_bump_top_err_neg6" "mp4_checked.aln" "mp4_bump_meta_caps_and_slots_universal"
+          "(> 1 max-depth))\n        (meta-fail meta -5)"
+          "(> 1 max-depth))\n        (meta-fail meta -6)")
+    (list "M70_bump_top_idx_no_inc" "mp4_checked.aln" "mp4_bump_meta_caps_and_slots_universal"
+          "(meta-write meta 0 nb (+ top-idx 1) m3 m4 m5 m6 m7 m8 m9)"
+          "(meta-write meta 0 nb top-idx m3 m4 m5 m6 m7 m8 m9)")
+    (list "M71_req_mvhd_eof_drop" "mp4_checked.aln" "mp4_container_step_and_scan_guards_universal"
+          "((>= p c-end) (if seen-mvhd meta (meta-fail meta -6)))"
+          "((>= p c-end) meta)")
+    (list "M72_req_tkhd_mdia_eof_drop" "mp4_checked.aln" "mp4_container_step_and_scan_guards_universal"
+          "((>= p c-end) (if (and seen-tkhd seen-mdia) meta (meta-fail meta -6)))"
+          "((>= p c-end) meta)")
+    (list "M73_dup_stbl_tbl_drop" "mp4_checked.aln" "mp4_container_step_and_scan_guards_universal"
+          "((and (> bit 0) (flag-set? seen-tbl bit)) (meta-fail m1 -9))"
+          "((and (> bit 0) (flag-set? seen-tbl bit)) m1)")
+    (list "M74_seen_mvhd_prop_X3" "mp4_checked.aln" "mp4_container_step_and_scan_guards_universal"
+          "(or seen-mvhd (= (get-be32 buf (+ p 4)) 1836476516))"
+          "seen-mvhd")
+    (list "M75_seen_tkhd_prop_X4" "mp4_checked.aln" "mp4_container_step_and_scan_guards_universal"
+          "(or seen-tkhd (= btype 1953196132))"
+          "seen-tkhd")))
+
+;; Catalog D: Top Loop, FASTSTART, Encoder, X1/X5 & 5 Witnesses (25 mutants: M76..M100).
+(def- mp4-mutants-d () -> (list (list str))
+  (list
+    (list "M76_faststart_mdat_drop" "mp4_checked.aln" "mp4_handle_top_box_and_scan_top_loop_universal"
+          "(if (and (flag-set? flags 16) (= (get-i64 meta 3) 0))\n               (meta-fail meta -6)"
+          "(if nil\n               (meta-fail meta -6)")
+    (list "M77_eof_req_ftyp_isom_err" "mp4_checked.aln" "mp4_handle_top_box_and_scan_top_loop_universal"
+          "((and (or (flag-set? flags 1) (flag-set? flags 32))\n               (= (mod (get-i64 meta 9) 2) 0))\n          (meta-fail meta -4))"
+          "((and (or (flag-set? flags 1) (flag-set? flags 32))\n               (= (mod (get-i64 meta 9) 2) 0))\n          (meta-fail meta -6))")
+    (list "M78_eof_req_moov_err" "mp4_checked.aln" "mp4_handle_top_box_and_scan_top_loop_universal"
+          "((and (flag-set? flags 2) (not (= (get-i64 meta 3) 1)))\n          (meta-fail meta -6))"
+          "((and (flag-set? flags 2) (not (= (get-i64 meta 3) 1)))\n          (meta-fail meta -4))")
+    (list "M79_eof_end_off_sub1" "mp4_checked.aln" "mp4_handle_top_box_and_scan_top_loop_universal"
+          "(t (put-i64 meta 0 end))"
+          "(t (put-i64 meta 0 (- end 1)))")
+    (list "M80_enc_size_max_plus1" "mp4_checked.aln" "mp4_encode_min_size_check_and_guards_universal"
+          "(<= mdat-len 4294967287)) (+ 152 mdat-len) -12"
+          "(<= mdat-len 4294967288)) (+ 152 mdat-len) -12")
+    (list "M81_enc_size_err_neg1" "mp4_checked.aln" "mp4_encode_min_size_check_and_guards_universal"
+          "(if (and (>= mdat-len 0) (<= mdat-len 4294967287)) (+ 152 mdat-len) -12)"
+          "(if (and (>= mdat-len 0) (<= mdat-len 4294967287)) (+ 152 mdat-len) -1)")
+    (list "M82_enc_check_cap_151" "mp4_checked.aln" "mp4_encode_min_size_check_and_guards_universal"
+          "((< (- dst-len wp) (+ 152 mdat-len)) -12)"
+          "((< (- dst-len wp) (+ 151 mdat-len)) -12)")
+    (list "M83_enc_check_wp_neg1" "mp4_checked.aln" "mp4_encode_min_size_check_and_guards_universal"
+          "(< wp 0)"
+          "(< wp -1)")
+    (list "M84_enc_into_bad_touch" "mp4_checked.aln" "mp4_encode_min_size_check_and_guards_universal"
+          "(if (or (not (check-span (u8-vec-len src) sp mdat-len))\n            (< (mp4-encode-min-check mdat-len (u8-vec-len dst) wp) 0))\n      dst"
+          "(if (or (not (check-span (u8-vec-len src) sp mdat-len))\n            (< (mp4-encode-min-check mdat-len (u8-vec-len dst) wp) 0))\n      (put-u8 dst 0 0)")
+    (list "M85_zero_range_shift2" "mp4_checked.aln" "mp4_zero_range_and_copy_u8_preservation_universal"
+          "(put-u8 dst (+ wp i) 0)"
+          "(put-u8 dst (+ wp (+ i 2)) 0)")
+    (list "M86_copy_u8_payload_shift" "mp4_checked.aln" "mp4_zero_range_and_copy_u8_preservation_universal"
+          "(put-u8 dst (+ dp i) (get-u8 src (+ sp i)))"
+          "(put-u8 dst (+ dp (+ i 1)) (get-u8 src (+ sp i)))")
+    (list "M87_enc_payload_skip_X1" "mp4_checked.aln" "mp4_encode_min_into_canary_preservation_universal"
+          "(copy-u8-loop d3 (+ wp 152) src sp 0 mdat-len mdat-len)"
+          "(copy-u8-loop d3 (+ wp 152) src sp 0 0 0)")
+    (list "M88_enc_next_track_id_0_X5" "mp4_checked.aln" "mp4_encode_min_into_canary_preservation_universal"
+          "(put-be32 d5 (+ wp 140) 1)"
+          "(put-be32 d5 (+ wp 140) 0)")
+    (list "M89_enc_mdat_hdr_152" "mp4_checked.aln" "mp4_encode_min_into_canary_preservation_universal"
+          "(put-be32 (put-be32 d2 (+ wp 144) (+ 8 mdat-len))"
+          "(put-be32 (put-be32 d2 (+ wp 152) (+ 8 mdat-len))")
+    (list "M90_enc_ftyp_brand_ison" "mp4_checked.aln" "witness_mp4_encode_min_roundtrip_and_canary"
+          "((d1 !u8-vec) (put-be32 (put-be32 d0 (+ wp 8) 1769172845) (+ wp 12) 512))"
+          "((d1 !u8-vec) (put-be32 (put-be32 d0 (+ wp 8) 1769172846) (+ wp 12) 512))")
+    (list "M91_enc_moov_ts_0" "mp4_checked.aln" "witness_mp4_encode_min_roundtrip_and_canary"
+          "((d2 !u8-vec) (put-be32 (put-be32 d1 (+ wp 56) 1000) (+ wp 64) 65536))"
+          "((d2 !u8-vec) (put-be32 (put-be32 d1 (+ wp 56) 0) (+ wp 64) 65536))")
+    (list "M92_enc_mdat_type_free" "mp4_checked.aln" "witness_mp4_encode_min_roundtrip_and_canary"
+          "(+ wp 148) 1835295092)"
+          "(+ wp 148) 1718773093)")
+    (list "M93_minf_stbl_flag_0" "mp4_checked.aln" "witness_mp4_deep_stbl_tree_and_chunk_oob"
+          "(ef (if (= btype 1937007212) 512 0))"
+          "(ef (if (= btype 1937007212) 0 0))")
+    (list "M94_trak_count_0" "mp4_checked.aln" "witness_mp4_deep_stbl_tree_and_chunk_oob"
+          "(bump-box-meta meta depth max-boxes max-depth\n                                             ef (if trak? 1 0))"
+          "(bump-box-meta meta depth max-boxes max-depth\n                                             ef 0)")
+    (list "M95_moof_flag_0" "mp4_checked.aln" "witness_mp4_v1_moof_largesize_size_zero_uuid"
+          "(bump-top-meta meta top-idx max-boxes max-depth\n                                   (fxor hf 256) 0 0 0 0)"
+          "(bump-top-meta meta top-idx max-boxes max-depth\n                                   hf 0 0 0 0)")
+    (list "M96_hdr_flags_uuid_0" "mp4_checked.aln" "witness_mp4_v1_moof_largesize_size_zero_uuid"
+          "(if (= btype 1970628964) 128 0)"
+          "(if (= btype 1970628964) 0 0)")
+    (list "M97_flag_bit1_inv" "mp4_checked.aln" "witness_mp4_all_error_codes_1_to_6"
+          "(1 (= (mod flags 2) 1))"
+          "(1 (= (mod flags 2) 0))")
+    (list "M98_flag_bit2_inv" "mp4_checked.aln" "witness_mp4_all_error_codes_1_to_6"
+          "(2 (= (mod (/ flags 2) 2) 1))"
+          "(2 (= (mod (/ flags 2) 2) 0))")
+    (list "M99_flag_bit4_inv" "mp4_checked.aln" "witness_mp4_all_error_codes_7_to_12"
+          "(4 (= (mod (/ flags 4) 2) 1))"
+          "(4 (= (mod (/ flags 4) 2) 0))")
+    (list "M100_tkhd_plen4_err" "mp4_checked.aln" "witness_mp4_all_error_codes_7_to_12"
+          "(def- validate-tkhd ((buf &u8-vec) (pay i64) (plen i64)) -> i64\n    (if (< plen 4) -7"
+          "(def- validate-tkhd ((buf &u8-vec) (pay i64) (plen i64)) -> i64\n    (if (< plen 4) -6")))
+
+;; Full mutant catalog: 100 targeted production faults across lib/mp4_checked.aln.
+(def- mp4-mutants () -> (list (list str))
+  (append (mp4-mutants-a)
+          (append (mp4-mutants-b)
+                  (append (mp4-mutants-c) (mp4-mutants-d)))))
+
+(def- expected-mutant-count () -> i64 100)
+(def- expected-theorem-count () -> i64 24)
+
+(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
+
+(def- find-dup-needle ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((ndl (nth 3 (car ms))))
+      (if (not (null (get seen ndl))) (car (car ms)) (find-dup-needle (cdr ms) (put seen ndl t))))))
+
+(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
+  (if (null ms)
+    n
+    (let ((thm (nth 2 (car ms))))
+      (if (not (null (get seen thm)))
+        (count-unique-targets (cdr ms) seen n)
+        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
+
+(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
+  (if (null ms)
+    ""
+    (let ((thm (nth 2 (car ms))))
+      (if (fx< (car (find-thm-span thm-idx thm)) 0)
+        thm
+        (find-missing-target (cdr ms) thm-idx)))))
+
+(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
+  (let ((cnt (length ms))
+        (exp (expected-mutant-count))
+        (uniq (count-unique-targets ms (make-map) 0))
+        (exp-thms (expected-theorem-count))
+        (dup-id (find-dup-id ms (make-map)))
+        (dup-ndl (find-dup-needle ms (make-map)))
+        (miss (find-missing-target ms thm-idx)))
+    (cond
+      ((not (fx= cnt exp))
+       (progn (print-err (cat "[FAIL] mp4 mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
+      ((fx> (len dup-id) 0)
+       (progn (print-err (cat "[FAIL] mp4 mutants: duplicate mutant id " dup-id)) nil))
+      ((fx> (len dup-ndl) 0)
+       (progn (print-err (cat "[FAIL] mp4 mutants: duplicate needle in mutant " dup-ndl)) nil))
+      ((fx> (len miss) 0)
+       (progn (print-err (cat "[FAIL] mp4 mutants: target theorem not public in proof file: " miss)) nil))
+      ((not (fx= uniq exp-thms))
+       (progn (print-err (cat "[FAIL] mp4 mutants: expected " (str exp-thms) " unique theorems, found " (str uniq))) nil))
+      (t t))))
+
+;; ============================================================================
+;; 4. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; ============================================================================
+
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
+
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "MP4_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 8)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+(def- parse-fuzz-iters-arg ((args (list str))) -> i64
+  (cond
+    ((null args) 500000)
+    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
+     (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
+    (else (parse-fuzz-iters-arg (cdr args)))))
+
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag? (cdr args) flag))))
+
+;; Build AlienPrelude.olean, AlienTypedPrelude.olean, Mp4CheckedExtracted.olean and verify Mp4CheckedProof.lean.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((lp (cat "LEAN_PATH=" base-dir))
+         (r0 (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean")
+                                "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
+                                  "bench/verify/AlienTypedPrelude.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "Mp4CheckedExtracted.olean")
+                                  "bench/verify/mp4_checked/Mp4CheckedExtracted.lean") "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true" proof-file) "")
+               r2)))
+    (if (fx= (at r3 0) 0)
+      (progn (print "[PASS] positive control: unmutated Mp4CheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
+
+;; Prepare one mutant scratch workspace (copy lib/mp4_checked.aln, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "mp4_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean --typed extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "mp4_checked.aln"))
+           (expanded (sh/path-join mdir "Mp4CheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "Mp4CheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "Mp4CheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "Mp4CheckedExtracted"
+                                     "--typed" "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
+(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0-loop phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+
+(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) expected-n))
+    (progn
+      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
+      1)
+    (check-all-rc0-loop phase-name rs)))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
+(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span thm-idx target-thm))
+           (diag (cat (at r 2) (at r 3)))
+           (dlines (s/split-lines diag))
+           (pfx (cat proof-file ":"))
+           (hit (or (diag-hits-target-error? dlines pfx (car span) (cdr span))
+                    (diag-taints-target-sorry? diag dlines pfx target-thm))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
+          ((fx= (at r 1) 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
+
+(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) (length ms)))
+    (progn
+      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
+      1)
+    (check-proof-kills-loop proof-file thm-idx ms rs)))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (mp4-mutants))
+         (n-ms (length ms))
+         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
+    (if (not (validate-mutant-catalog ms thm-idx))
+      1
+      (sh/with-temp-dir "mp4-mutants"
+        (lambda ((dir str))
+          (let ((base-dir (sh/path-join dir "base")))
+            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+              1
+              (let ((f-prep (prep-all-mutants dir ms)))
+                (if (fx> f-prep 0)
+                  f-prep
+                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
+                    (if (fx> f-exp 0)
+                      f-exp
+                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
+                        (if (fx> f-ext 0)
+                          f-ext
+                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                                 (f-oln (check-all-rc0 "compile mutated Mp4CheckedExtracted" n-ms r-oln)))
+                            (if (fx> f-oln 0)
+                              f-oln
+                              (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
+                                (check-proof-kills proof-file thm-idx ms r-prf)))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (fuzz-only (has-flag? args "--fuzz-only"))
+         (mutants-only (has-flag? args "--mutants-only"))
+         (fuzz-iters (parse-fuzz-iters-arg args))
+         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
+    (cond
+      ((not (fx= fuzz-rc 0)) fuzz-rc)
+      (fuzz-only 0)
+      (else
+       (let* ((alien (sh/abs-path "build/alien"))
+              (alien-lean (sh/abs-path "build/alien-lean"))
+              (lean-bin (parse-lean-arg args))
+              (jobs (parse-jobs-arg args))
+              (r-ver (if (fx> (len lean-bin) 0)
+                       (sh/exec-cmd (list lean-bin "--version") "")
+                       (vec 1 "" "lean not found")))
+              (mraw (sh/read-file-or "bench/verify/mp4_checked/mp4_roots.txt" ""))
+              (roots (if (fx> (len mraw) 0)
+                       (find-manifest-roots (s/split-lines mraw) "Mp4CheckedExtracted")
+                       ""))
+              (proof-file "bench/verify/mp4_checked/Mp4CheckedProof.lean")
+              (ms (mp4-mutants)))
+         (cond
+           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] mp4 mutants: build/alien not found") 1))
+           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] mp4 mutants: build/alien-lean not found") 1))
+           ((fx= (len roots) 0)
+            (progn (print-err "[FAIL] mp4 mutants: missing Mp4CheckedExtracted in mp4_roots.txt") 1))
+           ((not (fx= (at r-ver 0) 0))
+            (progn (print-err (cat "[FAIL] mp4 mutants: lean not usable: " (at r-ver 2))) 1))
+           (else
+            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+              (if (fx= fails 0)
+                (progn
+                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
+                              " target-pinned real-production mp4 mutants KILLED across "
+                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
+                              (s/trim (at r-ver 1))))
+                  0)
+                1)))))))))

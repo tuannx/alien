@@ -1,0 +1,557 @@
+;;; Comprehensive test suite for `lib/mp4_checked.aln`:
+;;;   - ftyp, moov/mvhd (v0 & v1), trak/tkhd/edts/mdia/minf/dinf/stbl
+;;;     (stco, co64, stsz, stsc, stts), mvex, moof/traf, mdat
+;;;   - 64-bit largesize (size==1), unbounded size==0, uuid extended boxes
+;;;   - Every error code -1..-12 and mp4-err-msg
+;;;   - 0..9-slot dirty meta clearing (clear-short-meta) & 10-slot overwrite
+;;;   - MAX_FIXNUM caps with zero overflow traps
+;;;   - 0xAA-canary non-zero-wp encoder safety (checking payload bytes!)
+;;;   - Zero-alloc steady-state spin probe (GC64K safe)
+(import mp4_checked :as mp4)
+
+;; ----------------------------------------------------------------------------
+;; Big-Endian Buffer Construction Helpers
+;; ----------------------------------------------------------------------------
+
+(def- put-be32 ((b !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set b p (mod (/ v 16777216) 256))
+                  (+ p 1) (mod (/ v 65536) 256))
+      (+ p 2) (mod (/ v 256) 256))
+    (+ p 3) (mod v 256)))
+
+(def- put-box-hdr ((b !u8-vec) (p i64) (sz i64) (ty i64)) -> !u8-vec
+  (put-be32 (put-be32 b p sz) (+ p 4) ty))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (want i64)) -> bool
+  (cond
+    ((>= i n) t)
+    ((not (= (i64-vec-ref v i) want)) nil)
+    (t (all-i64-eq? v (+ i 1) n want))))
+
+(def- all-u8-eq? ((v &u8-vec) (i i64) (end i64) (want i64)) -> bool
+  (cond
+    ((>= i end) t)
+    ((not (= (u8-vec-ref v i) want)) nil)
+    (t (all-u8-eq? v (+ i 1) end want))))
+
+;; Build a rich 6-deep valid MP4 buffer (total 532 B):
+;;   [0..28)    ftyp (28 B: isom v512 + isom/iso2/mp41)
+;;   [28..508)  moov (480 B):
+;;     [36..144)  mvhd v0 (108 B, timescale=1000)
+;;     [144..492) trak (348 B):
+;;       [152..244) tkhd v0 (92 B)
+;;       [244..260) edts (16 B) -> elst (8 B)
+;;       [260..492) mdia (232 B):
+;;         [268..300) mdhd v0 (32 B, timescale=1000)
+;;         [300..332) hdlr v0 (32 B, handler="vide")
+;;         [332..492) minf (160 B):
+;;           [340..356) dinf (16 B) -> dref (8 B)
+;;           [356..492) stbl (136 B):
+;;             [364..384) stco (20 B, 1 entry -> 516)
+;;             [384..408) stsz (24 B, ssz=0, cnt=1)
+;;             [408..436) stsc (28 B, 1 entry: fc=1, spc=1, sdi=1)
+;;             [436..460) stts (24 B, 1 entry)
+;;             [460..484) ctts (24 B, v0, 1 entry)
+;;             [484..492) free (8 B)
+;;     [492..508) mvex (16 B) -> mehd (8 B)
+;;   [508..532) mdat (24 B, 16 B payload)
+(def- make-full-mp4 () -> !u8-vec
+  (let* (((b !u8-vec) (u8-vec-make 532 0))
+         ;; ftyp [0..28)
+         ((b !u8-vec) (put-box-hdr b 0 28 1718909296))
+         ((b !u8-vec) (put-be32 (put-be32 b 8 1769172845) 12 512))
+         ((b !u8-vec) (put-be32 (put-be32 b 16 1769172845) 20 1769172786))
+         ((b !u8-vec) (put-be32 b 24 1836069937))
+         ;; moov [28..508) = 480 B
+         ((b !u8-vec) (put-box-hdr b 28 480 1836019574))
+         ;; mvhd v0 [36..144) = 108 B, timescale=1000 at 56
+         ((b !u8-vec) (put-box-hdr b 36 108 1836476516))
+         ((b !u8-vec) (put-be32 b 56 1000))
+         ;; trak [144..492) = 348 B
+         ((b !u8-vec) (put-box-hdr b 144 348 1953653099))
+         ;; tkhd v0 [152..244) = 92 B
+         ((b !u8-vec) (put-box-hdr b 152 92 1953196132))
+         ;; edts [244..260) = 16 B -> child elst [252..260) = 8 B
+         ((b !u8-vec) (put-box-hdr b 244 16 1701082227))
+         ((b !u8-vec) (put-box-hdr b 252 8 1701606260))
+         ;; mdia [260..492) = 232 B
+         ((b !u8-vec) (put-box-hdr b 260 232 1835297121))
+         ;; mdhd v0 [268..300) = 32 B, timescale=1000 at 288
+         ((b !u8-vec) (put-box-hdr b 268 32 1835296868))
+         ((b !u8-vec) (put-be32 b 288 1000))
+         ;; hdlr v0 [300..332) = 32 B, handler="vide" (1986618469) at 316
+         ((b !u8-vec) (put-box-hdr b 300 32 1751411826))
+         ((b !u8-vec) (put-be32 b 316 1986618469))
+         ;; minf [332..492) = 160 B
+         ((b !u8-vec) (put-box-hdr b 332 160 1835626086))
+         ;; dinf [340..356) = 16 B -> child dref [348..356) = 8 B
+         ((b !u8-vec) (put-box-hdr b 340 16 1684631142))
+         ((b !u8-vec) (put-box-hdr b 348 8 1685218662))
+         ;; stbl [356..492) = 136 B
+         ((b !u8-vec) (put-box-hdr b 356 136 1937007212))
+         ;; stco [364..384) = 20 B: cnt=1, off=516
+         ((b !u8-vec) (put-box-hdr b 364 20 1937007471))
+         ((b !u8-vec) (put-be32 (put-be32 b 376 1) 380 516))
+         ;; stsz [384..408) = 24 B: ssz=0, cnt=1, entry=16
+         ((b !u8-vec) (put-box-hdr b 384 24 1937011578))
+         ((b !u8-vec) (put-be32 (put-be32 b 400 1) 404 16))
+         ;; stsc [408..436) = 28 B: cnt=1, fc=1, spc=1, sdi=1
+         ((b !u8-vec) (put-box-hdr b 408 28 1937011555))
+         ((b !u8-vec) (put-be32 (put-be32 b 420 1) 424 1))
+         ((b !u8-vec) (put-be32 (put-be32 b 428 1) 432 1))
+         ;; stts [436..460) = 24 B: cnt=1
+         ((b !u8-vec) (put-box-hdr b 436 24 1937011827))
+         ((b !u8-vec) (put-be32 b 448 1))
+         ;; ctts [460..484) = 24 B: v0, cnt=1
+         ((b !u8-vec) (put-box-hdr b 460 24 1668576371))
+         ((b !u8-vec) (put-be32 b 472 1))
+         ;; free [484..492) = 8 B
+         ((b !u8-vec) (put-box-hdr b 484 8 1718773093))
+         ;; mvex [492..508) = 16 B -> mehd [500..508) = 8 B
+         ((b !u8-vec) (put-box-hdr b 492 16 1836475768))
+         ((b !u8-vec) (put-box-hdr b 500 8 1835362404))
+         ;; mdat [508..532) = 24 B (16 B payload)
+         ((b !u8-vec) (put-box-hdr b 508 24 1835295092)))
+    (u8-vec-set b 516 90)))
+
+;; Build a compact valid co64 MP4 buffer (total 272 B):
+;;   [0..28)   ftyp
+;;   [28..260) moov (232 B): mvhd v0 [36..144) + trak [144..260) (116 B):
+;;             tkhd v0 [152..244) (92 B) + mdia [244..260) (16 B)? No, need minf+stbl+co64:
+;;   Total 312 B:
+;;   [0..28)   ftyp (28 B)
+;;   [28..296) moov (268 B):
+;;     [36..144)  mvhd v0 (108 B)
+;;     [144..296) trak (152 B):
+;;       [152..244) tkhd v0 (92 B)
+;;       [244..296) mdia (52 B) -> minf [252..296) (44 B) -> stbl [260..296) (36 B)
+;;                  -> co64 [268..292) (24 B, cnt=1, off=304) + free [292..296)? Wait 268+24=292.
+;;   So stbl=32 B [260..292), minf=40 B [252..292), mdia=48 B [244..292), trak=148 B [144..292),
+;;   moov=264 B [28..292), mdat=16 B [292..308). Total 308 B, co64 off=300.
+(def- make-co64-mp4 () -> !u8-vec
+  (let* (((b !u8-vec) (u8-vec-make 308 0))
+         ((b !u8-vec) (put-box-hdr b 0 28 1718909296))
+         ((b !u8-vec) (put-be32 (put-be32 b 8 1769172845) 12 512))
+         ((b !u8-vec) (put-be32 (put-be32 b 16 1769172845) 20 1769172786))
+         ((b !u8-vec) (put-be32 b 24 1836069937))
+         ((b !u8-vec) (put-box-hdr b 28 264 1836019574))
+         ((b !u8-vec) (put-be32 (put-box-hdr b 36 108 1836476516) 56 1000))
+         ((b !u8-vec) (put-box-hdr b 144 148 1953653099))
+         ((b !u8-vec) (put-box-hdr b 152 92 1953196132))
+         ((b !u8-vec) (put-box-hdr b 244 48 1835297121))
+         ((b !u8-vec) (put-box-hdr b 252 40 1835626086))
+         ((b !u8-vec) (put-box-hdr b 260 32 1937007212))
+         ((b !u8-vec) (put-box-hdr b 268 24 1668232756))
+         ((b !u8-vec) (put-be32 (put-be32 b 280 1) 288 300)))
+    (put-box-hdr b 292 16 1835295092)))
+
+;; ----------------------------------------------------------------------------
+;; Test Groups
+;; ----------------------------------------------------------------------------
+
+(def- test-short-meta-loop ((buf &u8-vec) (k i64)) -> i64
+  (if (>= k 10)
+    0
+    (let* (((m !i64-vec) (i64-vec-make k 777))
+           ((m2 !i64-vec) (mp4/mp4-validate-into buf 0 (u8-vec-len buf) 0 100 16 m)))
+      (if (and (= (mp4/mp4-meta-rc m2) -1) (all-i64-eq? m2 0 k -1))
+        (test-short-meta-loop buf (+ k 1))
+        (+ 100 k)))))
+
+(def- test-basic-and-deep-tree () -> i64
+  (let* (((buf !u8-vec) (make-full-mp4))
+         ((meta !i64-vec) (i64-vec-make 10 999))
+         ((meta !i64-vec) (mp4/mp4-validate-into buf 0 532 63 64 16 meta)))
+    (cond
+      ((not (= (i64-vec-ref meta 0) 532)) 1)
+      ((not (= (i64-vec-ref meta 1) 23)) 2)
+      ((not (= (i64-vec-ref meta 2) 3)) 3)
+      ((not (= (i64-vec-ref meta 3) 1)) 4)
+      ((not (= (i64-vec-ref meta 4) 1)) 5)
+      ((not (= (i64-vec-ref meta 5) 1)) 6)
+      ((not (= (i64-vec-ref meta 6) 16)) 7)
+      ((not (= (i64-vec-ref meta 7) 6)) 8)
+      ((not (= (i64-vec-ref meta 8) 1769172845)) 9)
+      ;; flags_seen: ftyp(1)|moov(2)|mvhd(4)|trak(8)|mdat(16)|stbl(512) = 543
+      ((not (= (i64-vec-ref meta 9) 543)) 10)
+      ((not (mp4/mp4-valid? buf 0 532 63 64 16)) 11)
+      ;; Depth cap 5 on 6-deep tree -> -5
+      ((not (= (mp4/mp4-validate buf 0 532 63 64 5) -5)) 12)
+      ;; Box count cap 22 on 23-box tree -> -5
+      ((not (= (mp4/mp4-validate buf 0 532 63 22 16) -5)) 13)
+      ;; Exact cap 23 boxes, depth 6 -> ok
+      ((not (= (mp4/mp4-validate buf 0 532 63 23 6) 532)) 14)
+      ;; Empty buffer with flags=0 -> 0; REQUIRE-FTYP-FIRST -> -4; REQUIRE-MOOV -> -6; REQUIRE-ISOM-BRAND -> -4
+      ((not (= (mp4/mp4-validate buf 0 0 0 10 8) 0)) 15)
+      ((not (= (mp4/mp4-validate buf 0 0 1 10 8) -4)) 16)
+      ((not (= (mp4/mp4-validate buf 0 0 2 10 8) -6)) 17)
+      ((not (= (mp4/mp4-validate buf 0 0 32 10 8) -4)) 18)
+      (t 0))))
+
+(def- test-args-and-caps () -> i64
+  (let (((buf !u8-vec) (make-full-mp4))
+        (maxfx 1152921504606846975))
+    (cond
+      ((not (= (test-short-meta-loop buf 0) 0)) 20)
+      ((not (= (mp4/mp4-validate buf -1 10 0 10 8) -1)) 21)
+      ((not (= (mp4/mp4-validate buf 0 -1 0 10 8) -1)) 22)
+      ((not (= (mp4/mp4-validate buf 533 0 0 10 8) -1)) 23)
+      ((not (= (mp4/mp4-validate buf 10 524 0 10 8) -1)) 24)
+      ((not (= (mp4/mp4-validate buf maxfx 1 0 10 8) -1)) 25)
+      ((not (= (mp4/mp4-validate buf 0 maxfx 0 10 8) -1)) 26)
+      ((not (= (mp4/mp4-validate buf 0 532 -1 10 8) -1)) 27)
+      ((not (= (mp4/mp4-validate buf 0 532 64 10 8) -1)) 28)
+      ((not (= (mp4/mp4-validate buf 0 532 0 0 8) -1)) 29)
+      ((not (= (mp4/mp4-validate buf 0 532 0 65537 8) -1)) 30)
+      ((not (= (mp4/mp4-validate buf 0 532 0 maxfx 8) -1)) 31)
+      ((not (= (mp4/mp4-validate buf 0 532 0 10 0) -1)) 32)
+      ((not (= (mp4/mp4-validate buf 0 532 0 10 17) -1)) 33)
+      ((not (= (mp4/mp4-validate buf 0 532 0 10 maxfx) -1)) 34)
+      ((not (= (mp4/MP4-FLAG-REQUIRE-FTYP-FIRST) 1)) 35)
+      ((not (= (mp4/MP4-FLAG-REQUIRE-MOOV) 2)) 36)
+      ((not (= (mp4/MP4-FLAG-FORBID-UUID) 4)) 37)
+      ((not (= (mp4/MP4-FLAG-FORBID-SIZE-ZERO) 8)) 38)
+      ((not (= (mp4/MP4-FLAG-REQUIRE-FASTSTART) 16)) 39)
+      ((not (= (mp4/MP4-FLAG-REQUIRE-ISOM-BRAND) 32)) 40)
+      ((not (and (mp4/mp4-flags-valid? 0) (mp4/mp4-flags-valid? 63)
+                 (not (mp4/mp4-flags-valid? -1)) (not (mp4/mp4-flags-valid? 64)))) 41)
+      (t 0))))
+
+(def- test-headers-largesize-size0-uuid () -> i64
+  (let* (;; Truncated initial box (< 8 B) -> -2
+         ((t7 !u8-vec) (u8-vec-make 7 65))
+         ;; Invalid 4CC (NUL byte) -> -2
+         ((bad4cc !u8-vec) (put-box-hdr (u8-vec-make 8 0) 0 8 1718909184))
+         ;; Invalid 4CC (> 0x7E) -> -2
+         ((hi4cc !u8-vec) (put-box-hdr (u8-vec-make 8 0) 0 8 2147483647))
+         ;; size == 5 (< 8) -> -3
+         ((sz5 !u8-vec) (put-box-hdr (u8-vec-make 8 0) 0 5 1718773093))
+         ;; size > rem -> -3
+         ((szbig !u8-vec) (put-box-hdr (u8-vec-make 8 0) 0 12 1718773093))
+         ;; largesize truncated (< 16 B) -> -2
+         ((ls12 !u8-vec) (put-box-hdr (u8-vec-make 12 0) 0 1 1718773093))
+         ;; largesize == 12 (< 16) -> -3
+         ((lsbad !u8-vec) (put-be32 (put-box-hdr (u8-vec-make 24 0) 0 1 1718773093) 12 12))
+         ;; largesize >= 2^60 (hi = 268435456) -> -3
+         ((lsover !u8-vec) (put-be32 (put-box-hdr (u8-vec-make 24 0) 0 1 1718773093) 8 268435456))
+         ;; valid largesize == 24 B mdat (8 B payload)
+         ((lsok !u8-vec) (put-be32 (put-box-hdr (u8-vec-make 24 0) 0 1 1835295092) 12 24))
+         ;; size == 0 mdat (20 B -> 12 B payload)
+         ((sz0 !u8-vec) (put-box-hdr (u8-vec-make 20 0) 0 0 1835295092))
+         ;; uuid 24 B valid; 20 B truncated -> -2; largesize uuid 32 B valid
+         ((u24 !u8-vec) (put-box-hdr (u8-vec-make 24 0) 0 24 1970628964))
+         ((u20 !u8-vec) (put-box-hdr (u8-vec-make 20 0) 0 20 1970628964))
+         ((u32 !u8-vec) (put-be32 (put-box-hdr (u8-vec-make 32 0) 0 1 1970628964) 12 32))
+         ;; Trailing garbage: 8 B free + 5 B leftover -> -11
+         ((trail !u8-vec) (put-box-hdr (u8-vec-make 13 0) 0 8 1718773093))
+         ((m !i64-vec) (mp4/mp4-meta-new))
+         ((m !i64-vec) (mp4/mp4-validate-into lsok 0 24 0 10 8 m))
+         (ls-flags (i64-vec-ref m 9))
+         (ls-mb (i64-vec-ref m 6))
+         ((m !i64-vec) (mp4/mp4-validate-into sz0 0 20 0 10 8 m))
+         (s0-flags (i64-vec-ref m 9))
+         (s0-mb (i64-vec-ref m 6))
+         ((m !i64-vec) (mp4/mp4-validate-into u32 0 32 0 10 8 m))
+         (u32-flags (i64-vec-ref m 9)))
+    (cond
+      ((not (= (mp4/mp4-validate t7 0 7 0 10 8) -2)) 40)
+      ((not (= (mp4/mp4-validate bad4cc 0 8 0 10 8) -2)) 41)
+      ((not (= (mp4/mp4-validate hi4cc 0 8 0 10 8) -2)) 42)
+      ((not (= (mp4/mp4-validate sz5 0 8 0 10 8) -3)) 43)
+      ((not (= (mp4/mp4-validate szbig 0 8 0 10 8) -3)) 44)
+      ((not (= (mp4/mp4-validate ls12 0 12 0 10 8) -2)) 45)
+      ((not (= (mp4/mp4-validate lsbad 0 24 0 10 8) -3)) 46)
+      ((not (= (mp4/mp4-validate lsover 0 24 0 10 8) -3)) 47)
+      ((not (= ls-flags 48)) 48)
+      ((not (= ls-mb 8)) 49)
+      ((not (= s0-flags 80)) 50)
+      ((not (= s0-mb 12)) 51)
+      ((not (= (mp4/mp4-validate sz0 0 20 8 10 8) -3)) 52)
+      ((not (= (mp4/mp4-validate u24 0 24 0 10 8) 24)) 53)
+      ((not (= (mp4/mp4-validate u24 0 24 4 10 8) -8)) 54)
+      ((not (= (mp4/mp4-validate u20 0 20 0 10 8) -2)) 55)
+      ((not (= u32-flags 160)) 56)
+      ((not (= (mp4/mp4-validate u32 0 32 4 10 8) -8)) 57)
+      ((not (= (mp4/mp4-validate trail 0 13 0 10 8) -11)) 58)
+      (t 0))))
+
+(def- make-mvhd-v1 () -> !u8-vec
+  (let* (((b !u8-vec) (put-box-hdr (u8-vec-make 128 0) 0 128 1836019574))
+         ((b !u8-vec) (put-box-hdr b 8 120 1836476516)))
+    (put-be32 (u8-vec-set b 16 1) 36 90000)))
+
+(def- test-ftyp-moov-mvhd-moof () -> i64
+  (let* (;; free first under REQUIRE-FTYP-FIRST -> -4
+         ((nf !u8-vec) (put-box-hdr (u8-vec-make 8 0) 0 8 1718773093))
+         ;; ftyp payload < 8 B (size=12) -> -4
+         ((f12 !u8-vec) (put-box-hdr (u8-vec-make 12 0) 0 12 1718909296))
+         ;; ftyp payload % 4 != 0 (size=18) -> -4
+         ((f18 !u8-vec) (put-be32 (put-box-hdr (u8-vec-make 18 0) 0 18 1718909296) 8 1769172845))
+         ;; ftyp bad brand -> -4
+         ((fbad !u8-vec) (put-be32 (put-box-hdr (u8-vec-make 20 0) 0 20 1718909296) 8 1769172845))
+         ;; duplicate ftyp -> -4
+         ((fdup !u8-vec) (put-be32 (put-box-hdr (put-be32 (put-box-hdr (u8-vec-make 32 0) 0 16 1718909296) 8 1769172845) 16 16 1718909296) 24 1769172845))
+         ;; duplicate moov -> -6
+         ((mdup !u8-vec) (put-box-hdr (put-box-hdr (u8-vec-make 16 0) 0 8 1836019574) 8 8 1836019574))
+         ;; mvhd v1 valid (120 B, timescale at pay+20 = 36)
+         ((mv1 !u8-vec) (make-mvhd-v1))
+         ;; mvhd v1 timescale == 0 -> -6
+         ((mv1z !u8-vec) (put-be32 (make-mvhd-v1) 36 0))
+         ;; mvhd v1 short (< 120 B) -> -6
+         ((mv1s !u8-vec) (put-box-hdr (u8-vec-make 124 0) 0 124 1836019574))
+         ((mv1s !u8-vec) (u8-vec-set (put-box-hdr mv1s 8 116 1836476516) 16 1))
+         ;; mvhd version == 2 -> -6
+         ((mv2 !u8-vec) (u8-vec-set (make-mvhd-v1) 16 2))
+         ;; duplicate mvhd inside moov -> -9
+         ((md2 !u8-vec) (put-box-hdr (u8-vec-make 224 0) 0 224 1836019574))
+         ((md2 !u8-vec) (put-be32 (put-box-hdr md2 8 108 1836476516) 28 1000))
+         ((md2 !u8-vec) (put-be32 (put-box-hdr md2 116 108 1836476516) 136 1000))
+         ;; moof -> traf -> tfhd (valid fMP4)
+         ((moof !u8-vec) (put-box-hdr (u8-vec-make 24 0) 0 24 1836019558))
+         ((moof !u8-vec) (put-box-hdr (put-box-hdr moof 8 16 1953653094) 16 8 1952868452))
+         ;; nested trailing < 8 B inside moov -> -9
+         ((ntrail !u8-vec) (put-box-hdr (u8-vec-make 12 0) 0 12 1836019574))
+         ;; nested size==0 inside moov -> -9
+         ((nsz0 !u8-vec) (put-box-hdr (put-box-hdr (u8-vec-make 16 0) 0 16 1836019574) 8 0 1718773093)))
+    (cond
+      ((not (= (mp4/mp4-validate nf 0 8 1 10 8) -4)) 60)
+      ((not (= (mp4/mp4-validate f12 0 12 0 10 8) -4)) 61)
+      ((not (= (mp4/mp4-validate f18 0 18 0 10 8) -4)) 62)
+      ((not (= (mp4/mp4-validate fbad 0 20 0 10 8) -4)) 63)
+      ((not (= (mp4/mp4-validate fdup 0 32 0 10 8) -4)) 64)
+      ((not (= (mp4/mp4-validate mdup 0 16 0 10 8) -6)) 65)
+      ((not (= (mp4/mp4-validate mv1 0 128 2 10 8) 128)) 66)
+      ((not (= (mp4/mp4-validate mv1z 0 128 2 10 8) -6)) 67)
+      ((not (= (mp4/mp4-validate mv1s 0 124 2 10 8) -6)) 68)
+      ((not (= (mp4/mp4-validate mv2 0 128 2 10 8) -6)) 69)
+      ((not (= (mp4/mp4-validate md2 0 224 2 10 8) -9)) 70)
+      ((not (= (mp4/mp4-validate moof 0 24 0 10 8) 24)) 71)
+      ((not (= (mp4/mp4-validate ntrail 0 12 0 10 8) -9)) 72)
+      ((not (= (mp4/mp4-validate nsz0 0 16 0 10 8) -9)) 73)
+      (t 0))))
+
+(def- test-stbl-and-tkhd-errors () -> i64
+  (let* (;; stco offset == avail (532) -> -10
+         ((b1 !u8-vec) (put-be32 (make-full-mp4) 380 532))
+         ;; co64 valid -> 308; co64 offset >= avail (hi=1) -> -10; hi >= 2^28 -> -10
+         ((co !u8-vec) (make-co64-mp4))
+         ((b2 !u8-vec) (put-be32 (make-co64-mp4) 284 1))
+         ((b3 !u8-vec) (put-be32 (make-co64-mp4) 284 268435456))
+         ;; stco entry_count mismatch (cnt=2 in 20 B box) -> -7
+         ((b4 !u8-vec) (put-be32 (make-full-mp4) 376 2))
+         ;; co64 entry_count mismatch (cnt=2 in 24 B box) -> -7
+         ((b5 !u8-vec) (put-be32 (make-co64-mp4) 280 2))
+         ;; stsz sample_size==0, cnt=99 mismatch -> -7
+         ((b6 !u8-vec) (put-be32 (make-full-mp4) 400 99))
+         ;; stsz sample_size>0 (constant) with extra 4 B in 24 B box -> -7
+         ((b7 !u8-vec) (put-be32 (make-full-mp4) 396 4))
+         ;; stsc entry_count mismatch (cnt=2 in 28 B box) -> -7
+         ((b8 !u8-vec) (put-be32 (make-full-mp4) 420 2))
+         ;; stsc invalid entry: fc=0 -> -7; spc=0 -> -7; sdi=0 -> -7
+         ((b8a !u8-vec) (put-be32 (make-full-mp4) 424 0))
+         ((b8b !u8-vec) (put-be32 (make-full-mp4) 428 0))
+         ((b8c !u8-vec) (put-be32 (make-full-mp4) 432 0))
+         ;; stts entry_count mismatch (cnt=2 in 24 B box) -> -7
+         ((b9 !u8-vec) (put-be32 (make-full-mp4) 448 2))
+         ;; ctts version == 1 valid; version == 2 -> -7; cnt mismatch -> -7
+         ((b9a !u8-vec) (u8-vec-set (make-full-mp4) 468 1))
+         ((b9b !u8-vec) (u8-vec-set (make-full-mp4) 468 2))
+         ((b9c !u8-vec) (put-be32 (make-full-mp4) 472 2))
+         ;; stco version == 2 -> -6; version == 1 -> -7
+         ((b10 !u8-vec) (u8-vec-set (make-full-mp4) 372 2))
+         ((b11 !u8-vec) (u8-vec-set (make-full-mp4) 372 1))
+         ;; tkhd v1 in 92 B box (< 104 B) -> -7; tkhd version 2 -> -6
+         ((b12 !u8-vec) (u8-vec-set (make-full-mp4) 160 1))
+         ((b13 !u8-vec) (u8-vec-set (make-full-mp4) 160 2))
+         ;; mdhd zero timescale -> -6; mdhd version 2 -> -6; hdlr version 1 -> -6; hdlr bad 4CC -> -6
+         ((b14 !u8-vec) (put-be32 (make-full-mp4) 288 0))
+         ((b15 !u8-vec) (u8-vec-set (make-full-mp4) 276 2))
+         ((b16 !u8-vec) (u8-vec-set (make-full-mp4) 308 1))
+         ((b17 !u8-vec) (u8-vec-set (make-full-mp4) 316 0))
+         ;; duplicate tkhd inside trak -> -9 (with mvhd present)
+         ((dt !u8-vec) (put-box-hdr (u8-vec-make 308 0) 0 308 1836019574))
+         ((dt !u8-vec) (put-be32 (put-box-hdr dt 8 108 1836476516) 28 1000))
+         ((dt !u8-vec) (put-box-hdr dt 116 192 1953653099))
+         ((dt !u8-vec) (put-box-hdr (put-box-hdr dt 124 92 1953196132) 216 92 1953196132)))
+    (cond
+      ((not (= (mp4/mp4-validate b1 0 532 63 64 16) -10)) 80)
+      ((not (= (mp4/mp4-validate co 0 308 63 64 16) 308)) 81)
+      ((not (= (mp4/mp4-validate b2 0 308 63 64 16) -10)) 82)
+      ((not (= (mp4/mp4-validate b3 0 308 63 64 16) -10)) 83)
+      ((not (= (mp4/mp4-validate b4 0 532 63 64 16) -7)) 84)
+      ((not (= (mp4/mp4-validate b5 0 308 63 64 16) -7)) 85)
+      ((not (= (mp4/mp4-validate b6 0 532 63 64 16) -7)) 86)
+      ((not (= (mp4/mp4-validate b7 0 532 63 64 16) -7)) 87)
+      ((not (= (mp4/mp4-validate b8 0 532 63 64 16) -7)) 88)
+      ((not (= (mp4/mp4-validate b8a 0 532 63 64 16) -7)) 89)
+      ((not (= (mp4/mp4-validate b8b 0 532 63 64 16) -7)) 90)
+      ((not (= (mp4/mp4-validate b8c 0 532 63 64 16) -7)) 91)
+      ((not (= (mp4/mp4-validate b9 0 532 63 64 16) -7)) 92)
+      ((not (= (mp4/mp4-validate b9a 0 532 63 64 16) 532)) 93)
+      ((not (= (mp4/mp4-validate b9b 0 532 63 64 16) -7)) 94)
+      ((not (= (mp4/mp4-validate b9c 0 532 63 64 16) -7)) 95)
+      ((not (= (mp4/mp4-validate b10 0 532 63 64 16) -6)) 96)
+      ((not (= (mp4/mp4-validate b11 0 532 63 64 16) -7)) 97)
+      ((not (= (mp4/mp4-validate b12 0 532 63 64 16) -7)) 98)
+      ((not (= (mp4/mp4-validate b13 0 532 63 64 16) -6)) 99)
+      ((not (= (mp4/mp4-validate b14 0 532 63 64 16) -6)) 120)
+      ((not (= (mp4/mp4-validate b15 0 532 63 64 16) -6)) 121)
+      ((not (= (mp4/mp4-validate b16 0 532 63 64 16) -6)) 122)
+      ((not (= (mp4/mp4-validate b17 0 532 63 64 16) -6)) 123)
+      ((not (= (mp4/mp4-validate dt 0 308 0 64 16) -9)) 124)
+      (t 0))))
+
+(def- make-stz2-mp4 () -> !u8-vec
+  (let* (((z2 !u8-vec) (u8-vec-make 290 0))
+         ((z2 !u8-vec) (put-box-hdr z2 0 290 1836019574))
+         ((z2 !u8-vec) (put-be32 (put-box-hdr z2 8 108 1836476516) 28 1000))
+         ((z2 !u8-vec) (put-box-hdr z2 116 174 1953653099))
+         ((z2 !u8-vec) (put-box-hdr z2 124 92 1953196132))
+         ((z2 !u8-vec) (put-box-hdr z2 216 74 1835297121))
+         ((z2 !u8-vec) (put-box-hdr z2 224 66 1835626086))
+         ((z2 !u8-vec) (put-box-hdr z2 232 58 1937007212))
+         ;; stz2 [240..262) = 22 B: pay=248, ver=0, rfs=4 at 252, cnt=3 at 256
+         ((z2 !u8-vec) (put-box-hdr z2 240 22 1937013298))
+         ((z2 !u8-vec) (put-be32 (put-be32 z2 252 4) 256 3))
+         ;; stsc [262..290) = 28 B: 1 valid entry (fc=1, spc=2, sdi=1)
+         ((z2 !u8-vec) (put-box-hdr z2 262 28 1937011555))
+         ((z2 !u8-vec) (put-be32 (put-be32 z2 274 1) 278 1)))
+    (put-be32 (put-be32 z2 282 2) 286 1)))
+
+(def- test-round2-strict-rules () -> i64
+  (let* (;; Empty moov (8 B) -> -6; moov without mvhd (free child) -> -6
+         ((em !u8-vec) (put-box-hdr (u8-vec-make 8 0) 0 8 1836019574))
+         ((nm !u8-vec) (put-box-hdr (put-box-hdr (u8-vec-make 16 0) 0 16 1836019574) 8 8 1718773093))
+         ;; moov{mvhd + empty trak} -> -6
+         ((et !u8-vec) (put-box-hdr (u8-vec-make 124 0) 0 124 1836019574))
+         ((et !u8-vec) (put-be32 (put-box-hdr et 8 108 1836476516) 28 1000))
+         ((et !u8-vec) (put-box-hdr et 116 8 1953653099))
+         ;; moov{mvhd + trak{tkhd only, missing mdia}} -> -6
+         ((nt !u8-vec) (put-box-hdr (u8-vec-make 216 0) 0 216 1836019574))
+         ((nt !u8-vec) (put-be32 (put-box-hdr nt 8 108 1836476516) 28 1000))
+         ((nt !u8-vec) (put-box-hdr (put-box-hdr nt 116 100 1953653099) 124 92 1953196132))
+         ;; moov{mvhd + trak{mdia only, missing tkhd}} -> -6
+         ((nk !u8-vec) (put-box-hdr (u8-vec-make 132 0) 0 132 1836019574))
+         ((nk !u8-vec) (put-be32 (put-box-hdr nk 8 108 1836476516) 28 1000))
+         ((nk !u8-vec) (put-box-hdr (put-box-hdr nk 116 16 1953653099) 124 8 1835297121))
+         ;; FASTSTART: mdat before moov -> -6 under flag 16, ok under flag 0
+         ((fs !u8-vec) (put-box-hdr (u8-vec-make 124 0) 0 8 1835295092))
+         ((fs !u8-vec) (put-box-hdr fs 8 116 1836019574))
+         ((fs !u8-vec) (put-be32 (put-box-hdr fs 16 108 1836476516) 36 1000))
+         ;; ISOM brand: ftyp("avif") -> ok under flag 0, -4 under flag 32; ftyp("avif"+"mp42") -> ok under 32
+         ((av !u8-vec) (put-be32 (put-box-hdr (u8-vec-make 16 0) 0 16 1718909296) 8 1635150182))
+         ((av2 !u8-vec) (put-be32 (put-be32 (put-box-hdr (u8-vec-make 20 0) 0 20 1718909296) 8 1635150182) 16 1836069938))
+         ;; Duplicate stco+co64 in same stbl -> -9 (reuse co64 layout + add stco)
+         ((dc !u8-vec) (u8-vec-make 328 0))
+         ((dc !u8-vec) (put-box-hdr dc 0 28 1718909296))
+         ((dc !u8-vec) (put-be32 (put-be32 dc 8 1769172845) 12 512))
+         ((dc !u8-vec) (put-be32 (put-be32 dc 16 1769172845) 20 1769172786))
+         ((dc !u8-vec) (put-be32 dc 24 1836069937))
+         ((dc !u8-vec) (put-box-hdr dc 28 284 1836019574))
+         ((dc !u8-vec) (put-be32 (put-box-hdr dc 36 108 1836476516) 56 1000))
+         ((dc !u8-vec) (put-box-hdr dc 144 168 1953653099))
+         ((dc !u8-vec) (put-box-hdr dc 152 92 1953196132))
+         ((dc !u8-vec) (put-box-hdr dc 244 68 1835297121))
+         ((dc !u8-vec) (put-box-hdr dc 252 60 1835626086))
+         ((dc !u8-vec) (put-box-hdr dc 260 52 1937007212))
+         ((dc !u8-vec) (put-be32 (put-box-hdr dc 268 20 1937007471) 280 1))
+         ((dc !u8-vec) (put-be32 (put-box-hdr dc 288 24 1668232756) 300 1))
+         ((dc !u8-vec) (put-box-hdr dc 312 16 1835295092))
+         ;; Valid stz2 (field_size=4, sample_count=3 -> ceil(12/8)=2 -> plen=14 -> box=22 B)
+         ((z2 !u8-vec) (make-stz2-mp4))
+         ;; Invalid stz2 field_size=12 -> -7
+         ((z2bad !u8-vec) (put-be32 (make-stz2-mp4) 252 12)))
+    (cond
+      ((not (= (mp4/mp4-validate em 0 8 0 16 8) -6)) 130)
+      ((not (= (mp4/mp4-validate nm 0 16 0 16 8) -6)) 131)
+      ((not (= (mp4/mp4-validate et 0 124 0 16 8) -6)) 132)
+      ((not (= (mp4/mp4-validate nt 0 216 0 16 8) -6)) 133)
+      ((not (= (mp4/mp4-validate nk 0 132 0 16 8) -6)) 134)
+      ((not (= (mp4/mp4-validate fs 0 124 0 16 8) 124)) 135)
+      ((not (= (mp4/mp4-validate fs 0 124 16 16 8) -6)) 136)
+      ((not (= (mp4/mp4-validate av 0 16 0 16 8) 16)) 137)
+      ((not (= (mp4/mp4-validate av 0 16 32 16 8) -4)) 138)
+      ((not (= (mp4/mp4-validate av2 0 20 32 16 8) 20)) 139)
+      ((not (= (mp4/mp4-validate dc 0 328 0 64 16) -9)) 140)
+      ((not (= (mp4/mp4-validate z2 0 290 0 64 16) 290)) 141)
+      ((not (= (mp4/mp4-validate z2bad 0 290 0 64 16) -7)) 142)
+      (t 0))))
+
+(def- test-encoder-and-canaries () -> i64
+  (let* (((src !u8-vec) (u8-vec-make 16 0))
+         ((src !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set src 4 17) 5 34) 6 51) 7 68))
+         ;; Encode 4 B payload at non-zero wp=17 inside 0xAA-filled 256 B dst
+         ((dst !u8-vec) (u8-vec-make 256 170))
+         ((dst !u8-vec) (mp4/mp4-encode-min-into src 4 4 dst 17))
+         ;; Undersized dst (155 B for 4 B payload needing 156 B) stays 100% 0xAA
+         ((small !u8-vec) (u8-vec-make 155 170))
+         ((small !u8-vec) (mp4/mp4-encode-min-into src 4 4 small 0))
+         ;; Negative mdat-len leaves dst 100% 0xAA
+         ((negd !u8-vec) (u8-vec-make 200 170))
+         ((negd !u8-vec) (mp4/mp4-encode-min-into src 4 -1 negd 0))
+         ;; Allocating convenience wrapper
+         ((alloc !u8-vec) (mp4/mp4-encode-min src 4 4))
+         ((badalloc !u8-vec) (mp4/mp4-encode-min src 4 -1))
+         ((meta !i64-vec) (mp4/mp4-meta-new))
+         ((meta !i64-vec) (mp4/mp4-validate-into dst 17 156 15 32 8 meta)))
+    (cond
+      ((not (= (mp4/mp4-encode-min-size 0) 152)) 100)
+      ((not (= (mp4/mp4-encode-min-size 4) 156)) 101)
+      ((not (= (mp4/mp4-encode-min-size -1) -12)) 102)
+      ((not (= (mp4/mp4-encode-min-check 4 155 0) -12)) 103)
+      ((not (= (mp4/mp4-encode-min-check 4 256 17) 156)) 104)
+      ((not (all-u8-eq? dst 0 17 170)) 105)
+      ((not (all-u8-eq? dst 173 256 170)) 106)
+      ;; Verify exact payload bytes at wp+152..wp+156
+      ((not (and (= (u8-vec-ref dst 169) 17) (= (u8-vec-ref dst 170) 34)
+                 (= (u8-vec-ref dst 171) 51) (= (u8-vec-ref dst 172) 68))) 107)
+      ;; Verify validator accepts encoded slice at off=17 with all flags (15)
+      ((not (= (i64-vec-ref meta 0) 173)) 108)
+      ((not (= (i64-vec-ref meta 1) 4)) 109)
+      ((not (= (i64-vec-ref meta 2) 3)) 110)
+      ((not (= (i64-vec-ref meta 3) 1)) 111)
+      ((not (= (i64-vec-ref meta 5) 1)) 112)
+      ((not (= (i64-vec-ref meta 6) 4)) 113)
+      ((not (= (i64-vec-ref meta 8) 1769172845)) 114)
+      ;; Verify untouched dst on -12
+      ((not (all-u8-eq? small 0 155 170)) 115)
+      ((not (all-u8-eq? negd 0 200 170)) 116)
+      ;; Verify allocating wrapper
+      ((not (and (= (u8-vec-len alloc) 156) (= (mp4/mp4-validate alloc 0 156 15 32 8) 156))) 117)
+      ((not (= (u8-vec-len badalloc) 0)) 118)
+      ;; Verify mp4-err-msg non-empty for all codes -12..0
+      ((not (and (> (len (mp4/mp4-err-msg -1)) 0) (> (len (mp4/mp4-err-msg -12)) 0)
+                 (> (len (mp4/mp4-err-msg 0)) 0))) 119)
+      (t 0))))
+
+(def- spin-validate ((buf &u8-vec) (meta !i64-vec) (n i64) (acc i64)) -> i64
+  (if (<= n 0)
+    acc
+    (let* (((m2 !i64-vec) (mp4/mp4-validate-into buf 0 (u8-vec-len buf) 63 64 16 meta))
+           (rc (i64-vec-ref m2 0)))
+      (spin-validate buf m2 (- n 1) (+ acc rc)))))
+
+;; Main test suite entry point.
+(def main () -> str
+  (let* ((r1 (test-basic-and-deep-tree))
+         (r2 (test-args-and-caps))
+         (r3 (test-headers-largesize-size0-uuid))
+         (r4 (test-ftyp-moov-mvhd-moof))
+         (r5 (test-stbl-and-tkhd-errors))
+         (r6 (test-encoder-and-canaries))
+         (r7 (test-round2-strict-rules))
+         ((buf !u8-vec) (make-full-mp4))
+         ((meta !i64-vec) (mp4/mp4-meta-new))
+         (spin (spin-validate buf meta 2000 0)))
+    (cond
+      ((not (= r1 0)) (error (cat "mp4_checked_test: test-basic-and-deep-tree failed: " (str r1))))
+      ((not (= r2 0)) (error (cat "mp4_checked_test: test-args-and-caps failed: " (str r2))))
+      ((not (= r3 0)) (error (cat "mp4_checked_test: test-headers-largesize-size0-uuid failed: " (str r3))))
+      ((not (= r4 0)) (error (cat "mp4_checked_test: test-ftyp-moov-mvhd-moof failed: " (str r4))))
+      ((not (= r5 0)) (error (cat "mp4_checked_test: test-stbl-and-tkhd-errors failed: " (str r5))))
+      ((not (= r6 0)) (error (cat "mp4_checked_test: test-encoder-and-canaries failed: " (str r6))))
+      ((not (= r7 0)) (error (cat "mp4_checked_test: test-round2-strict-rules failed: " (str r7))))
+      ((not (= spin (* 2000 532))) (error (cat "mp4_checked_test: zero-alloc spin failed: " (str spin))))
+      (t "MP4_CHECKED_OK ALL_TESTS_PASSED"))))

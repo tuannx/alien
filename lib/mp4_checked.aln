@@ -1,0 +1,782 @@
+;;; Pure, zero-alloc ISO/IEC 14496-12 ISO BMFF (MP4 / MOV / fMP4 / AVIF)
+;;; Anti-CVE Box-Tree Validator & Canonical Minimal MP4 Checked Encoder
+;;; (`--caps none --strict-types`, ZERO imports, 100% tail-recursive,
+;;; Wasm32 `--wasm-no-tail-call` safe).
+;;; Error codes (-1..-12): -1 bad args/caps/short-meta; -2 truncated hdr/4CC;
+;;;   -3 invalid size/largesize/parent overflow; -4 ftyp missing/dup/malformed;
+;;;   -5 max-boxes/max-depth exceeded; -6 moov/mvhd/FullBox version > 1;
+;;;   -7 stbl/tkhd bounds; -8 uuid forbidden; -9 nested framing/dup child;
+;;;   -10 stco/co64 chunk offset >= avail; -11 top trailing < 8 B; -12 encoder.
+;;; Flags (0..63): 1=REQUIRE-FTYP-FIRST, 2=REQUIRE-MOOV, 4=FORBID-UUID,
+;;;   8=FORBID-SIZE-ZERO, 16=REQUIRE-FASTSTART, 32=REQUIRE-ISOM-BRAND.
+;;; FullBox note: FullBox `version` bytes are strictly validated per
+;;;   ISO/IEC 14496-12 while FullBox `flags` bits (3 bytes) are tolerated/ignored
+;;;   by this container framing validator.
+;;; Meta (10 slots): [0]=end_off (-1..-11 fail)
+;;;   [1]=total_boxes [2]=top_boxes [3]=moov_count [4]=trak_count [5]=mdat_count
+;;;   [6]=mdat_bytes [7]=max_depth_seen [8]=major_brand_u32 [9]=flags_seen.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module mp4_checked
+  (export MP4-FLAG-REQUIRE-FTYP-FIRST MP4-FLAG-REQUIRE-MOOV
+          MP4-FLAG-FORBID-UUID MP4-FLAG-FORBID-SIZE-ZERO
+          MP4-FLAG-REQUIRE-FASTSTART MP4-FLAG-REQUIRE-ISOM-BRAND
+          mp4-flags-valid? mp4-meta-new mp4-meta-rc
+          mp4-validate-into mp4-validate mp4-valid? mp4-err-msg
+          mp4-encode-min-size mp4-encode-min-check
+          mp4-encode-min-into mp4-encode-min)
+
+  (def MP4-FLAG-REQUIRE-FTYP-FIRST () -> i64 1)
+  (def MP4-FLAG-REQUIRE-MOOV () -> i64 2)
+  (def MP4-FLAG-FORBID-UUID () -> i64 4)
+  (def MP4-FLAG-FORBID-SIZE-ZERO () -> i64 8)
+  (def MP4-FLAG-REQUIRE-FASTSTART () -> i64 16)
+  (def MP4-FLAG-REQUIRE-ISOM-BRAND () -> i64 32)
+  (def mp4-flags-valid? ((flags i64)) -> bool (and (>= flags 0) (<= flags 63)))
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (16 (= (mod (/ flags 16) 2) 1))
+      (32 (= (mod (/ flags 32) 2) 1))
+      (else nil)))
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b) out))
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+  (def- get-be32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (* (get-u8 buf p) 16777216) (* (get-u8 buf (+ p 1)) 65536))
+       (+ (* (get-u8 buf (+ p 2)) 256) (get-u8 buf (+ p 3)))))
+  (def- put-be32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 (put-u8 (put-u8 dst p (mod (/ v 16777216) 256))
+                            (+ p 1) (mod (/ v 65536) 256))
+                    (+ p 2) (mod (/ v 256) 256))
+            (+ p 3) (mod v 256)))
+  (def- printable-ascii? ((b i64)) -> bool (and (>= b 32) (<= b 126)))
+  (def- valid-fourcc? ((buf &u8-vec) (p i64)) -> bool
+    (and (printable-ascii? (get-u8 buf p))
+         (printable-ascii? (get-u8 buf (+ p 1)))
+         (printable-ascii? (get-u8 buf (+ p 2)))
+         (printable-ascii? (get-u8 buf (+ p 3)))))
+  (def- max-i64 ((a i64) (b i64)) -> i64 (if (>= a b) a b))
+  (def mp4-meta-new () -> !i64-vec (i64-vec-make 10 -1))
+  (def mp4-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10) meta
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4) 5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond
+      ((<= rem 0) meta)
+      ((>= i (i64-vec-len meta)) meta)
+      (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+  (def- bump-box-meta ((meta !i64-vec) (depth i64) (max-boxes i64)
+                       (max-depth i64) (extra-flags i64)
+                       (add-trak i64)) -> !i64-vec
+    (let ((nb (+ (get-i64 meta 1) 1)))
+      (if (or (> nb max-boxes) (> depth max-depth))
+        (meta-fail meta -5)
+        (let* ((md (max-i64 (get-i64 meta 7) depth))
+               (nf (fxor (get-i64 meta 9) extra-flags))
+               (tc (+ (get-i64 meta 4) add-trak)))
+          (put-i64 (put-i64 (put-i64 (put-i64 meta 1 nb) 4 tc) 7 md) 9 nf)))))
+
+  ;; --------------------------------------------------------------------------
+  ;; 2. Box Header Framing & Leaf Box Validators (ftyp, mvhd, tkhd, stbl)
+  ;; --------------------------------------------------------------------------
+
+  ;; Validate box header at `buf[p..c-end)`. Returns `hdr-len` (8/16/24/32)
+  ;; on ok, or exact error code `-2`, `-3`, `-8`, `-9`, or `-11`.
+  (def- parse-box-hdr ((buf &u8-vec) (p i64) (c-end i64) (is-top bool)
+                       (top-boxes i64) (flags i64)) -> i64
+    (let ((rem (- c-end p)))
+      (cond
+        ((< rem 8)
+         (cond
+           ((not is-top) -9)
+           ((> top-boxes 0) -11)
+           (t -2)))
+        ((not (valid-fourcc? buf (+ p 4))) -2)
+        (t
+         (let ((sz32 (get-be32 buf p))
+               (btype (get-be32 buf (+ p 4))))
+           (cond
+             ((= sz32 0)
+              (cond
+                ((not is-top) -9)
+                ((flag-set? flags 8) -3)
+                ((= btype 1970628964)
+                 (cond
+                   ((flag-set? flags 4) -8)
+                   ((< rem 24) -2)
+                   (t 24)))
+                (t 8)))
+             ((= sz32 1)
+              (if (< rem 16)
+                -2
+                (let ((hi (get-be32 buf (+ p 8)))
+                      (lo (get-be32 buf (+ p 12))))
+                  (if (>= hi 268435456)
+                    -3
+                    (let ((lsz (+ (* hi 4294967296) lo)))
+                      (cond
+                        ((or (< lsz 16) (> lsz rem)) -3)
+                        ((= btype 1970628964)
+                         (cond
+                           ((flag-set? flags 4) -8)
+                           ((< lsz 32) -2)
+                           (t 32)))
+                        (t 16)))))))
+             ((or (< sz32 8) (> sz32 rem)) -3)
+             ((= btype 1970628964)
+              (cond
+                ((flag-set? flags 4) -8)
+                ((< sz32 24) -2)
+                (t 24)))
+             (t 8)))))))
+
+  (def- box-size-checked ((buf &u8-vec) (p i64) (c-end i64)) -> i64
+    (let ((sz32 (get-be32 buf p)))
+      (cond
+        ((= sz32 0) (- c-end p))
+        ((= sz32 1) (+ (* (get-be32 buf (+ p 8)) 4294967296)
+                       (get-be32 buf (+ p 12))))
+        (t sz32))))
+
+  (def- box-hdr-flags ((buf &u8-vec) (p i64)) -> i64
+    (let* ((sz32 (get-be32 buf p))
+           (btype (get-be32 buf (+ p 4)))
+           (f1 (if (= sz32 1) 32 0))
+           (f2 (if (= sz32 0) 64 0)))
+      (fxor (fxor f1 f2) (if (= btype 1970628964) 128 0))))
+
+  (def- isom-brand? ((b i64)) -> bool
+    (or (= b 1769172845) (= b 1769172786) (= b 1769172789) (= b 1769172790)
+        (= b 1836069937) (= b 1836069938) (= b 1635148593) (= b 1295275552)
+        (= b 1295270176) (= b 1903435808)))
+
+  (def- check-brands-loop ((buf &u8-vec) (p i64) (rem i64) (req-isom bool)
+                           (found-isom bool)) -> i64
+    (requires (>= rem 0)) (decreases rem)
+    (cond
+      ((<= rem 0) (if (and req-isom (not found-isom)) -4 0))
+      ((not (valid-fourcc? buf p)) -4)
+      (t (check-brands-loop buf (+ p 4) (- rem 1) req-isom
+                            (or found-isom (isom-brand? (get-be32 buf p)))))))
+
+  (def- validate-ftyp ((buf &u8-vec) (pay i64) (plen i64) (seen-ftyp bool)
+                       (req-isom bool)) -> i64
+    (cond
+      (seen-ftyp -4)
+      ((or (< plen 8) (not (= (mod plen 4) 0))) -4)
+      ((not (valid-fourcc? buf pay)) -4)
+      (t (check-brands-loop buf (+ pay 8) (/ (- plen 8) 4) req-isom
+                            (isom-brand? (get-be32 buf pay))))))
+
+  (def- validate-mvhd ((buf &u8-vec) (pay i64) (plen i64)) -> i64
+    (if (< plen 4) -6
+      (let ((ver (get-u8 buf pay)))
+        (cond
+          ((= ver 0) (if (or (< plen 100) (= (get-be32 buf (+ pay 12)) 0)) -6 0))
+          ((= ver 1) (if (or (< plen 112) (= (get-be32 buf (+ pay 20)) 0)) -6 0))
+          (t -6)))))
+
+  (def- validate-tkhd ((buf &u8-vec) (pay i64) (plen i64)) -> i64
+    (if (< plen 4) -7
+      (let ((ver (get-u8 buf pay)))
+        (cond
+          ((= ver 0) (if (< plen 84) -7 0))
+          ((= ver 1) (if (< plen 96) -7 0))
+          (t -6)))))
+
+  (def- validate-mdhd ((buf &u8-vec) (pay i64) (plen i64)) -> i64
+    (if (< plen 4) -6
+      (let ((ver (get-u8 buf pay)))
+        (cond
+          ((= ver 0) (if (or (< plen 24) (= (get-be32 buf (+ pay 12)) 0)) -6 0))
+          ((= ver 1) (if (or (< plen 36) (= (get-be32 buf (+ pay 20)) 0)) -6 0))
+          (t -6)))))
+
+  (def- validate-hdlr ((buf &u8-vec) (pay i64) (plen i64)) -> i64
+    (cond
+      ((< plen 24) -6)
+      ((or (not (= (get-u8 buf pay) 0)) (not (valid-fourcc? buf (+ pay 8))))
+       -6)
+      (t 0)))
+
+  (def- check-stco-loop ((buf &u8-vec) (p i64) (avail i64) (rem i64)) -> i64
+    (requires (>= rem 0)) (decreases rem)
+    (cond
+      ((<= rem 0) 0)
+      ((>= (get-be32 buf p) avail) -10)
+      (t (check-stco-loop buf (+ p 4) avail (- rem 1)))))
+
+  (def- check-co64-loop ((buf &u8-vec) (p i64) (avail i64) (rem i64)) -> i64
+    (requires (>= rem 0)) (decreases rem)
+    (if (<= rem 0) 0
+      (let ((hi (get-be32 buf p)) (lo (get-be32 buf (+ p 4))))
+        (if (or (>= hi 268435456) (>= (+ (* hi 4294967296) lo) avail)) -10
+          (check-co64-loop buf (+ p 8) avail (- rem 1))))))
+
+  (def- check-stsc-loop ((buf &u8-vec) (p i64) (prev i64) (rem i64)) -> i64
+    (requires (>= rem 0)) (decreases rem)
+    (if (<= rem 0) 0
+      (let ((fc (get-be32 buf p))
+            (spc (get-be32 buf (+ p 4)))
+            (sdi (get-be32 buf (+ p 8))))
+        (if (or (< fc 1) (<= fc prev) (< spc 1) (< sdi 1))
+          -7
+          (check-stsc-loop buf (+ p 12) fc (- rem 1))))))
+
+  (def- validate-stz2 ((buf &u8-vec) (pay i64) (plen i64)) -> i64
+    (if (< plen 12) -7
+      (let ((ver (get-u8 buf pay))
+            (rfs (get-be32 buf (+ pay 4)))
+            (cnt (get-be32 buf (+ pay 8))))
+        (cond
+          ((not (= ver 0)) -7)
+          ((= rfs 4) (if (= (+ 12 (/ (+ cnt 1) 2)) plen) 0 -7))
+          ((= rfs 8) (if (= (+ 12 cnt) plen) 0 -7))
+          ((= rfs 16) (if (= (+ 12 (* cnt 2)) plen) 0 -7))
+          (t -7)))))
+
+  (def- check-table-v0 ((buf &u8-vec) (pay i64) (plen i64) (stride i64)) -> i64
+    (if (< plen 8) -7
+      (let ((ver (get-u8 buf pay)) (cnt (get-be32 buf (+ pay 4))))
+        (cond
+          ((> ver 1) -6)
+          ((not (= ver 0)) -7)
+          ((not (= (+ 8 (* cnt stride)) plen)) -7)
+          (t cnt)))))
+
+  (def- stbl-box-bit ((btype i64)) -> i64
+    (cond
+      ((or (= btype 1937007471) (= btype 1668232756)) 1)
+      ((or (= btype 1937011578) (= btype 1937013298)) 2)
+      ((= btype 1937011555) 4)
+      ((= btype 1937011827) 8)
+      ((= btype 1668576371) 16)
+      (t 0)))
+
+  (def- mdia-box-bit ((btype i64)) -> i64
+    (cond
+      ((= btype 1835296868) 1)
+      ((= btype 1751411826) 2)
+      (t 0)))
+
+  (def- validate-stsz ((buf &u8-vec) (pay i64) (plen i64)) -> i64
+    (if (< plen 12) -7
+      (let ((ver (get-u8 buf pay))
+            (ssz (get-be32 buf (+ pay 4)))
+            (cnt (get-be32 buf (+ pay 8))))
+        (cond
+          ((> ver 1) -6)
+          ((not (= ver 0)) -7)
+          ((not (= (if (= ssz 0) (+ 12 (* cnt 4)) 12) plen)) -7)
+          (t 0)))))
+
+  (def- validate-stsc ((buf &u8-vec) (pay i64) (plen i64)) -> i64
+    (let ((cnt (check-table-v0 buf pay plen 12)))
+      (if (< cnt 0) cnt (check-stsc-loop buf (+ pay 8) 0 cnt))))
+
+  (def- validate-ctts ((buf &u8-vec) (pay i64) (plen i64)) -> i64
+    (if (< plen 8) -7
+      (let ((ver (get-u8 buf pay)) (cnt (get-be32 buf (+ pay 4))))
+        (if (or (> ver 1) (not (= (+ 8 (* cnt 8)) plen))) -7 0))))
+
+  ;; Validate `stbl` sample-table child box (`stco`/`co64`/`stsz`/`stz2`/`stsc`/`stts`/`ctts`).
+  (def- validate-stbl-child ((buf &u8-vec) (btype i64) (pay i64) (plen i64)
+                             (avail i64)) -> i64
+    (cond
+      ((= btype 1937007471)
+       (let ((cnt (check-table-v0 buf pay plen 4)))
+         (if (< cnt 0) cnt (check-stco-loop buf (+ pay 8) avail cnt))))
+      ((= btype 1668232756)
+       (let ((cnt (check-table-v0 buf pay plen 8)))
+         (if (< cnt 0) cnt (check-co64-loop buf (+ pay 8) avail cnt))))
+      ((= btype 1937011578) (validate-stsz buf pay plen))
+      ((= btype 1937013298) (validate-stz2 buf pay plen))
+      ((= btype 1937011555) (validate-stsc buf pay plen))
+      ((= btype 1937011827)
+       (let ((cnt (check-table-v0 buf pay plen 8)))
+         (if (< cnt 0) cnt 0)))
+      ((= btype 1668576371) (validate-ctts buf pay plen))
+      (t 0)))
+
+  ;; --------------------------------------------------------------------------
+  ;; 3. Non-Mutual DAG Container Scanners (Wasm32 & Lean 4 WF Safe)
+  ;; --------------------------------------------------------------------------
+
+  ;; Validate one leaf-container child box header and update `meta`.
+  (def- step-leaf-box ((buf &u8-vec) (p i64) (c-end i64) (depth i64)
+                       (flags i64) (max-boxes i64) (max-depth i64)
+                       (meta !i64-vec)) -> !i64-vec
+    (let ((hdr (parse-box-hdr buf p c-end nil 0 flags)))
+      (if (< hdr 0) (meta-fail meta hdr)
+        (let ((bsz (box-size-checked buf p c-end))
+              (ef (box-hdr-flags buf p)))
+          (if (< bsz hdr) (meta-fail meta -3)
+            (bump-box-meta meta depth max-boxes max-depth ef 0))))))
+
+  ;; Validate one `stbl` child box (header + meta + duplicate-table + sample-table checks).
+  (def- step-stbl-box ((buf &u8-vec) (p i64) (c-end i64) (avail i64) (depth i64)
+                       (flags i64) (max-boxes i64) (max-depth i64)
+                       (seen-tbl i64) (meta !i64-vec)) -> !i64-vec
+    (let ((hdr (parse-box-hdr buf p c-end nil 0 flags)))
+      (if (< hdr 0) (meta-fail meta hdr)
+        (let* ((bsz (box-size-checked buf p c-end))
+               (btype (get-be32 buf (+ p 4)))
+               (bit (stbl-box-bit btype))
+               ((m1 !i64-vec) (bump-box-meta meta depth max-boxes max-depth
+                                             (box-hdr-flags buf p) 0)))
+          (cond
+            ((< (get-i64 m1 0) 0) m1)
+            ((and (> bit 0) (flag-set? seen-tbl bit)) (meta-fail m1 -9))
+            (t
+             (let ((rc (validate-stbl-child buf btype (+ p hdr) (- bsz hdr) avail)))
+               (if (< rc 0) (meta-fail m1 rc) m1))))))))
+
+  ;; Scan leaf nested container (`dinf`, `edts`, `mvex`, `traf`) at `depth`.
+  (def- scan-leaf-ctr-loop ((buf &u8-vec) (p i64) (c-end i64) (depth i64)
+                            (flags i64) (max-boxes i64) (max-depth i64)
+                            (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond
+      ((>= p c-end) meta)
+      ((<= rem 0) (meta-fail meta -9))
+      (t
+       (let (((m1 !i64-vec) (step-leaf-box buf p c-end depth flags
+                                           max-boxes max-depth meta)))
+         (if (< (get-i64 m1 0) 0) m1
+           (scan-leaf-ctr-loop buf (+ p (box-size-checked buf p c-end)) c-end
+                               depth flags max-boxes max-depth m1 (- rem 1)))))))
+
+  ;; Scan `stbl` sample-table container at `depth`, tracking duplicate tables in `seen-tbl`.
+  (def- scan-stbl-loop ((buf &u8-vec) (p i64) (c-end i64) (avail i64) (depth i64)
+                        (flags i64) (max-boxes i64) (max-depth i64)
+                        (seen-tbl i64) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond
+      ((>= p c-end) meta)
+      ((<= rem 0) (meta-fail meta -9))
+      (t
+       (let (((m1 !i64-vec) (step-stbl-box buf p c-end avail depth flags
+                                           max-boxes max-depth seen-tbl meta)))
+         (if (< (get-i64 m1 0) 0) m1
+           (scan-stbl-loop buf (+ p (box-size-checked buf p c-end)) c-end avail
+                           depth flags max-boxes max-depth
+                           (fxor seen-tbl (stbl-box-bit (get-be32 buf (+ p 4))))
+                           m1 (- rem 1)))))))
+
+  ;; Step one child box of `minf` (`stbl`, `dinf`, or leaf).
+  (def- step-minf-box ((buf &u8-vec) (p i64) (c-end i64) (avail i64) (depth i64)
+                       (flags i64) (max-boxes i64) (max-depth i64)
+                       (meta !i64-vec)) -> !i64-vec
+    (let ((hdr (parse-box-hdr buf p c-end nil 0 flags)))
+      (if (< hdr 0) (meta-fail meta hdr)
+        (let* ((bsz (box-size-checked buf p c-end))
+               (btype (get-be32 buf (+ p 4)))
+               (ef (if (= btype 1937007212) 512 0))
+               ((m1 !i64-vec) (bump-box-meta meta depth max-boxes max-depth
+                                             (fxor (box-hdr-flags buf p) ef) 0)))
+          (cond
+            ((< (get-i64 m1 0) 0) m1)
+            ((<= bsz hdr) m1)
+            ((= btype 1937007212)
+             (scan-stbl-loop buf (+ p hdr) (+ p bsz) avail (+ depth 1)
+                             flags max-boxes max-depth 0 m1 (- bsz hdr)))
+            ((= btype 1684631142)
+             (scan-leaf-ctr-loop buf (+ p hdr) (+ p bsz) (+ depth 1)
+                                 flags max-boxes max-depth m1 (- bsz hdr)))
+            (t m1))))))
+
+  ;; Scan `minf` container (`stbl`, `dinf`, and leaf boxes) at `depth`.
+  (def- scan-minf-loop ((buf &u8-vec) (p i64) (c-end i64) (avail i64) (depth i64)
+                        (flags i64) (max-boxes i64) (max-depth i64)
+                        (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond
+      ((>= p c-end) meta)
+      ((<= rem 0) (meta-fail meta -9))
+      (t
+       (let (((m1 !i64-vec) (step-minf-box buf p c-end avail depth flags
+                                           max-boxes max-depth meta)))
+         (if (< (get-i64 m1 0) 0) m1
+           (scan-minf-loop buf (+ p (box-size-checked buf p c-end)) c-end avail
+                           depth flags max-boxes max-depth m1 (- rem 1)))))))
+
+  ;; Step one child box of `mdia` (`mdhd`, `hdlr`, `minf`, or leaf).
+  (def- step-mdia-box ((buf &u8-vec) (p i64) (c-end i64) (avail i64) (depth i64)
+                       (flags i64) (max-boxes i64) (max-depth i64)
+                       (seen-mdia i64) (meta !i64-vec)) -> !i64-vec
+    (let ((hdr (parse-box-hdr buf p c-end nil 0 flags)))
+      (if (< hdr 0) (meta-fail meta hdr)
+        (let* ((bsz (box-size-checked buf p c-end))
+               (btype (get-be32 buf (+ p 4)))
+               (bit (mdia-box-bit btype))
+               ((m1 !i64-vec) (bump-box-meta meta depth max-boxes max-depth
+                                             (box-hdr-flags buf p) 0)))
+          (cond
+            ((< (get-i64 m1 0) 0) m1)
+            ((and (> bit 0) (flag-set? seen-mdia bit)) (meta-fail m1 -9))
+            ((= btype 1835296868)
+             (let ((rc (validate-mdhd buf (+ p hdr) (- bsz hdr))))
+               (if (< rc 0) (meta-fail m1 rc) m1)))
+            ((= btype 1751411826)
+             (let ((rc (validate-hdlr buf (+ p hdr) (- bsz hdr))))
+               (if (< rc 0) (meta-fail m1 rc) m1)))
+            ((<= bsz hdr) m1)
+            ((= btype 1835626086)
+             (scan-minf-loop buf (+ p hdr) (+ p bsz) avail (+ depth 1)
+                             flags max-boxes max-depth m1 (- bsz hdr)))
+            (t m1))))))
+
+  ;; Scan `mdia` container (`mdhd`, `hdlr`, `minf`, and leaf boxes) at `depth`.
+  (def- scan-mdia-loop ((buf &u8-vec) (p i64) (c-end i64) (avail i64) (depth i64)
+                        (flags i64) (max-boxes i64) (max-depth i64)
+                        (seen-mdia i64) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond
+      ((>= p c-end) meta)
+      ((<= rem 0) (meta-fail meta -9))
+      (t
+       (let (((m1 !i64-vec) (step-mdia-box buf p c-end avail depth flags
+                                           max-boxes max-depth seen-mdia meta)))
+         (if (< (get-i64 m1 0) 0) m1
+           (scan-mdia-loop buf (+ p (box-size-checked buf p c-end)) c-end avail
+                           depth flags max-boxes max-depth
+                           (fxor seen-mdia (mdia-box-bit (get-be32 buf (+ p 4))))
+                           m1 (- rem 1)))))))
+
+  ;; Step one child box of `trak` (`tkhd`, `mdia`, `edts`, or leaf).
+  (def- step-trak-box ((buf &u8-vec) (p i64) (c-end i64) (avail i64) (depth i64)
+                       (flags i64) (max-boxes i64) (max-depth i64)
+                       (seen-tkhd bool) (seen-mdia bool)
+                       (meta !i64-vec)) -> !i64-vec
+    (let ((hdr (parse-box-hdr buf p c-end nil 0 flags)))
+      (if (< hdr 0)
+        (meta-fail meta hdr)
+        (let* ((bsz (box-size-checked buf p c-end))
+               (btype (get-be32 buf (+ p 4)))
+               ((m1 !i64-vec) (bump-box-meta meta depth max-boxes max-depth
+                                             (box-hdr-flags buf p) 0)))
+          (cond
+            ((< (get-i64 m1 0) 0) m1)
+            ((= btype 1953196132)
+             (if seen-tkhd (meta-fail m1 -9)
+               (let ((rc (validate-tkhd buf (+ p hdr) (- bsz hdr))))
+                 (if (< rc 0) (meta-fail m1 rc) m1))))
+            ((= btype 1835297121)
+             (cond
+               (seen-mdia (meta-fail m1 -9))
+               ((<= bsz hdr) m1)
+               (t
+                (scan-mdia-loop buf (+ p hdr) (+ p bsz) avail (+ depth 1)
+                                flags max-boxes max-depth 0 m1 (- bsz hdr)))))
+            ((<= bsz hdr) m1)
+            ((= btype 1701082227)
+             (scan-leaf-ctr-loop buf (+ p hdr) (+ p bsz) (+ depth 1)
+                                 flags max-boxes max-depth m1 (- bsz hdr)))
+            (t m1))))))
+
+  ;; Scan `trak` container (`tkhd`, `mdia`, `edts`, and leaf boxes) at `depth`.
+  ;; Requires both `tkhd` and `mdia` to be present before `c-end` (`-6` if missing).
+  (def- scan-trak-loop ((buf &u8-vec) (p i64) (c-end i64) (avail i64) (depth i64)
+                        (flags i64) (max-boxes i64) (max-depth i64)
+                        (seen-tkhd bool) (seen-mdia bool)
+                        (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond
+      ((>= p c-end) (if (and seen-tkhd seen-mdia) meta (meta-fail meta -6)))
+      ((<= rem 0) (meta-fail meta -9))
+      (t
+       (let (((m1 !i64-vec) (step-trak-box buf p c-end avail depth flags
+                                           max-boxes max-depth seen-tkhd seen-mdia meta)))
+         (if (< (get-i64 m1 0) 0) m1
+           (let ((btype (get-be32 buf (+ p 4))))
+             (scan-trak-loop buf (+ p (box-size-checked buf p c-end)) c-end avail
+                             depth flags max-boxes max-depth
+                             (or seen-tkhd (= btype 1953196132))
+                             (or seen-mdia (= btype 1835297121))
+                             m1 (- rem 1))))))))
+
+  ;; Step one child box of `moov` (`mvhd`, `trak`, `mvex`, or leaf).
+  (def- step-moov-box ((buf &u8-vec) (p i64) (c-end i64) (avail i64) (depth i64)
+                       (flags i64) (max-boxes i64) (max-depth i64)
+                       (seen-mvhd bool) (meta !i64-vec)) -> !i64-vec
+    (let ((hdr (parse-box-hdr buf p c-end nil 0 flags)))
+      (if (< hdr 0)
+        (meta-fail meta hdr)
+        (let* ((bsz (box-size-checked buf p c-end))
+               (btype (get-be32 buf (+ p 4)))
+               (mvhd? (= btype 1836476516))
+               (trak? (= btype 1953653099))
+               (ef (fxor (box-hdr-flags buf p)
+                         (fxor (if mvhd? 4 0) (if trak? 8 0))))
+               ((m1 !i64-vec) (bump-box-meta meta depth max-boxes max-depth
+                                             ef (if trak? 1 0))))
+          (cond
+            ((< (get-i64 m1 0) 0) m1)
+            (mvhd?
+             (if seen-mvhd (meta-fail m1 -9)
+               (let ((rc (validate-mvhd buf (+ p hdr) (- bsz hdr))))
+                 (if (< rc 0) (meta-fail m1 rc) m1))))
+            (trak?
+             (if (<= bsz hdr) (meta-fail m1 -6)
+               (scan-trak-loop buf (+ p hdr) (+ p bsz) avail (+ depth 1)
+                               flags max-boxes max-depth nil nil m1 (- bsz hdr))))
+            ((<= bsz hdr) m1)
+            ((= btype 1836475768)
+             (scan-leaf-ctr-loop buf (+ p hdr) (+ p bsz) (+ depth 1)
+                                 flags max-boxes max-depth m1 (- bsz hdr)))
+            (t m1))))))
+
+  ;; Scan `moov` container (`mvhd`, `trak`, `mvex`, and leaf boxes) at `depth`.
+  ;; Requires `mvhd` to be present before `c-end` (`-6` if missing).
+  (def- scan-moov-loop ((buf &u8-vec) (p i64) (c-end i64) (avail i64) (depth i64)
+                        (flags i64) (max-boxes i64) (max-depth i64)
+                        (seen-mvhd bool) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond
+      ((>= p c-end) (if seen-mvhd meta (meta-fail meta -6)))
+      ((<= rem 0) (meta-fail meta -9))
+      (t
+       (let (((m1 !i64-vec) (step-moov-box buf p c-end avail depth flags
+                                           max-boxes max-depth seen-mvhd meta)))
+         (if (< (get-i64 m1 0) 0) m1
+           (scan-moov-loop buf (+ p (box-size-checked buf p c-end)) c-end avail
+                           depth flags max-boxes max-depth
+                           (or seen-mvhd (= (get-be32 buf (+ p 4)) 1836476516))
+                           m1 (- rem 1)))))))
+
+  ;; Step one child box of `moof` (`traf` or leaf).
+  (def- step-moof-box ((buf &u8-vec) (p i64) (c-end i64) (depth i64)
+                       (flags i64) (max-boxes i64) (max-depth i64)
+                       (meta !i64-vec)) -> !i64-vec
+    (let ((hdr (parse-box-hdr buf p c-end nil 0 flags)))
+      (if (< hdr 0) (meta-fail meta hdr)
+        (let* ((bsz (box-size-checked buf p c-end))
+               (btype (get-be32 buf (+ p 4)))
+               ((m1 !i64-vec) (bump-box-meta meta depth max-boxes max-depth
+                                             (box-hdr-flags buf p) 0)))
+          (cond
+            ((< (get-i64 m1 0) 0) m1)
+            ((<= bsz hdr) m1)
+            ((= btype 1953653094)
+             (scan-leaf-ctr-loop buf (+ p hdr) (+ p bsz) (+ depth 1)
+                                 flags max-boxes max-depth m1 (- bsz hdr)))
+            (t m1))))))
+
+  ;; Scan `moof` container (`traf` and leaf boxes) at `depth`.
+  (def- scan-moof-loop ((buf &u8-vec) (p i64) (c-end i64) (depth i64)
+                        (flags i64) (max-boxes i64) (max-depth i64)
+                        (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond
+      ((>= p c-end) meta)
+      ((<= rem 0) (meta-fail meta -9))
+      (t
+       (let (((m1 !i64-vec) (step-moof-box buf p c-end depth flags
+                                           max-boxes max-depth meta)))
+         (if (< (get-i64 m1 0) 0) m1
+           (scan-moof-loop buf (+ p (box-size-checked buf p c-end)) c-end depth
+                           flags max-boxes max-depth m1 (- rem 1)))))))
+
+  ;; Update top-level box counters in `meta` in one shot (`-5` on cap exceeded).
+  (def- bump-top-meta ((meta !i64-vec) (top-idx i64) (max-boxes i64)
+                       (max-depth i64) (ef i64) (add-moov i64)
+                       (add-mdat i64) (add-mb i64) (brand i64)) -> !i64-vec
+    (let ((nb (+ (get-i64 meta 1) 1)))
+      (if (or (> nb max-boxes) (> 1 max-depth))
+        (meta-fail meta -5)
+        (let* ((m3 (+ (get-i64 meta 3) add-moov))
+               (m4 (get-i64 meta 4))
+               (m5 (+ (get-i64 meta 5) add-mdat))
+               (m6 (+ (get-i64 meta 6) add-mb))
+               (m7 (max-i64 (get-i64 meta 7) 1))
+               (m8 (if (= brand 0) (get-i64 meta 8) brand))
+               (m9 (fxor (get-i64 meta 9) ef)))
+          (meta-write meta 0 nb (+ top-idx 1) m3 m4 m5 m6 m7 m8 m9)))))
+
+  ;; Step one top-level box at `buf[p..end)` (header + dispatch).
+  (def- handle-top-box ((buf &u8-vec) (p i64) (end i64) (avail i64)
+                        (flags i64) (max-boxes i64) (max-depth i64)
+                        (top-idx i64) (meta !i64-vec)) -> !i64-vec
+    (let ((hdr (parse-box-hdr buf p end t top-idx flags)))
+      (if (< hdr 0) (meta-fail meta hdr)
+        (let* ((bsz (box-size-checked buf p end))
+               (btype (get-be32 buf (+ p 4)))
+               (hf (box-hdr-flags buf p))
+               (pay (+ p hdr)) (plen (- bsz hdr)))
+          (cond
+            ((and (= top-idx 0) (flag-set? flags 1) (not (= btype 1718909296)))
+             (meta-fail meta -4))
+            ((= btype 1718909296)
+             (let ((rc (validate-ftyp buf pay plen
+                                      (= (mod (get-i64 meta 9) 2) 1)
+                                      (flag-set? flags 32))))
+               (if (< rc 0) (meta-fail meta rc)
+                 (bump-top-meta meta top-idx max-boxes max-depth (fxor hf 1)
+                                0 0 0 (get-be32 buf pay)))))
+            ((= btype 1836019574)
+             (if (> (get-i64 meta 3) 0) (meta-fail meta -6)
+               (let (((m1 !i64-vec)
+                      (bump-top-meta meta top-idx max-boxes max-depth
+                                     (fxor hf 2) 1 0 0 0)))
+                 (cond
+                   ((< (get-i64 m1 0) 0) m1)
+                   ((<= bsz hdr) (meta-fail m1 -6))
+                   (t (scan-moov-loop buf pay (+ p bsz) avail 2 flags
+                                      max-boxes max-depth nil m1 (- bsz hdr)))))))
+            ((= btype 1836019558)
+             (let (((m1 !i64-vec)
+                    (bump-top-meta meta top-idx max-boxes max-depth
+                                   (fxor hf 256) 0 0 0 0)))
+               (cond
+                 ((< (get-i64 m1 0) 0) m1)
+                 ((<= bsz hdr) m1)
+                 (t (scan-moof-loop buf pay (+ p bsz) 2 flags max-boxes
+                                    max-depth m1 (- bsz hdr))))))
+            ((= btype 1835295092)
+             (if (and (flag-set? flags 16) (= (get-i64 meta 3) 0))
+               (meta-fail meta -6)
+               (bump-top-meta meta top-idx max-boxes max-depth
+                              (fxor hf 16) 0 1 plen 0)))
+            (t
+             (bump-top-meta meta top-idx max-boxes max-depth hf 0 0 0 0)))))))
+
+  ;; Scan top-level ISO BMFF boxes across `buf[p..end)` and finalize `meta[0]`.
+  (def- scan-top-loop ((buf &u8-vec) (p i64) (end i64) (avail i64) (flags i64)
+                       (max-boxes i64) (max-depth i64) (top-idx i64)
+                       (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond
+      ((>= p end)
+       (cond
+         ((and (or (flag-set? flags 1) (flag-set? flags 32))
+               (= (mod (get-i64 meta 9) 2) 0))
+          (meta-fail meta -4))
+         ((and (flag-set? flags 2) (not (= (get-i64 meta 3) 1)))
+          (meta-fail meta -6))
+         (t (put-i64 meta 0 end))))
+      ((<= rem 0) (meta-fail meta -11))
+      (t
+       (let (((m1 !i64-vec) (handle-top-box buf p end avail flags max-boxes
+                                            max-depth top-idx meta)))
+         (if (< (get-i64 m1 0) 0) m1
+           (scan-top-loop buf (+ p (box-size-checked buf p end)) end avail flags
+                          max-boxes max-depth (+ top-idx 1) m1 (- rem 1)))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; 4. Public Validator API, Error Messages & Canonical Minimal MP4 Encoder
+  ;; --------------------------------------------------------------------------
+  (def mp4-validate-into ((buf &u8-vec) (off i64) (len i64) (flags i64)
+                          (max-boxes i64) (max-depth i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-span (u8-vec-len buf) off len))
+           (not (mp4-flags-valid? flags))
+           (< max-boxes 1) (> max-boxes 65536)
+           (< max-depth 1) (> max-depth 16))
+       (meta-fail meta -1))
+      (t
+       (let (((m0 !i64-vec) (meta-write meta 0 0 0 0 0 0 0 0 0 0)))
+         (scan-top-loop buf off (+ off len) len flags max-boxes max-depth 0 m0 len)))))
+
+  (def mp4-validate ((buf &u8-vec) (off i64) (len i64) (flags i64)
+                     (max-boxes i64) (max-depth i64)) -> i64
+    (mp4-meta-rc (mp4-validate-into buf off len flags max-boxes max-depth (mp4-meta-new))))
+
+  (def mp4-valid? ((buf &u8-vec) (off i64) (len i64) (flags i64)
+                   (max-boxes i64) (max-depth i64)) -> bool
+    (>= (mp4-validate buf off len flags max-boxes max-depth) 0))
+
+  (def mp4-err-msg ((r i64)) -> str
+    (case r
+      (-1 "mp4: bad args, bounds, flags, caps, or meta")
+      (-2 "mp4: truncated box header or invalid 4CC")
+      (-3 "mp4: invalid box size, largesize, or parent overflow")
+      (-4 "mp4: ftyp box missing, duplicate, or malformed")
+      (-5 "mp4: box count or container nesting depth cap exceeded")
+      (-6 "mp4: moov/mvhd structural or FullBox version violation")
+      (-7 "mp4: stbl sample-table or tkhd bounds violation")
+      (-8 "mp4: uuid box forbidden under MP4-FLAG-FORBID-UUID")
+      (-9 "mp4: invalid nested container framing or duplicate child")
+      (-10 "mp4: stco/co64 chunk offset out of file bounds")
+      (-11 "mp4: trailing garbage bytes at top level")
+      (-12 "mp4: encoder capacity or invalid mdat argument")
+      (else "mp4: ok")))
+
+  (def- zero-range-loop ((dst !u8-vec) (wp i64) (i i64) (n i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond
+      ((>= i n) dst) ((<= rem 0) dst)
+      (t (zero-range-loop (put-u8 dst (+ wp i) 0) wp (+ i 1) n (- rem 1)))))
+
+  (def- copy-u8-loop ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64)
+                      (i i64) (n i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond
+      ((>= i n) dst) ((<= rem 0) dst)
+      (t (copy-u8-loop (put-u8 dst (+ dp i) (get-u8 src (+ sp i)))
+                       dp src sp (+ i 1) n (- rem 1)))))
+
+  (def mp4-encode-min-size ((mdat-len i64)) -> i64
+    (if (and (>= mdat-len 0) (<= mdat-len 4294967287)) (+ 152 mdat-len) -12))
+
+  (def mp4-encode-min-check ((mdat-len i64) (dst-len i64) (wp i64)) -> i64
+    (cond
+      ((or (< mdat-len 0) (> mdat-len 4294967287) (< dst-len 0) (< wp 0) (> wp dst-len)) -12)
+      ((< (- dst-len wp) (+ 152 mdat-len)) -12)
+      (t (+ 152 mdat-len))))
+
+  (def- write-min-ftyp ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (put-be32 (put-be32 dst wp 28) (+ wp 4) 1718909296))
+           ((d1 !u8-vec) (put-be32 (put-be32 d0 (+ wp 8) 1769172845) (+ wp 12) 512))
+           ((d2 !u8-vec) (put-be32 (put-be32 d1 (+ wp 16) 1769172845) (+ wp 20) 1769172786)))
+      (put-be32 d2 (+ wp 24) 1836069937)))
+
+  (def- write-min-moov ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (put-be32 (put-be32 dst (+ wp 28) 116) (+ wp 32) 1836019574))
+           ((d1 !u8-vec) (put-be32 (put-be32 d0 (+ wp 36) 108) (+ wp 40) 1836476516))
+           ((d2 !u8-vec) (put-be32 (put-be32 d1 (+ wp 56) 1000) (+ wp 64) 65536))
+           ((d3 !u8-vec) (put-u8 d2 (+ wp 68) 1))
+           ((d4 !u8-vec) (put-be32 (put-be32 d3 (+ wp 80) 65536) (+ wp 96) 65536))
+           ((d5 !u8-vec) (put-be32 d4 (+ wp 112) 1073741824)))
+      (put-be32 d5 (+ wp 140) 1)))
+
+  (def mp4-encode-min-into ((src &u8-vec) (sp i64) (mdat-len i64)
+                            (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (not (check-span (u8-vec-len src) sp mdat-len))
+            (< (mp4-encode-min-check mdat-len (u8-vec-len dst) wp) 0))
+      dst
+      (let* (((d0 !u8-vec) (zero-range-loop dst wp 0 152 152))
+             ((d1 !u8-vec) (write-min-ftyp d0 wp))
+             ((d2 !u8-vec) (write-min-moov d1 wp))
+             ((d3 !u8-vec) (put-be32 (put-be32 d2 (+ wp 144) (+ 8 mdat-len))
+                                     (+ wp 148) 1835295092)))
+        (copy-u8-loop d3 (+ wp 152) src sp 0 mdat-len mdat-len))))
+
+  (def mp4-encode-min ((src &u8-vec) (sp i64) (mdat-len i64)) -> !u8-vec
+    (let ((sz (mp4-encode-min-size mdat-len)))
+      (if (and (>= sz 152) (<= sz 268435456) (check-span (u8-vec-len src) sp mdat-len))
+        (mp4-encode-min-into src sp mdat-len (u8-vec-make sz 0) 0)
+        (u8-vec-make 0 0)))))
