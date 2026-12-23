@@ -795,7 +795,7 @@
                                            (not (null (xa-air-v-get-attr bm "pure"))))
               "ipa-drop-bmask"))
           (append (xa-air-ipa-ret-selftest)
-            (append (xa-air-opt-ipa-inc-parity-selftest)
+            (append (xa-air-ipa-spec-fix-selftest) (xa-air-opt-ipa-inc-parity-selftest)
               (append (xa-air-opt-vt-budget-multi-dst-selftest)
                 (append (xa-air-opt-r3-r5-guard-pins-selftest) (xa-air-opt-hrefine-prefix-selftest))))))))))
 
@@ -7870,3 +7870,254 @@
                   (append (xa-air-opt-hrp-r5ua-guards) (xa-air-opt-hrp-r5ua-cursor-hotp))))))))
       nil)))
 
+
+;;; ---- Return-spec worklist (`xa-air-ipa-spec-fix`) vs the reference round fixpoint ----
+
+;; Reference common spec of the forwarding sites `fwds` of `nm` (pre-worklist rounds): nil
+;; without other targets, 'pending while one is unknown, 'none when one disagrees or is
+;; ineligible, else the spec.
+(def xa-air-ipa-sfx-ref-fwd (fwds nm specs fm lcs acc)
+  (if (null fwds) acc
+    (let* ((g (nth 1 (car fwds))) (gs (get specs g)) (gfn (get fm g)) (cfn (get fm nm)))
+      (cond
+        ((equal g nm) (xa-air-ipa-sfx-ref-fwd (cdr fwds) nm specs fm lcs acc))
+        ((or (null gfn) (null (get lcs g)) (eq gs 'none)
+             (not (equal (xa-air-fn-rets gfn) (xa-air-fn-rets cfn)))
+             (not (xa-air-opt-h-inline-args-match-p (nth 2 (car fwds)) (xa-air-fn-params gfn)
+                                                     (xa-air-fn-valtbl cfn))))
+         'none)
+        ((or (null gs) (eq gs 'pending)) 'pending)
+        ((and (not (null acc)) (not (equal acc gs))) 'none)
+        (t (xa-air-ipa-sfx-ref-fwd (cdr fwds) nm specs fm lcs gs))))))
+
+;; Reference spec of `nm` from its local analysis `lc` and the specs known so far.
+(def xa-air-ipa-sfx-ref-fn (nm lc specs fm lcs)
+  (let ((fw (xa-air-ipa-sfx-ref-fwd (nth 1 lc) nm specs fm lcs nil)) (own (nth 3 lc)))
+    (cond ((eq fw 'none) 'none) ((eq fw 'pending) 'pending)
+          ((null fw) (if (null own) 'none own))
+          ((null (nth 0 lc)) fw) ((equal own fw) fw) (t 'none))))
+
+;; One reference resolution round over `ks`, returning `(specs . changed)`.
+(def xa-air-ipa-sfx-ref-round (ks lcs specs fm chg)
+  (if (null ks) (cons specs chg)
+    (let* ((nm (car ks)) (cur (get specs nm)))
+      (if (and (not (null cur)) (not (eq cur 'pending)))
+        (xa-air-ipa-sfx-ref-round (cdr ks) lcs specs fm chg)
+        (let ((sp (xa-air-ipa-sfx-ref-fn nm (get lcs nm) specs fm lcs)))
+          (xa-air-ipa-sfx-ref-round (cdr ks) lcs (put specs nm sp) fm
+            (or chg (not (equal sp cur)))))))))
+
+;; Reference fixpoint: rounds until no spec changes, then still-pending forwarders get 'none.
+(def xa-air-ipa-sfx-ref-fix (ks lcs specs fm)
+  (let ((r (xa-air-ipa-sfx-ref-round ks lcs specs fm nil)))
+    (if (cdr r) (xa-air-ipa-sfx-ref-fix ks lcs (car r) fm)
+      (xa-air-ipa-sfx-ref-settle ks (car r)))))
+
+;; Reference settle: 'pending (or never-written) specs of `ks` become 'none.
+(def xa-air-ipa-sfx-ref-settle (ks specs)
+  (cond ((null ks) specs)
+        ((or (null (get specs (car ks))) (eq (get specs (car ks)) 'pending))
+         (xa-air-ipa-sfx-ref-settle (cdr ks) (put specs (car ks) 'none)))
+        (t (xa-air-ipa-sfx-ref-settle (cdr ks) specs))))
+
+;; Count of names in `ks` whose specs differ between `a` and `b`.
+(def xa-air-ipa-sfx-diff ((ks list) a b (acc i64)) -> i64
+  (if (null ks) acc
+    (xa-air-ipa-sfx-diff (cdr ks) a b
+      (if (equal (get a (car ks)) (get b (car ks))) acc (fx+ acc 1)))))
+
+;; Count of names in `ks` whose spec in `specs` is decided (neither nil, 'pending nor 'none).
+(def xa-air-ipa-sfx-live ((ks list) specs (acc i64)) -> i64
+  (if (null ks) acc
+    (xa-air-ipa-sfx-live (cdr ks) specs
+      (if (xa-air-ipa-sfx-spec-p (get specs (car ks))) (fx+ acc 1) acc))))
+
+;; True when `sp` is a decided return spec.
+(def xa-air-ipa-sfx-spec-p (sp) -> bool
+  (not (or (null sp) (eq sp 'none) (eq sp 'pending))))
+
+;; Own `(f64 f64)` return (spec `A`) of self-test site block `bn` (SSA names suffixed by `bn`).
+(def xa-air-ipa-sfx-own-a ((bn str)) -> str
+  (cat "      (= (x" bn " val) (h.f64.box a) (facts (kind f64)))\n"
+       "      (= (y" bn " val) (h.f64.box b) (facts (kind f64)))\n"
+       "      (ret x" bn " y" bn "))\n"))
+
+;; Own `(f64 fix)` return (spec `B`) of self-test site block `bn` (SSA names suffixed by `bn`).
+(def xa-air-ipa-sfx-own-b ((bn str)) -> str
+  (cat "      (= (x" bn " val) (h.f64.box a) (facts (kind f64)))\n"
+       "      (= (c" bn " val) (h.const (i 3)))\n      (ret x" bn " c" bn "))\n"))
+
+;; Forwarding tail call of a self-test site block to `g`.
+(def xa-air-ipa-sfx-tc ((g str)) -> str
+  (cat "      (tailcall (sym " g ") a b))\n"))
+
+;; Site block `bn` of a pseudo-random graph: an own `A` / `B` return, a forward to `sf<j>`
+;; (also with a mismatching argument type or to a missing target), or a one-value return.
+(def xa-air-ipa-sfx-site ((bn str) (r i64) (n i64) (one bool)) -> str
+  (let ((k (fxmod r 9)) (j (str (fxmod (fxshr r 4) n))))
+    (cat "    (block " bn " ()\n"
+      (cond
+        ((fx< k 4) (xa-air-ipa-sfx-tc (cat "sf" j)))
+        ((fx= k 4) (cat "      (tailcall (sym sf" j ") a (i 7)))\n"))
+        ((fx= k 5) (xa-air-ipa-sfx-tc "sf_missing"))
+        (one (cat "      (= (x" bn " val) (h.f64.box a) (facts (kind f64)))\n"
+                  "      (ret x" bn "))\n"))
+        ((fx< k 8) (xa-air-ipa-sfx-own-a bn))
+        (t (xa-air-ipa-sfx-own-b bn))))))
+
+;; Header and entry block of self-test function `nm` returning `rets` (branches to s1 / s2).
+(def xa-air-ipa-sfx-head ((nm str) (rets str)) -> str
+  (cat "  (func " nm " ((a f64) (b f64)) -> " rets "\n"
+       "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+       "    (block entry ((a f64) (b f64))\n      (= (z b1) (l.flt a b))\n"
+       "      (br z s1 s2))\n"))
+
+;; Function `sf<i>` of a pseudo-random return-spec graph of `n` functions (2 or 3 site blocks).
+(def xa-air-ipa-sfx-fn ((i i64) (r i64) (n i64)) -> str
+  (let* ((one (fx= (fxmod r 11) 0)) (r1 (xa-air-ipa-sfx-rng r)) (r2 (xa-air-ipa-sfx-rng r1))
+         (r3 (xa-air-ipa-sfx-rng r2)))
+    (cat (xa-air-ipa-sfx-head (cat "sf" (str i)) (if one "(val)" "(val val)"))
+         (xa-air-ipa-sfx-site "s1" r1 n one)
+         (if (fx= (fxmod r3 3) 0)
+           (cat "    (block s2 ()\n      (= (w b1) (l.flt b a))\n      (br w s3 s4))\n"
+                (xa-air-ipa-sfx-site "s3" r2 n one) (xa-air-ipa-sfx-site "s4" r3 n one) ")\n")
+           (cat (xa-air-ipa-sfx-site "s2" r2 n one) ")\n")))))
+
+;; Deterministic LCG step for the return-spec graphs.
+(def xa-air-ipa-sfx-rng ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Text of functions `sf<i>`..`sf<n-1>` of graph seed `s`.
+(def xa-air-ipa-sfx-fns ((i i64) (n i64) (s i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let ((r (xa-air-ipa-sfx-rng s)))
+      (xa-air-ipa-sfx-fns (fx+ i 1) n r (cat acc (xa-air-ipa-sfx-fn i r n))))))
+
+;; `(ks specs-new specs-ref lcs fm)` over the analyzed functions of AIR module `src`, or nil.
+(def xa-air-ipa-sfx-run ((src str))
+  (let ((pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr) nil
+      (let* ((fm (xa-air-sroa-fn-map (xa-air-mod-funcs (cdr pr)) (map)))
+             (lcs (xa-air-ipa-ret-locals (map-keys fm) fm (map) (map) (map)))
+             (ks (map-keys lcs)))
+        (list ks (xa-air-ipa-spec-fix ks lcs (map) fm)
+              (xa-air-ipa-sfx-ref-fix ks lcs (map) fm) lcs fm)))))
+
+;; Over graph seeds from `s` (`k` graphs): `(mismatching-graphs decided-specs none-specs)`.
+(def xa-air-ipa-sfx-graphs ((k i64) (s i64) (bad i64) (live i64) (none i64))
+  (if (fx<= k 0) (list bad live none)
+    (let* ((n (fx+ 6 (fxmod s 23)))
+           (src (cat "(air-module st_sfx\n" (xa-air-ipa-sfx-fns 0 n s "") ")\n"))
+           (r (xa-air-ipa-sfx-run src))
+           (ks (if (null r) nil (nth 0 r)))
+           (d (if (null r) 1 (xa-air-ipa-sfx-diff ks (nth 1 r) (nth 2 r) 0)))
+           (lv (if (null r) 0 (xa-air-ipa-sfx-live ks (nth 1 r) 0))))
+      (xa-air-ipa-sfx-graphs (fx- k 1) (xa-air-ipa-sfx-rng (fx+ s 7919))
+        (if (fx> d 0) (fx+ bad 1) bad) (fx+ live lv) (fx+ none (fx- (xa-list-len ks) lv))))))
+
+;; Two-site self-test function `nm` with site block bodies `x` (`s1`) and `y` (`s2`).
+(def xa-air-ipa-sfx-two ((nm str) (x str) (y str)) -> str
+  (cat (xa-air-ipa-sfx-head nm "(val val)") "    (block s1 ()\n" x "    (block s2 ()\n" y
+       ")\n"))
+
+;; Pure forwarders `nb_c<i>`..`nb_c<n>` tail-calling the previous hop (`nb_c1`: `nb_base`).
+(def xa-air-ipa-sfx-chain ((i i64) (n i64) (acc str)) -> str
+  (if (fx> i n) acc
+    (xa-air-ipa-sfx-chain (fx+ i 1) n
+      (cat acc "  (func nb_c" (str i) " ((a f64) (b f64)) -> (val val)\n"
+           "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+           "    (block entry ((a f64) (b f64))\n"
+           (xa-air-ipa-sfx-tc (if (fx= i 1) "nb_base" (cat "nb_c" (str (fx- i 1))))) ")\n"))))
+
+;; Named fixture: a 30-hop forwarder chain to an `A` returner, a forwarder cycle with own
+;; returns, agreeing / disagreeing own and forwarded specs, two-target forwarders, a
+;; self-forward and ineligible forwards.
+(def xa-air-ipa-sfx-named-src () -> str
+  (let ((oa (xa-air-ipa-sfx-own-a "s2")) (ob (xa-air-ipa-sfx-own-b "s2"))
+        (c30 (xa-air-ipa-sfx-tc "nb_c30")))
+    (cat (xa-air-ipa-sfx-two "nb_base" (xa-air-ipa-sfx-own-a "s1") oa)
+         (xa-air-ipa-sfx-two "nb_b" (xa-air-ipa-sfx-own-b "s1") ob)
+         (xa-air-ipa-sfx-chain 1 30 "")
+         (xa-air-ipa-sfx-two "nb_cyc_a" (xa-air-ipa-sfx-tc "nb_cyc_b") oa)
+         (xa-air-ipa-sfx-two "nb_cyc_b" (xa-air-ipa-sfx-tc "nb_cyc_a") oa)
+         (xa-air-ipa-sfx-two "nb_agree" c30 oa) (xa-air-ipa-sfx-two "nb_dis" c30 ob)
+         (xa-air-ipa-sfx-two "nb_two_ok" c30 (xa-air-ipa-sfx-tc "nb_base"))
+         (xa-air-ipa-sfx-two "nb_two_bad" c30 (xa-air-ipa-sfx-tc "nb_b"))
+         (xa-air-ipa-sfx-two "nb_two_bad2" (xa-air-ipa-sfx-tc "nb_b") c30)
+         (xa-air-ipa-sfx-two "nb_self" (xa-air-ipa-sfx-tc "nb_self") oa)
+         (xa-air-ipa-sfx-two "nb_to_cyc" (xa-air-ipa-sfx-tc "nb_cyc_a")
+                             (xa-air-ipa-sfx-tc "nb_base"))
+         (xa-air-ipa-sfx-two "nb_mis" "      (tailcall (sym nb_base) a (i 7)))\n" oa)
+         (xa-air-ipa-sfx-two "nb_miss" (xa-air-ipa-sfx-tc "nb_gone") oa))))
+
+;; Names `nb_c<i>`..`nb_c<n>` in hop order.
+(def xa-air-ipa-sfx-hops ((i i64) (n i64)) -> list
+  (if (fx> i n) nil (cons (cat "nb_c" (str i)) (xa-air-ipa-sfx-hops (fx+ i 1) n))))
+
+;; True when string `x` is an element of `l`.
+(def xa-air-ipa-sfx-in (x (l list)) -> bool
+  (cond ((null l) nil) ((equal x (car l)) t) (t (xa-air-ipa-sfx-in x (cdr l)))))
+
+;; Names of `ks` not in `drop`.
+(def xa-air-ipa-sfx-rest ((ks list) (drop list)) -> list
+  (cond ((null ks) nil) ((xa-air-ipa-sfx-in (car ks) drop) (xa-air-ipa-sfx-rest (cdr ks) drop))
+        (t (cons (car ks) (xa-air-ipa-sfx-rest (cdr ks) drop)))))
+
+;; Mismatches vs the reference of named run `r` when the worklist first visits `nb_base`,
+;; `nb_b`, both two-target forwarders (one parks on the unresolved chain after a decided `nb_b`
+;; site) and then the chain hops; also with that visit order reversed.
+(def xa-air-ipa-sfx-order-diff (r) -> i64
+  (let* ((p0 (append (list "nb_base" "nb_b" "nb_two_bad" "nb_two_bad2")
+                     (xa-air-ipa-sfx-hops 1 30)))
+         (p (append p0 (xa-air-ipa-sfx-rest (nth 0 r) p0))) (lcs (nth 3 r)) (fm (nth 4 r)))
+    (fx+ (xa-air-ipa-sfx-diff p (xa-air-ipa-spec-fix (reverse p) lcs (map) fm) (nth 2 r) 0)
+         (xa-air-ipa-sfx-diff p (xa-air-ipa-spec-fix p lcs (map) fm) (nth 2 r) 0))))
+
+;; True when the spec of `nm` in `sp` equals `want`.
+(def xa-air-ipa-sfx-is (sp (nm str) want) -> bool
+  (equal (get sp nm) want))
+
+;; Return-spec worklist self-test: named fixture outcomes (also under two forced visit orders)
+;; plus 48 pseudo-random forwarding graphs (chains, cycles, conflicts, self-forwards,
+;; ineligible targets) matching the reference fixpoint exactly.
+;; Returns nil on success or a list of failing check names.
+(def xa-air-ipa-spec-fix-selftest ()
+  (let ((r (xa-air-ipa-sfx-run
+             (cat "(air-module st_sfx_named\n" (xa-air-ipa-sfx-named-src) ")\n"))))
+    (if (null r) (list "ipa-sfx-named-parse")
+      (let* ((sp (nth 1 r)) (a (get sp "nb_base")) (b (get sp "nb_b"))
+             (g (xa-air-ipa-sfx-graphs 48 1 0 0 0)))
+        (xa-air-opt-licm-st-fails
+          (list
+            (xa-air-opt-licm-st-check
+              (and (xa-air-ipa-sfx-spec-p a) (xa-air-ipa-sfx-spec-p b) (not (equal a b)))
+              "ipa-sfx-base-specs")
+            (xa-air-opt-licm-st-check (fx= (xa-air-ipa-sfx-diff (nth 0 r) sp (nth 2 r) 0) 0)
+              "ipa-sfx-named-ref")
+            (xa-air-opt-licm-st-check
+              (and (xa-air-ipa-sfx-is sp "nb_c30" a) (xa-air-ipa-sfx-is sp "nb_c1" a))
+              "ipa-sfx-chain")
+            (xa-air-opt-licm-st-check
+              (and (xa-air-ipa-sfx-is sp "nb_cyc_a" 'none)
+                   (xa-air-ipa-sfx-is sp "nb_cyc_b" 'none)
+                   (xa-air-ipa-sfx-is sp "nb_to_cyc" 'none))
+              "ipa-sfx-cycle-none")
+            (xa-air-opt-licm-st-check
+              (and (xa-air-ipa-sfx-is sp "nb_agree" a) (xa-air-ipa-sfx-is sp "nb_dis" 'none))
+              "ipa-sfx-own-fwd")
+            (xa-air-opt-licm-st-check
+              (and (xa-air-ipa-sfx-is sp "nb_two_ok" a)
+                   (xa-air-ipa-sfx-is sp "nb_two_bad" 'none)
+                   (xa-air-ipa-sfx-is sp "nb_two_bad2" 'none))
+              "ipa-sfx-two-fwd")
+            (xa-air-opt-licm-st-check (fx= (xa-air-ipa-sfx-order-diff r) 0)
+              "ipa-sfx-visit-order")
+            (xa-air-opt-licm-st-check
+              (and (xa-air-ipa-sfx-is sp "nb_self" a) (xa-air-ipa-sfx-is sp "nb_mis" 'none)
+                   (xa-air-ipa-sfx-is sp "nb_miss" 'none))
+              "ipa-sfx-self-inelig")
+            (xa-air-opt-licm-st-check
+              (and (fx= (nth 0 g) 0) (fx> (nth 1 g) 20) (fx> (nth 2 g) 20))
+              (cat "ipa-sfx-graphs-ref (bad/live/none=" (str (nth 0 g)) "/" (str (nth 1 g)) "/"
+                   (str (nth 2 g)) ")")))
+          nil)))))
